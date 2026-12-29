@@ -53,7 +53,10 @@ priv fn Tab.cut_wanted(tab: Tab, theme: Theme) -> Option<Cut> {
 
 /// Gives the graphics card the block of now, cut out of the page that is drawn already, so that the engine has nothing to do for it.
 fn Tab.settle_block(mut tab: Tab, mut sh: ui.Window, theme: Theme) needs { ui.WindowHost } {
-    let wanted = tab.cut_wanted(theme) ?? return
+    let wanted = tab.cut_wanted(theme) ?? {
+        tab.drop_block(mut sh)
+        return
+    }
     if tab.block is .Some(b) && b.of == wanted { return }
     let i = tab.sheets.index_of(wanted.cursor.page) ?? return
     let pixels = lettered(tab.sheets.all[i].picture.cut(wanted.part).view_of(), wanted)
@@ -124,7 +127,7 @@ fn draw_cursor(tab: Tab, mut v: ui.View<Msg>, styles: Styles, page: u64, width: 
 }
 
 /// Of the paper of a page, and so as warm as that is.
-fn Look.band(l: Look) -> u32 { mixed_away(l.paper, l.text, if luminance(l.paper) < luminance(l.text) { BAND_CONTRAST.1 } else { BAND_CONTRAST.0 }) }
+fn Look.band(l: Look) -> u32 { mixed_away(l.paper, l.text, if l.is_dark() { BAND_CONTRAST.1 } else { BAND_CONTRAST.0 }) }
 
 /// The line of the cursor, as wide as it is in its column.
 fn draw_band(tab: Tab, mut v: ui.View<Msg>, page: u64, look: Look, covered: bool, scale: f32) {
@@ -158,13 +161,13 @@ fn App.glow_after_jump(mut a: App, now: u64) needs { Mac } {
 }
 
 /// Under the letters, in layers around the block.
-fn draw_glow(tab: Tab, mut v: ui.View<Msg>, glow: Glow, page: u64, theme: Tint, scale: f32) {
+fn draw_glow(tab: Tab, mut v: ui.View<Msg>, glow: Glow, page: u64, light: Tint, scale: f32) {
     if glow.cursor.page != page || tab.session.shown_cursor() != .Some(glow.cursor) { return }
     let box = tab.session.box_of(glow.cursor) ?? return
     let block = block_over(box)
     for k in 0..GLOW_LAYERS {
         let reach = height(box) * GLOW_REACH * (k + 1).to_f32() / GLOW_LAYERS.to_f32()
-        let layer = v.style(ui.Style { radius: reach * scale, ..tint(Tint { alpha: theme.alpha * glow.strength() / GLOW_LAYERS.to_f32(), ..theme }) })
+        let layer = v.style(ui.Style { radius: reach * scale, ..tint(Tint { alpha: light.alpha * glow.strength() / GLOW_LAYERS.to_f32(), ..light }) })
         draw_box(mut v, "glow $k", layer, [block[0] - reach, block[1] - reach, block[2] + reach, block[3] + reach], scale)
     }
 }
@@ -187,6 +190,25 @@ test "cursor: its letter gets the ink of the block, on paper, in a coloured box 
         assert [std.bytes.load_u32_le(out.view_of(), i * 4) for i in 0..5] == [0xff98a583, 0xff98a583, 0xff21201d, 0xff98a583, 0xff98a583]
         // a space has no letter
         assert std.bytes.load_u32_le(lettered(out.view_of()[0..8], cut).view_of(), 0) == 0xff98a583
+    }
+}
+
+test "cursor: the block is a part of its page whatever the box of the letter, and is given back when it is not seen" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let tab = Tab { session: reading() }
+        tab.sheets.all.push(blank_sheet(0, 100))
+        let far = std.f32.MAX
+        for box in [[30.0f32, 0.0, 35.0, 10.0], [0.0, 0.0, 0.0, 0.0], [35.0, 10.0, 30.0, 0.0], [-9.0, -9.0, -5.0, -5.0], [190.0, 195.0, 300.0, 300.0], [900.0, 900.0, 905.0, 910.0], [0.0 - far, 0.0 - far, far, far], [far, far, 0.0 - far, 0.0 - far], [far, 0.0 - far, far, far]] {
+            tab.session.take_text(0, Text.of([Letter { u: 'a', box }], [0u32]))
+            tab.session.cursor = .Some(Cursor { page: 0, at: 0 })
+            tab.settle_block(mut sh, PLAIN_LIGHT)
+            let (x, y, wide, high) = if tab.block is .Some(b) { b.of.part } else { (0u64, 0u64, 0u64, 0u64) }
+            assert wide > 0 && high > 0 && x + wide <= 100 && y + high <= 100
+        }
+        tab.session.cursor = .None
+        tab.settle_block(mut sh, PLAIN_LIGHT)
+        assert tab.block is .None
     }
 }
 

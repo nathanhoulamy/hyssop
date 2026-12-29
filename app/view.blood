@@ -253,7 +253,7 @@ fn draw_marks(tab: Tab, mut v: ui.View<Msg>, styles: Styles, page: u64, look: Lo
     for k in 0..found.len() { draw_box(mut v, "found ${k}", styles.found, text.box_around(found[k]), scale) }
     let chosen = tab.session.selected_on(page)
     for k in 0..chosen.len() { draw_box(mut v, "selection ${k}", styles.selection, text.box_around(chosen[k]), scale) }
-    if styles.glow is .Some((glow, colour_of)) { draw_glow(tab, mut v, glow, page, colour_of, scale) }
+    if styles.glow is .Some((glow, light)) { draw_glow(tab, mut v, glow, page, light, scale) }
 }
 
 fn draw_box(mut v: ui.View<Msg>, key: str, style: ui.StyleId, box: [f32; 4], scale: f32) {
