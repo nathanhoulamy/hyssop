@@ -83,6 +83,10 @@ fn all_settings() -> Vec<Setting> {
             SettingValue { word: "no", stored: "0", does: "a background of its own" }
             SettingValue { word: "yes", stored: "1", does: "the page color of the theme, or white without one" }
         ] }
+        Setting { key: "highlight-line", stored: "highlightLine", takes: .Choices, about: "Highlight the line of text at the cursor", choices: [
+            SettingValue { word: "no", stored: "0", does: "only the cursor is shown" }
+            SettingValue { word: "yes", stored: "1", does: "a faint band behind the line" }
+        ] }
         Setting { key: "links", stored: "links", takes: .Choices, about: "The style of links with a box around them in the PDF", choices: [
             SettingValue { word: "boxes", stored: "boxes", does: "the original box" }
             SettingValue { word: "underline", stored: "underline", does: "a thin underline" }
@@ -188,6 +192,8 @@ struct Preferences {
     title_bar: bool = false
     /// What is around the pages has the colour of their paper.
     seamless: bool = false
+    /// A band is behind the line of the cursor.
+    highlights_line: bool = false
 }
 
 /// `stored` gives what is stored under a name, or an empty text. What is not known counts as the default.
@@ -205,6 +211,7 @@ fn Preferences.from(stored: str -> str) -> Preferences {
         page_gap: number_in(stored("pageGap"), 0, LARGEST_GAP) ?? USUAL_GAP
         title_bar: stored("titleBar") == "1"
         seamless: stored("seamlessBackground") == "1"
+        highlights_line: stored("highlightLine") == "1"
     }
 }
 

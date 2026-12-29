@@ -72,6 +72,8 @@ struct Session {
     wanted: Need = Need.Text { page: 0 }
     copied: Option<str> = .None
     jumps: Jumps = Jumps {}
+    /// A jump has been made, and where it leads has not been taken yet.
+    jumped: bool = false
     marks: Map<u32, Place> = Map.new()
     finder: Finder = Finder {}
     notebook: Notebook = Notebook {}
@@ -127,8 +129,8 @@ fn Session.perform(mut s: Session, command: Command) {
         .ChangeOrder => s.change_order()
         .SetMark => { let _ = s.marks.insert(command.letter, s.here()) }
         .GoToMark => s.go_to_mark(if command.letter == '`' { LAST_JUMP } else { command.letter })
-        .JumpBack => if s.jumps.back(s.here(), times) is .Some(place) { s.return_to(place) }
-        .JumpForward => if s.jumps.forward(times) is .Some(place) { s.return_to(place) }
+        .JumpBack => if s.jumps.back(s.here(), times) is .Some(place) { s.go_through_jumps(place) }
+        .JumpForward => if s.jumps.forward(times) is .Some(place) { s.go_through_jumps(place) }
         .ShowPlace => s.message = .Some("Page ${s.view.page + 1} of ${s.view.pages.len()}")
         .Tabs { .. } => {}
         // the window has the prompt
@@ -193,6 +195,7 @@ fn Session.abandon(mut s: Session) {
     s.operation = .None
     s.pending = .None
     s.finder.goal = .None
+    s.jumped = false
 }
 
 fn Session.has(s: Session, need: Need) -> bool {
@@ -322,6 +325,20 @@ fn Session.leave(mut s: Session) { s.leave_place(s.here()) }
 fn Session.leave_place(mut s: Session, place: Place) {
     s.jumps.remember(place)
     let _ = s.marks.insert(LAST_JUMP, place)
+    s.jumped = true
+}
+
+/// One of the places that jumps have left, which is a jump too.
+priv fn Session.go_through_jumps(mut s: Session, place: Place) {
+    s.jumped = true
+    s.return_to(place)
+}
+
+/// Where the last jump has led the cursor, once: not while it waits for a page or a match, nor for a phrase that is nowhere.
+fn Session.take_landing(mut s: Session) -> Option<Cursor> {
+    if !s.jumped || s.pending is .Some(_) || s.finder.goal is .Some(_) { return .None }
+    s.jumped = false
+    if s.finder.counting && s.finder.search.known().0 == 0 { .None } else { s.shown_cursor() }
 }
 
 fn Session.go_to_mark(mut s: Session, letter: u32) {

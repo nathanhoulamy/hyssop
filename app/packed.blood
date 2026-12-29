@@ -80,6 +80,17 @@ fn Picture.unpack(p: Picture, first: u64, count: u64, cropped: bool) -> Option<C
     .Some(Cutout { left, width, height: rows, pixels: move out })
 }
 
+/// The pixels of a part of it: from the left and from the top, width and height. Only the bands that it touches are looked at.
+fn Picture.cut(p: Picture, part: (u64, u64, u64, u64)) -> std.bytes.Bytes {
+    let (left, top, width, height) = part
+    let first = top / BAND_ROWS
+    let count = bands_in(top + height) - first
+    let rows = std.bytes.Bytes.zeroed(width * count * BAND_ROWS * 4)
+    for i in 0..count { p.unpack_band(first + i, left, width, i * BAND_ROWS * width * 4, mut rows) }
+    let from = (top - first * BAND_ROWS) * width * 4
+    std.bytes.Bytes.from_vec(rows.view_of()[from..from + width * height * 4].to_vec())
+}
+
 /// Where a band lies in the bytes: its table, its rows, and their end.
 priv fn Picture.band(p: Picture, i: u64) -> (u64, u64, u64) {
     let all = p.bytes.view_of()
@@ -136,9 +147,11 @@ priv fn Picture.unpack_band(p: Picture, i: u64, left: u64, width: u64, top: u64,
         let count = load_u16(all, at + 2)
         at += 4
         if x + count > p.width || at + count * (if tabled { 1 } else { 4 }) > end { return }
-        if count > 0 && x >= left && x + count <= left + width {
-            let to = row + (x - left) * 4
-            if tabled { for k in 0..count { out.put_u32_le(to + k * 4, colours[all[at + k].to_u64()]) } } else { out.copy_from_slice(to, all, at, count * 4) }
+        // what of them is in these columns
+        let (from, end_of) = (std.num.max(x, left), std.num.min(x + count, left + width))
+        if from < end_of {
+            let (to, skipped) = (row + (from - left) * 4, from - x)
+            if tabled { for k in 0..end_of - from { out.put_u32_le(to + k * 4, colours[all[at + skipped + k].to_u64()]) } } else { out.copy_from_slice(to, all, at + skipped * 4, (end_of - from) * 4) }
         }
         at += count * (if tabled { 1 } else { 4 })
         x += count
@@ -272,6 +285,9 @@ test "packed: a page comes out as it went in, with few colours, with many, and w
             let all = p.unpack(0, 3, false) ?? Cutout { left: 1, width: 0, height: 0, pixels: std.bytes.Bytes.new() }
             assert (all.left, all.width, all.height) == (0, width, height)
             for i in 0..px.len() { assert pixel_of(all.pixels, i) == px[i] }
+            // a part that begins and ends in the middle of what is there, over two bands
+            let cut = p.cut((33, 20, 20, 30))
+            for y in 0..30u64 { for x in 0..20u64 { assert pixel_of(cut, y * 20 + x) == px[(y + 20) * width + x + 33] } }
             // of the last two bands, only what has something on it
             if p.unpack(1, 2, true) is .Some(part) {
                 assert kind > 0 && part.height == height - BAND_ROWS && (kind != 1 || part.left == 20 && part.width == 51)

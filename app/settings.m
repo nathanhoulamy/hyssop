@@ -505,6 +505,7 @@ static NSArray<NSString *> *g_themes;
         row(@"Tab bar position", @"Shown when two or more tabs are open", [self choiceOf:@"tabs" among:@[@"Top", @"Bottom", @"Left", @"Right"] stored:@[@"top", @"bottom", @"left", @"right"]]),
         row(@"Page spacing", @"0 to 100 points", [self numberOf:@"pageGap" from:0 to:100 otherwise:12]),
         row(@"Seamless background", @"Match the background to the page color", [self switchOf:@"seamlessBackground" otherwise:NO]),
+        row(@"Highlight current line", @"Show a faint band behind the line at the cursor", [self switchOf:@"highlightLine" otherwise:NO]),
         row(@"Link style", @"For links with a box around them in the PDF", [self choiceOf:@"links" among:@[@"Original", @"Underlined", @"Hidden"] stored:@[@"boxes", @"underline", @"hidden"]]),
     ])];
     if (NSBundle.mainBundle.bundleIdentifier) {
@@ -594,7 +595,7 @@ void shell_offer_settings(const uint8_t *domain, size_t n) {
     @autoreleasepool {
         shell_use_settings(domain, n);
         g_settings = [Settings new];
-        for (NSString *key in @[@"closing", @"opening", @"opensWhereStopped", @"theme", @"lightTheme", @"darkTheme", @"links", @"titleBar", @"tabs", @"pageGap", @"seamlessBackground", @"icon"]) [g_store addObserver:g_settings forKeyPath:key options:0 context:NULL];
+        for (NSString *key in @[@"closing", @"opening", @"opensWhereStopped", @"theme", @"lightTheme", @"darkTheme", @"links", @"titleBar", @"tabs", @"pageGap", @"seamlessBackground", @"highlightLine", @"icon"]) [g_store addObserver:g_settings forKeyPath:key options:0 context:NULL];
         [g_settings wearTheme];
         keep_icon();
         NSMenu *menu = NSApp.mainMenu.itemArray.firstObject.submenu;

@@ -42,6 +42,8 @@ struct Tab {
     asked_beside: Vec<Need> = []
     /// The part of a page that the preview shows, once it is drawn.
     figure: Option<Figure> = .None
+    /// The cursor with its letter, as it was last seen.
+    block: Option<Block> = .None
     mouse: Mouse = Mouse {}
     /// The height of the text of a note while it is written in its card.
     writing: Option<f32> = .None
@@ -242,6 +244,8 @@ fn Tab.take_answer(mut tab: Tab, mut sh: ui.Window, move got: Got) needs { ui.Wi
         if small { tab.small_took = got.took } else { tab.sharp_took = got.took }
         // a page that is only in the preview is far from here
         if !is_kept(tab.session.view, page, small) { return }
+        // its letter may look different there
+        if tab.block is .Some(b) && b.of.cursor.page == page { tab.drop_block(mut sh) }
         tab.sheets.add(mut sh, tab.session.view, Sheet { page, small, look: got.ask.look, picture: move picture })
         let (first, end) = tab.session.view.visible()
         tab.changed = tab.changed || page >= first && page < end
@@ -340,6 +344,7 @@ fn Tab.leave_bookmark(tab: Tab) needs { Defaults, std.sys.Clock } {
 /// Lets go of what can be drawn again, but for what is to be there when this tab comes back.
 fn Tab.rest(mut tab: Tab, mut sh: ui.Window, kept: Kept) needs { ui.WindowHost } {
     tab.drop_figure(mut sh)
+    tab.drop_block(mut sh)
     let (first, end) = if kept == .Nothing { (0u64, 0u64) } else { tab.in_view() }
     tab.sheets.rest(mut sh, first, std.num.min(end, first + MOST_KEPT), kept == .All)
 }

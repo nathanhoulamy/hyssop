@@ -93,6 +93,8 @@ struct App {
     /// Where the document that is being chosen opens, if it is not as the settings say.
     how: Option<Opening> = .None
     strip: Strip = Strip {}
+    /// Around the cursor after a jump, while it fades.
+    glow: Option<Glow> = .None
     /// How high the title bar is, or 0 without one: if it is not wanted, and in full screen.
     title_bar: f32 = 0.0
     talk: Talk = Talk {}
@@ -175,6 +177,7 @@ fn App.settle(mut a: App, mut sh: ui.Window, held: bool) -> bool needs { ui.Wind
     // the last frame may still show another tab
     if !held { for i in 0..a.tabs.len() { if i != at { a.tabs[i].sheets.leave_card(mut sh) } } }
     let view = a.tabs[at].session.view
+    a.tabs[at].settle_block(mut sh, a.theme_on(a.tabs[at].sheets.look))
     a.tabs[at].sheets.settle(mut sh, view, view.height_in(a.room()))
 }
 
@@ -693,6 +696,7 @@ fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.C
         let choosing = a.tabs[a.at].choose_on(a.tabs[a.at].rows_to_choose_from())
         if a.ticking && std.perf.now_ns() > a.ticked + LATE_TICK_NS { a.tick(std.perf.now_ns()) }
         let held = a.holds(std.perf.now_ns())
+        if !held { a.glow_after_jump(std.perf.now_ns()) }
         let uploading = a.settle(mut sh, held)
         if bench.on { if !bench.turn(mut a, sh, held) { break } }
         if a.tabs[a.at].session.copied.clone() is .Some(text) {
@@ -719,7 +723,7 @@ fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.C
         if !a.ticking { a.ticked = std.perf.now_ns() }
         // while the last frame stays, the pages wait with it, and the answer of the engine is looked for at once
         let scrolls = !held && (a.tabs[a.at].session.view.moves() || a.wheel.goes_on(std.perf.now_ns()))
-        let (moving, was_moving) = (scrolls || a.strip.moves(), a.ticking)
+        let (moving, was_moving) = (scrolls || a.strip.moves() || a.glow is .Some(_), a.ticking)
         a.ticking = moving
         if was_moving && !moving { a.show_pointer(mut sh, w) }
         let kind = w.step_host_with(a, mut sh, draw)
@@ -782,6 +786,10 @@ fn App.tick(mut a: App, now: u64) {
     a.due = true
     // while the last frame stays and cannot be made again, the strip waits with it
     if a.on_show() is .None { a.strip.ticked = now } else if a.strip.moves() { a.strip.tick(now) }
+    if a.glow is .Some(g) {
+        a.glow = g.after(now)
+        a.changed = true
+    }
     if !a.tabs[a.at].session.view.moves() { return }
     a.tabs[a.at].session.view.glide(now)
     a.changed = true

@@ -1,0 +1,223 @@
+/// The cursor as it is seen on a page: a solid block with its letter in another colour, as in a terminal, a faint band behind its line
+/// for who wants that, and the glow around it after a jump. What it does is in `session`.
+namespace reader
+
+/// Of the height of a letter: no block is narrower than this, or it is lost on an `i` or a dot.
+const LEAST_WIDE: f32 = 0.45
+/// How much of the light between paper and ink a letter has to be away from its ground to count as one.
+const FAINTEST: f32 = 0.08
+
+/// Contrast of the band behind the line to the paper, which is less than any selection has, and how far it goes beyond the line at both
+/// sides, of the height of the line.
+const BAND_CONTRAST: f64 = 1.1
+const BAND_BESIDE: f32 = 0.2
+/// The same over a scan, which is light or dark whatever the theme is.
+const BAND_OVER_PICTURE: Tint = Tint { rgb: 0x808080, alpha: 0.12 }
+
+/// The glow after a jump, all of which is to be tried out: how long it takes to fade, how far it goes around the block, of the height of
+/// the letter, how strong it is at first, as a contrast to the paper, and of how many layers its soft edge is made.
+const GLOW_NS: u64 = 400_000_000
+const GLOW_REACH: f32 = 0.7
+const GLOW_CONTRAST: f64 = 2.4
+const GLOW_LAYERS: u64 = 6
+
+/// The place of the block in the picture of its page, in pixels from the left and from the top with width and height, and its colours.
+@derive(Eq)
+struct Cut { cursor: Cursor, part: (u64, u64, u64, u64), columns: u64, rows: u64, look: Look, ground: u32, ink: u32 }
+
+/// The block with its letter on the graphics card.
+struct Block { of: Cut, image: ui.ImageId }
+
+/// The box of the block over a letter, which stays in its middle.
+fn block_over(box: [f32; 4]) -> [f32; 4] {
+    let more = std.f32.max(height(box) * LEAST_WIDE - wide(box), 0.0) * 0.5
+    [box[0] - more, box[1], box[2] + more, box[3]]
+}
+
+/// The cursor, unless it is there only for what the mouse has selected.
+fn Session.shown_cursor(s: Session) -> Option<Cursor> { if s.lent { .None } else { s.cursor } }
+
+priv fn nearest_pixel(point: f32, scale: f64, most: u64) -> u64 { std.f64.clamp(point.to_f64() * scale + 0.5, 0.0, most.to_f64()).to_u64() }
+
+/// What the block shows now, if there is a picture of its page. It has whole pixels of that, or its letter would be blurred.
+priv fn Tab.cut_wanted(tab: Tab, theme: Theme) -> Option<Cut> {
+    let c = tab.session.shown_cursor() ?? return .None
+    let box = block_over(tab.session.box_of(c) ?? return .None)
+    let sheet = tab.sheets.all[tab.sheets.index_of(c.page) ?? return .None]
+    let (columns, rows) = (sheet.picture.width, sheet.picture.height)
+    let (across, down) = (columns.to_f64() / tab.session.view.pages[c.page].0, rows.to_f64() / tab.session.view.pages[c.page].1)
+    let (x, y) = (nearest_pixel(box[0], across, columns - 1), nearest_pixel(box[1], down, rows - 1))
+    let part = (x, y, std.num.max(nearest_pixel(box[2], across, columns), x + 1) - x, std.num.max(nearest_pixel(box[3], down, rows), y + 1) - y)
+    .Some(Cut { cursor: c, part, columns, rows, look: sheet.look, ground: theme.cursor, ink: read_on(theme.page, theme.cursor) })
+}
+
+/// Gives the graphics card the block of now, cut out of the page that is drawn already, so that the engine has nothing to do for it.
+fn Tab.settle_block(mut tab: Tab, mut sh: ui.Window, theme: Theme) needs { ui.WindowHost } {
+    let wanted = tab.cut_wanted(theme) ?? return
+    if tab.block is .Some(b) && b.of == wanted { return }
+    let i = tab.sheets.index_of(wanted.cursor.page) ?? return
+    let pixels = lettered(tab.sheets.all[i].picture.cut(wanted.part).view_of(), wanted)
+    let before = if tab.block is .Some(b) { b.image } else { ui.ImageId.none() }
+    tab.block = .Some(Block { of: wanted, image: sh.replace_image(before, pixels.view_of(), wanted.part.2, wanted.part.3) })
+}
+
+fn Tab.drop_block(mut tab: Tab, mut sh: ui.Window) needs { ui.WindowHost } {
+    if tab.block is .Some(b) { sh.release_image(b.image) }
+    tab.block = .None
+}
+
+/// How light a pixel of a drawn page is over the paper, from 0 to 1, in the steps that the eye sees.
+priv fn lightness(px: u32, paper: f64) -> f32 {
+    let cover = (px >> 24).to_f64() / 255.0
+    let ink = if cover > 0.0 { luminance((px & 255) << 16 | px & 0xff00 | (px >> 16) & 255) } else { 0.0 }
+    from_linear((paper + (ink - paper) * cover).to_f32())
+}
+
+/// These pixels in two colours. What most of them have is the ground, whatever it was: paper, a coloured box or a scan. What is farthest from
+/// it is the ink, and all between is as far between the two as it was.
+priv fn lettered(pixels: [u8], cut: Cut) -> std.bytes.Bytes {
+    let paper = luminance(cut.look.paper)
+    let lights: Vec<f32> = Vec.with_capacity(pixels.len / 4)
+    let counts: [u64; 256] = [0; 256]
+    // most pixels are as the one before
+    let (last, light) = (0u32, lightness(0, paper))
+    for i in 0..pixels.len / 4 {
+        let px = std.bytes.load_u32_le(pixels, i * 4)
+        if px != last {
+            last = px
+            light = lightness(px, paper)
+        }
+        lights.push(light)
+        counts[(std.f32.clamp(light, 0.0, 1.0) * 255.0 + 0.5).to_u64()] += 1
+    }
+    let (middle, below): (u64, u64) = (0, counts[0])
+    while below * 2 < lights.len() {
+        middle += 1
+        below += counts[middle]
+    }
+    let ground = middle.to_f32() / 255.0
+    let most = FAINTEST
+    for l in lights { most = std.f32.max(most, std.f32.abs(l - ground)) }
+    let out = std.bytes.Bytes.with_capacity(pixels.len)
+    let (before, becomes): (f32, u32) = (-1.0, 0)
+    for l in lights {
+        if l != before {
+            before = l
+            // what is that faint is no letter, but the grain of the paper
+            let rgb = if most > FAINTEST { mixed(cut.ground, cut.ink, std.f32.abs(l - ground) / most) } else { cut.ground }
+            becomes = 0xff000000 | (rgb & 255) << 16 | rgb & 0xff00 | rgb >> 16
+        }
+        out.push_u32_le(becomes)
+    }
+    out
+}
+
+/// The block, over all that is drawn of the page. Without a picture there is no letter to show either.
+fn draw_cursor(tab: Tab, mut v: ui.View<Msg>, styles: Styles, page: u64, width: f32, height: f32) {
+    let c = tab.session.shown_cursor() ?? return
+    if c.page != page { return }
+    if tab.block is .Some(b) && b.of.cursor == c {
+        let (across, down) = (width / b.of.columns.to_f32(), height / b.of.rows.to_f32())
+        let (x, y, wide, high) = b.of.part
+        v.col("cursor", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x.to_f32() * across, top: y.to_f32() * down } }) { v => v.image("letter", ui.Size { w: wide.to_f32() * across, h: high.to_f32() * down }, b.image) }
+    } else if tab.session.box_of(c) is .Some(box) { draw_box(mut v, "cursor", styles.cursor, block_over(box), (tab.session.view.page_scale(page) / tab.session.view.scale).to_f32()) }
+}
+
+/// Of the paper of a page, and so as warm as that is.
+fn Look.band(l: Look) -> u32 { mixed_away(l.paper, l.text, BAND_CONTRAST) }
+
+/// The line of the cursor, as wide as it is in its column.
+fn draw_band(tab: Tab, mut v: ui.View<Msg>, page: u64, look: Look, covered: bool, scale: f32) {
+    let c = tab.session.shown_cursor() ?? return
+    let text = tab.session.texts.get_view(page) ?? return
+    if c.page != page { return }
+    let box = text.lines[text.line_of(c.at)].box
+    let beside = height(box) * BAND_BESIDE
+    draw_box(mut v, "band", v.style(tint(if covered { BAND_OVER_PICTURE } else { Tint { rgb: look.band(), alpha: 1.0 } })), [box[0] - beside, box[1], box[2] + beside, box[3]], scale)
+}
+
+/// A glow that fades: around which letter of which tab, since when, and the time of the frame that is seen.
+@derive(Copy)
+struct Glow { tab: u64, cursor: Cursor, since: u64, now: u64 }
+
+/// In a later frame, or none once it is over.
+fn Glow.after(g: Glow, now: u64) -> Option<Glow> { if now >= g.since + GLOW_NS { .None } else { .Some(Glow { now: std.num.max(now, g.since), ..g }) } }
+
+/// From 1 to 0, fast at first.
+fn Glow.strength(g: Glow) -> f32 {
+    let left = 1.0 - (g.now - g.since).to_f32() / GLOW_NS.to_f32()
+    left * left
+}
+
+/// Begins to glow where a jump has led. Another jump begins again there. For who wants less motion nothing fades.
+fn App.glow_after_jump(mut a: App, now: u64) needs { Mac } {
+    let cursor = a.tabs[a.at].session.take_landing() ?? return
+    if Mac.reduces_motion() { return }
+    a.glow = .Some(Glow { tab: a.tabs[a.at].id, cursor, since: now, now })
+    a.changed = true
+}
+
+/// Under the letters, in layers around the block.
+fn draw_glow(tab: Tab, mut v: ui.View<Msg>, glow: Glow, page: u64, theme: Tint, scale: f32) {
+    if glow.cursor.page != page || tab.session.shown_cursor() != .Some(glow.cursor) { return }
+    let box = tab.session.box_of(glow.cursor) ?? return
+    let block = block_over(box)
+    for k in 0..GLOW_LAYERS {
+        let reach = height(box) * GLOW_REACH * (k + 1).to_f32() / GLOW_LAYERS.to_f32()
+        let layer = v.style(ui.Style { radius: reach * scale, ..tint(Tint { alpha: theme.alpha * glow.strength() / GLOW_LAYERS.to_f32(), ..theme }) })
+        draw_box(mut v, "glow $k", layer, [block[0] - reach, block[1] - reach, block[2] + reach, block[3] + reach], scale)
+    }
+}
+
+test "cursor: the block is as wide as its letter, but for a narrow one, which stays in its middle at every size" {
+    assert block_over([10.0, 20.0, 18.0, 30.0]) == [10.0, 20.0, 18.0, 30.0]
+    for size in [1.0f32, 10.0, 64.0] {
+        let box = block_over([5.0 * size, 0.0, 5.2 * size, size])
+        assert std.f32.abs(wide(box) - size * LEAST_WIDE) < 0.01 && std.f32.abs(center(box) - 5.1 * size) < 0.01 && height(box) == size
+    }
+}
+
+test "cursor: its letter gets the ink of the block, on paper, in a coloured box and in a scan" {
+    let cut = Cut { cursor: Cursor { page: 0, at: 0 }, part: (0, 0, 5, 1), columns: 5, rows: 1, look: Look { kept: false, paper: 0x1d2021, text: 0xebdbb2 }, ground: 0x83a598, ink: 0x1d2021 }
+    // clear paper with ink of the theme, white on a dark blue, and black on the white of a scan
+    for (ground, ink) in [(0u32, 0xffb2dbebu32), (0xff602010, 0xffffffff), (0xfff8fafa, 0xff101010)] {
+        let pixels = std.bytes.Bytes.new()
+        for px in [ground, ground, ink, ground, ground] { pixels.push_u32_le(px) }
+        let out = lettered(pixels.view_of(), cut)
+        assert [std.bytes.load_u32_le(out.view_of(), i * 4) for i in 0..5] == [0xff98a583, 0xff98a583, 0xff21201d, 0xff98a583, 0xff98a583]
+        // a space has no letter
+        assert std.bytes.load_u32_le(lettered(out.view_of()[0..8], cut).view_of(), 0) == 0xff98a583
+    }
+}
+
+test "cursor: the glow fades from the first frame on, is over in its time, and leaves nothing that has to be drawn" {
+    let glow = Glow { tab: 1, cursor: Cursor { page: 0, at: 0 }, since: 1000, now: 1000 }
+    assert glow.strength() == 1.0 && glow.after(0) is .Some(early) && early.strength() == 1.0
+    let last: f32 = 1.0
+    for i in 1u64..10 {
+        let g = glow.after(1000 + GLOW_NS * i / 10) ?? glow
+        assert g.strength() < last && g.strength() > 0.0
+        last = g.strength()
+    }
+    assert glow.after(1000 + GLOW_NS) is .None
+}
+
+test "cursor: jumps glow where they lead, once, and small moves, scrolling and a phrase that is nowhere do not" {
+    let s = reading()
+    let _ = s.type_keys("w")
+    for keys in ["j", "w", ")", "\u{4}", "k", "l", "yG"] {
+        let _ = s.type_keys(keys)
+        assert s.take_landing() is .None
+    }
+    let _ = s.type_keys("ma")
+    for keys in ["G", "gg", "2G", "'a", "\u{f}", "\t"] {
+        let _ = s.type_keys(keys)
+        assert s.take_landing() == s.cursor && s.cursor is .Some(_) && s.take_landing() is .None
+    }
+    // it waits for the page that it leads to
+    let _ = s.texts.remove(0)
+    let _ = s.type_keys("Ggg")
+    assert s.pending is .Some(_) && s.take_landing() is .None
+    let _ = s.type_keys("j")
+    assert s.take_landing() is .None
+}

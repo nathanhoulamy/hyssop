@@ -25,7 +25,8 @@ struct Theme {
     chosen: u32
     chosen_text: u32
     selection: Tint
-    cursor: Tint
+    /// Behind the letter of the cursor, which is solid.
+    cursor: u32
     /// What a search found, and the one of them where we are.
     found: Tint
     found_here: Tint
@@ -47,7 +48,7 @@ const PLAIN_LIGHT: Theme = Theme {
     chosen: 0xe4e4e9
     chosen_text: 0x000000
     selection: Tint { rgb: 0x0a64d6, alpha: 0.25 }
-    cursor: Tint { rgb: 0x0a64d6, alpha: 0.45 }
+    cursor: 0x0a64d6
     found: Tint { rgb: 0xf0b400, alpha: 0.45 }
     found_here: Tint { rgb: 0xff7a00, alpha: 0.6 }
     hint: 0xffd60a
@@ -66,7 +67,7 @@ const PLAIN_DARK: Theme = Theme {
     chosen: 0x424247
     chosen_text: 0xffffff
     selection: Tint { rgb: 0x4a9eff, alpha: 0.2 }
-    cursor: Tint { rgb: 0x4a9eff, alpha: 0.35 }
+    cursor: 0x4a9eff
     found: Tint { rgb: 0xffd60a, alpha: 0.12 }
     found_here: Tint { rgb: 0xff9f0a, alpha: 0.25 }
     hint: 0xffd60a
@@ -83,6 +84,9 @@ const CHOSEN_SEEN: (f64, f64) = (1.25, 1.35)
 
 /// Contrast that a text needs at least to be read with ease, by WCAG 2.
 const READ: f64 = 4.5
+
+/// Contrast that the block of the cursor has to the paper, as WCAG 2 asks for what is no text.
+const CURSOR_SEEN: f64 = 3.0
 
 /// A theme from three colours. The others are mixed of them, as strong as it takes to be seen and to be read.
 fn Theme.of(paper: u32, text: u32, accent: u32) -> Theme {
@@ -102,7 +106,7 @@ fn Theme.of(paper: u32, text: u32, accent: u32) -> Theme {
         chosen
         chosen_text: read_on(text, chosen)
         selection: Tint.seen(accent, paper, 1.3)
-        cursor: Tint.seen(accent, paper, 1.7)
+        cursor: mixed_until(text, accent, 1.0, paper, CURSOR_SEEN)
         found: Tint.seen(found, paper, 1.3)
         found_here: Tint.seen(here, paper, 1.7)
         hint: found
@@ -241,8 +245,10 @@ priv fn is_readable(t: Theme, least: f64) -> bool {
     let read = contrast(t.bar_text, t.bar) >= least && contrast(t.hint_text, t.hint) >= 7.0 && contrast(t.bar_text, t.raised) >= least && contrast(t.bar_dim, t.raised) >= 3.5
     // the chosen row of a list
     let rows = contrast(t.chosen_text, t.chosen) >= READ && contrast(t.chosen, t.raised) >= 1.18
-    for tint in [t.selection, t.cursor, t.found, t.found_here] { if contrast(t.text, tint.over(t.page)) < 2.4 || contrast(tint.over(t.page), t.page) < 1.2 { return false } }
-    read && rows && contrast(t.found.over(t.page), t.found_here.over(t.page)) >= 1.1
+    for tint in [t.selection, t.found, t.found_here] { if contrast(t.text, tint.over(t.page)) < 2.4 || contrast(tint.over(t.page), t.page) < 1.2 { return false } }
+    // the cursor, whose letter `read_on` takes care of, and the band behind its line, which is weaker than all else
+    let cursor = contrast(t.cursor, t.page) >= CURSOR_SEEN && contrast(Look { paper: t.page, text: t.text }.band(), t.page) < contrast(t.selection.over(t.page), t.page)
+    read && rows && cursor && contrast(t.found.over(t.page), t.found_here.over(t.page)) >= 1.1
 }
 
 test "theme: text can be read on everything that lies under it, and what lies over a page can be seen" {
