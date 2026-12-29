@@ -14,7 +14,7 @@ const UNDER_POINTER: f32 = 0.6
 // ponytail: a page with more has no lines under its links; keep them with the page if somebody meets one
 const MOST_COMPARED: u64 = 300_000
 
-fn Theme.underline(t: Theme) -> Tint { Tint { rgb: mixed_away(t.page, t.cursor.rgb, LINE_CONTRAST), alpha: 1.0 } }
+fn Theme.underline(t: Theme) -> Tint { Tint { rgb: mixed_away(t.page, t.cursor, LINE_CONTRAST), alpha: 1.0 } }
 fn Theme.under_pointer(t: Theme) -> Tint { Tint { alpha: t.selection.alpha * UNDER_POINTER, ..t.selection } }
 
 /// The lines under the words in the box of a link, in points: one for each line of the text.

@@ -83,7 +83,7 @@ ${indented(THEME_EXAMPLE)}
 Write a color as `#` and six digits. A line that starts with `#` is a comment, and so is anything after a second `#` on a line with a color. These are all the colors:
 
 $colours
-The last four lie on top of the page and can have an opacity: `30%`. In each part, `text` needs a contrast of at least $LEAST_CONTRAST to `paper`. If a theme has a mistake, Hyssop doesn't use it, and the window and `hyssop check` say why. A theme with the name of a built-in one replaces it. A theme file can be up to ${MOST_THEME_FILE / 1024} KB.
+The last three lie on top of the page and can have an opacity: `30%`. The cursor is always solid, so an opacity after `cursor` has no effect. In each part, `text` needs a contrast of at least $LEAST_CONTRAST to `paper`. If a theme has a mistake, Hyssop doesn't use it, and the window and `hyssop check` say why. A theme with the name of a built-in one replaces it. A theme file can be up to ${MOST_THEME_FILE / 1024} KB.
 
 Built-in themes with light colors: ${bundled_names(false)}. With dark colors: ${bundled_names(true)}.
 

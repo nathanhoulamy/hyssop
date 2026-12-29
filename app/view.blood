@@ -19,8 +19,7 @@ const HINT_PAD: f32 = 4.0
 
 enum Msg { Typed { text: str }, Use { tool: Tool }, Chosen { row: u64 }, Act { what: TabAction }, ShowTab { at: u64 } }
 
-@derive(Copy)
-struct Styles { desk: ui.StyleId, selection: ui.StyleId, found: ui.StyleId, cursor: ui.StyleId, panel: ui.StyleId, arrived: ui.StyleId, hint: ui.StyleId, note: ui.StyleId, dim: ui.StyleId, under_pointer: ui.StyleId, underline: Option<ui.StyleId> }
+struct Styles { desk: ui.StyleId, selection: ui.StyleId, found: ui.StyleId, cursor: ui.StyleId, panel: ui.StyleId, arrived: ui.StyleId, hint: ui.StyleId, note: ui.StyleId, dim: ui.StyleId, under_pointer: ui.StyleId, underline: Option<ui.StyleId>, band: bool, glow: Option<(Glow, Tint)> }
 
 fn tint(t: Tint) -> ui.Style { ui.Style { bg: .Some(ui.Color.from_rgb(t.rgb, t.alpha)) } }
 
@@ -35,10 +34,12 @@ fn Styles.of(a: App, tab: Tab, mut v: ui.View<Msg>) -> Styles {
         desk: v.style(ui.Style { bg: colour(around.ground(tab.sheets.look, a.preferences.seamless)), clip_children: true }),
         selection: v.style(tint(page.selection)),
         found: v.style(tint(page.found)),
-        cursor: v.style(tint(page.cursor)),
+        cursor: v.style(ui.Style { bg: colour(page.cursor) }),
         arrived: v.style(tint(page.found_here)),
         under_pointer: v.style(tint(page.under_pointer())),
         underline: if a.preferences.links is .Underline { .Some(v.style(tint(page.underline()))) } else { .None },
+        band: a.preferences.highlights_line
+        glow: if a.glow is .Some(g) && g.tab == tab.id { .Some((g, Tint.seen(page.cursor, page.page, GLOW_CONTRAST))) } else { .None },
         hint: v.style(ui.Style { bg: colour(page.hint), color: colour(page.hint_text), border: .Some(ui.Color.from_rgb(page.hint_text, 0.25)), border_w: HAIRLINE, radius: 5.0, corners: .Squircle, font: ui.Font.sized(HINT_SIZE, ui.FACE_SEMIBOLD) }),
         // the lines of the system, or a note would change its height when it has been written
         note: v.style(ui.Style { color: colour(read_on(around.text, around.raised)), font: ui.Font { size_pt: LIST_TEXT, line_height: 16.0 } }),
@@ -132,6 +133,7 @@ fn draw_page(tab: Tab, mut v: ui.View<Msg>, styles: Styles, page: u64) {
             if !covered { draw_marks(tab, mut v, styles, page, look, 1.0) }
             draw_ink(tab, mut v, page, width, height)
             if covered { draw_marks(tab, mut v, styles, page, look, OVER_PICTURE) }
+            draw_cursor(tab, mut v, styles, page, width, height)
             draw_signs(tab, mut v, page, look)
             draw_hints(tab, mut v, styles, page)
         }
@@ -236,23 +238,22 @@ fn draw_preview(a: App, tab: Tab, mut v: ui.View<Msg>, styles: Styles) {
     draw_panel(tab, mut v, "preview", at, width * part + PREVIEW_PAD * 2.0, paper, ui.Insets.all(PREVIEW_PAD)) { v => v.image("figure", ui.Size { w: width * part, h: height * part }, figure.image) }
 }
 
-/// Highlights, what was found, the selection and the cursor.
+/// The band behind the line of the cursor, highlights, what was found, the selection, and the glow around the cursor.
 fn draw_marks(tab: Tab, mut v: ui.View<Msg>, styles: Styles, page: u64, look: Look, alpha: f32) {
+    let scale = (tab.session.view.page_scale(page) / tab.session.view.scale).to_f32()
+    if styles.band { draw_band(tab, mut v, page, look, alpha < 1.0, scale) }
     draw_highlights(tab, mut v, page, look, alpha)
     if !look.boxes {
         draw_under_pointer(tab, mut v, styles.under_pointer, page)
         if styles.underline is .Some(style) { draw_underlines(tab, mut v, style, page) }
     }
-    let scale = (tab.session.view.page_scale(page) / tab.session.view.scale).to_f32()
     if tab.session.guide.arrived is .Some(to) { if to.page == page { draw_box(mut v, "arrived", styles.arrived, to.head, scale) } }
     let text = tab.session.texts.get_view(page) ?? return
     let found = tab.session.matches_on(page)
     for k in 0..found.len() { draw_box(mut v, "found ${k}", styles.found, text.box_around(found[k]), scale) }
     let chosen = tab.session.selected_on(page)
     for k in 0..chosen.len() { draw_box(mut v, "selection ${k}", styles.selection, text.box_around(chosen[k]), scale) }
-    if tab.session.lent { return }
-    let c = tab.session.cursor ?? return
-    if c.page == page { draw_box(mut v, "cursor", styles.cursor, text.letters[c.at].box, scale) }
+    if styles.glow is .Some((glow, colour_of)) { draw_glow(tab, mut v, glow, page, colour_of, scale) }
 }
 
 fn draw_box(mut v: ui.View<Msg>, key: str, style: ui.StyleId, box: [f32; 4], scale: f32) {

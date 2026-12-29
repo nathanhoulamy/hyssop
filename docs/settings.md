@@ -27,6 +27,7 @@ Appearance:
 - **Tab bar position**: top (the default), bottom, left or right. The tab bar is shown when two or more tabs are open
 - **Page spacing**: 0 to 100 points, 12 by default. The space above the first page does not change
 - **Seamless background**: matches the background to the page color of the theme, or to white without one, so that the pages have no visible edges. Off by default. Scans and pages with their own background color keep a visible edge
+- **Highlight current line**: shows a faint band behind the line of text at the cursor. Off by default
 - **Link style**: for links with a box around them in the PDF, as LaTeX makes them: the original box (the default), a thin underline, or hidden. The pointer still becomes a hand over a link, and without the box the link under the pointer is tinted
 - **App icon**: the icon in Finder and the Dock. It stays when you update Hyssop
 
@@ -59,7 +60,8 @@ Hyssop mixes the other colors from these three. You can also set them yourself:
 | `raised` | lists, notes and buttons |
 | `chosen` `chosen-text` | the selected row of a list, and its text |
 | `hint` `hint-text` | the letters that `f` shows on links: background and text |
-| `selection` `cursor` `found` `found-here` | the selection, the cursor, search matches and the current match; these take an opacity, as in `selection = #c4a7e7 30%` |
+| `cursor` | the cursor, which is always solid: an opacity is accepted, but has no effect |
+| `selection` `found` `found-here` | the selection, search matches and the current match; these take an opacity, as in `selection = #c4a7e7 30%` |
 
 - Colors above the first heading apply to both parts, unless a part sets its own.
 - A file without headings is a light or a dark theme, depending on its paper.

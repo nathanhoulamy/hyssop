@@ -43,10 +43,11 @@ Two processes run from one binary, and a third while something is printed. The *
 | `packed` | the pixels of a drawn page in fewer bytes: the engine packs them, and what the window shows is unpacked and checked | none |
 | `sheets` | the drawn pages, packed, and what the graphics card has of them: the strips that are seen or near | `packed`, `viewport`, `theme` |
 | `figure` | the picture in a preview, cut out of a drawn page | `sheets`, `guide` |
-| `tab` | one open document: its session, its drawn pages and its talk with its engine | `session`, `sheets`, `figure`, `mouse`, `errands`, `printing`, `bookmark`, `wheel` |
+| `tab` | one open document: its session, its drawn pages and its talk with its engine | `session`, `sheets`, `figure`, `Block` in `cursor`, `mouse`, `errands`, `printing`, `bookmark`, `wheel` |
 | `mouse` | selecting with the mouse, what a click means, and the pinch | `session`, `Tab` in `tab` |
 | `surface` | what everything over the pages and the start page is made of: the material, the text field, and the distances and radii that they share | `theme`, `chooser` for cutting a text, `Msg` in `view` |
-| `view` | the pages with all that is marked on them, the line for commands, searches and messages, and the panels beside a place | everything above, `linkmark`, `Tool` in `popup`, `App` in `window` |
+| `view` | the pages with all that is marked on them, the line for commands, searches and messages, and the panels beside a place | everything above, `linkmark`, `cursor`, `Tool` in `popup`, `App` in `window` |
+| `cursor` | the part of `view` that draws the cursor: the solid block with its letter in another colour, cut out of the drawn page, the band behind its line, and the glow after a jump, whose numbers are all there | `view`, and everything above |
 | `popup` | the part of `view` that draws the tools beside a selection or a highlight, and the card of a note; what the tools do | `view`, and everything above |
 | `linkmark` | the part of `view` that marks the links whose box in the file is left out: the line under the words, and the tint of the one under the pointer | `view`, and everything above |
 | `editor` | writing in the card, with a text view of the system (`editor.m`) | `popup`, `App` in `window` |

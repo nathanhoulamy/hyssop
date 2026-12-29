@@ -44,6 +44,8 @@ priv fn Theme.colour_named(mut t: Theme, name: str, rgb: u32) -> bool {
         "chosen-text" => t.chosen_text = rgb
         "hint" => t.hint = rgb
         "hint-text" => t.hint_text = rgb
+        // an opacity may stand there, of when the cursor had one
+        "cursor" => t.cursor = rgb
         _ => { return false }
     }
     true
@@ -52,7 +54,6 @@ priv fn Theme.colour_named(mut t: Theme, name: str, rgb: u32) -> bool {
 priv fn Theme.tint_named(mut t: Theme, name: str, rgb: u32, alpha: Option<f32>) -> bool {
     match name {
         "selection" => t.selection = Tint { rgb, alpha: alpha ?? t.selection.alpha }
-        "cursor" => t.cursor = Tint { rgb, alpha: alpha ?? t.cursor.alpha }
         "found" => t.found = Tint { rgb, alpha: alpha ?? t.found.alpha }
         "found-here" => t.found_here = Tint { rgb, alpha: alpha ?? t.found_here.alpha }
         _ => { return false }
@@ -202,8 +203,8 @@ const COLOURS: [(str, str); 16] = [
     ("chosen-text", "The text in that row")
     ("hint", "The background of the letters that `f` shows on links")
     ("hint-text", "Those letters")
+    ("cursor", "The cursor")
     ("selection", "On the page: the selection")
-    ("cursor", "On the page: the cursor")
     ("found", "On the page: search matches")
     ("found-here", "On the page: the current match")
 ]
@@ -288,7 +289,7 @@ bar-dim = #575653 # base-700
 chosen = #dad8ce # base-150
 chosen-text = #100f0f # black
 selection = #4385be 35% # blue-400
-cursor = #205ea6 45% # blue-600
+cursor = #205ea6 # blue-600
 found = #d0a215 40% # yellow-400
 found-here = #da702c 55% # orange-400
 hint = #d0a215 # yellow-400
@@ -330,7 +331,7 @@ bar-dim = #a89984 # fg4
 chosen = #504945 # bg2
 chosen-text = #fbf1c7 # fg0
 selection = #a89984 15% # fg4
-cursor = #83a598 28% # bright blue
+cursor = #83a598 # bright blue
 found = #fabd2f 12% # bright yellow
 found-here = #fe8019 25% # bright orange
 hint = #fabd2f # bright yellow
@@ -498,9 +499,10 @@ accent = #b39ae8
 #     raised       lists, notes and buttons
 #     chosen       the selected row of a list; also chosen-text
 #     hint         the letters on links; also hint-text
+#     cursor       the cursor
 # These lie on top of the page and can have an opacity:
 #     selection = #7a4fd0 30%
-#     cursor, found, found-here
+#     found, found-here
 # To find mistakes in this file, run: hyssop check
 """
 
@@ -563,8 +565,8 @@ test "themes: a file says three colours or more, and what is wrong with it is to
     for (name, file) in BUNDLED { assert name.len() > 0 && why_not(file) == "" }
     let base = "paper = #FFFFFF\ntext=000000  # black\n\n# mine\naccent = #0000ff"
     assert theme_from(base)? == Theme.of(0xffffff, 0x000000, 0x0000ff)
-    let t = theme_from("$base\nselection = #ff0000 20%\nbar = #eeeeee\r\ncursor = #00ff00 # as thick as before")?
-    assert t.selection == Tint { rgb: 0xff0000, alpha: 0.2 } && t.bar == 0xeeeeee && t.cursor.rgb == 0x00ff00
+    let t = theme_from("$base\nselection = #ff0000 20%\nbar = #eeeeee\r\ncursor = #00ff00 45%")?
+    assert t.selection == Tint { rgb: 0xff0000, alpha: 0.2 } && t.bar == 0xeeeeee && t.cursor == 0x00ff00
     for (name, _) in COLOURS { assert name == "paper" || name == "text" || name == "accent" || t.colour_named(name, 0) || t.tint_named(name, 0, .None) }
     assert why_not("paper = #ffffff\ntext = #000000") == "missing color `accent`"
     let rest = "text = #000000\naccent = #0000ff"

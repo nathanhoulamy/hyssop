@@ -288,6 +288,7 @@ priv fn cap_font() -> ui.Font { ui.Font { size_pt: 11.0, face: ui.FACE_MEDIUM } 
 fn SheetStyles.of(t: Theme, mut v: ui.View<Msg>) -> SheetStyles {
     let start = mixed(t.raised, t.bar_text, 0.05)
     let (words, dim) = (colour(read_on(t.bar_text, start)), colour(read_on(t.bar_dim, start)))
+    let own = Tint.seen(t.cursor, start, 1.7)
     let cap = ui.Style { bg: colour(mixed(t.raised, t.bar_text, 0.08)), border: t.edge(), border_w: HAIRLINE, radius: 4.5 }
     SheetStyles {
         panel: v.style(raised(t))
@@ -295,9 +296,9 @@ fn SheetStyles.of(t: Theme, mut v: ui.View<Msg>) -> SheetStyles {
         words: v.style(ui.Style { color: words, font: small_font() })
         dim: v.style(ui.Style { color: dim, font: small_font() })
         cap: v.style(cap)
-        own: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(t.cursor.rgb, t.cursor.alpha)), border: .Some(ui.Color.from_rgb(t.cursor.rgb, 0.7)), ..cap })
+        own: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(own.rgb, own.alpha)), border: .Some(ui.Color.from_rgb(own.rgb, 0.7)), ..cap })
         letters: v.style(ui.Style { color: colour(read_on(t.text, mixed(t.raised, t.bar_text, 0.08))), font: cap_font() })
-        own_letters: v.style(ui.Style { color: colour(read_on(t.text, t.cursor.over(start))), font: cap_font() })
+        own_letters: v.style(ui.Style { color: colour(read_on(t.text, own.over(start))), font: cap_font() })
         start: v.style(ui.Style { bg: colour(start), radius: FILL_RADIUS, corners: .Squircle })
         lacking: v.style(ui.Style { color: dim, font: ui.Font { align: .Right, ..cap_font() } })
         clip: v.style(ui.Style { clip_children: true })
