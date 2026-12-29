@@ -64,6 +64,8 @@ struct Session {
     cursor: Option<Cursor> = .None
     /// Where `j` and `k` go down, in points of the page.
     column: f32 = 0.0
+    /// `h` and `l` go on in the column beside theirs, as the settings say.
+    crosses_columns: bool = false
     selection: Option<Selection> = .None
     /// The cursor is there only for what the mouse has selected: it is not shown, and goes when the selection ends.
     lent: bool = false
@@ -266,7 +268,7 @@ fn Session.move_cursor(mut s: Session, motion: Motion, times: u64) {
     let empty: u64 = 0
     while left > 0 {
         if !s.has_text(page, Pending.Move { motion, times: left }) { return }
-        let next: Option<u64> = if s.texts.get_view(page) is .Some(text) { text.move_by(motion, at, s.column) } else { .None }
+        let next: Option<u64> = if s.texts.get_view(page) is .Some(text) { if s.beside_line(text, motion, at) is .Some(beside) { .Some(beside) } else { text.move_by(motion, at, s.column) } } else { .None }
         if next is .Some(i) {
             at = next
             s.cursor = .Some(Cursor { page, at: i })
@@ -284,6 +286,13 @@ fn Session.move_cursor(mut s: Session, motion: Motion, times: u64) {
         at = .None
     }
     s.settle_cursor(motion)
+}
+
+/// Where `h` and `l` go from the end of a line if they change columns. What is selected or operated on never does: it would take the rest of
+/// one column and the beginning of the other.
+priv fn Session.beside_line(s: Session, text: Text, motion: Motion, at: Option<u64>) -> Option<u64> {
+    if !s.crosses_columns || s.operation is .Some(_) || s.selection is .Some(_) { return .None }
+    if motion is .Left | .Right { text.across(at ?? return .None, motion is .Right) } else { .None }
 }
 
 /// `y)` in the last sentence of the document has no next sentence to go up to, and takes what is left.
@@ -615,4 +624,24 @@ test "session: marks and jumps bring back the page and the cursor" {
     assert s.cursor == end
     let _ = s.type_keys("'z")
     assert s.cursor == end && (s.message.clone() ?? "") == "Mark z is not set"
+}
+
+priv fn Session.line_here(s: Session) -> Option<u64> {
+    let c = s.cursor ?? return .None
+    let text = s.texts.get_view(c.page) ?? return .None
+    .Some(text.line_of(c.at))
+}
+
+test "session: h and l change columns only if the settings say so, and never while something is selected" {
+    let s = Session { view: Viewport { pages: [(300.0, 200.0)], width: 300.0, height: 200.0, scale: 1.0 } }
+    s.take_text(0, said([("left", 0.0, 0.0), ("more", 0.0, 12.0), ("right", 100.0, 0.0), ("rest", 100.0, 12.0)]))
+    let _ = s.type_keys("w0$$l")
+    let stayed = s.line_here()
+    s.crosses_columns = true
+    let _ = s.type_keys("l")
+    let gone = s.line_here()
+    let _ = s.type_keys("h")
+    let back = s.line_here()
+    let _ = s.type_keys("vl")
+    assert (stayed, gone, back, s.line_here()) == (.Some(0), .Some(2), .Some(0), .Some(0))
 }

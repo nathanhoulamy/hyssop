@@ -37,7 +37,7 @@ The menus show the shortcut for each item too. Items you can't use right now are
 | `go` | change the reading order, for the rare page whose text comes out scrambled |
 | `Esc` | close a preview, end the selection, close a note, clear the search marks, or hide the cursor, in this order |
 
-The cursor appears when you first move by word, sentence or paragraph. Then `h` `j` `k` `l` and the arrow keys move it by letter and line, and `0` and `$` go to the start and end of the line.
+The cursor appears when you first move by word, sentence or paragraph. Then `h` `j` `k` `l` and the arrow keys move it by letter and line, and `0` and `$` go to the start and end of the line. In papers with columns, `h` and `l` can also go from one column to the next: turn on [**Move between columns**](settings.md#settings) in Settings.
 
 If the page is wider than the window, `h` and `l` move it sideways. With a cursor, the page follows on its own.
 

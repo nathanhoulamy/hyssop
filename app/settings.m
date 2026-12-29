@@ -506,6 +506,7 @@ static NSArray<NSString *> *g_themes;
 - (NSTabViewItem *)reading {
     return pane(@"Reading", @"book", @[group(@[
         row(@"Highlight current line", @"Show a band behind the line at the cursor", [self switchOf:@"highlightLine" otherwise:NO]),
+        row(@"Move between columns", @"Press h or l at the end of a line to change columns", [self switchOf:@"crossColumns" otherwise:NO]),
         row(@"Link style", @"For links with a box around them in the PDF", [self choiceOf:@"links" among:@[@"Original", @"Underlined", @"Hidden"] stored:@[@"boxes", @"underline", @"hidden"]]),
         row(@"Page spacing", @"0 to 100 points", [self numberOf:@"pageGap" from:0 to:100 otherwise:12]),
     ])]);
@@ -609,7 +610,7 @@ void shell_offer_settings(const uint8_t *domain, size_t n) {
     @autoreleasepool {
         shell_use_settings(domain, n);
         g_settings = [Settings new];
-        for (NSString *key in @[@"closing", @"opening", @"opensWhereStopped", @"theme", @"lightTheme", @"darkTheme", @"links", @"titleBar", @"tabs", @"pageGap", @"seamlessBackground", @"highlightLine", @"icon"]) [g_store addObserver:g_settings forKeyPath:key options:0 context:NULL];
+        for (NSString *key in @[@"closing", @"opening", @"opensWhereStopped", @"theme", @"lightTheme", @"darkTheme", @"links", @"titleBar", @"tabs", @"pageGap", @"seamlessBackground", @"highlightLine", @"crossColumns", @"icon"]) [g_store addObserver:g_settings forKeyPath:key options:0 context:NULL];
         [g_settings wearTheme];
         keep_icon();
         NSMenu *menu = NSApp.mainMenu.itemArray.firstObject.submenu;

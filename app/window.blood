@@ -650,6 +650,7 @@ fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.C
             let _ = sh.set_title(title)
         }
         a.prefer(move Preferences.from { name => read_stored(name) })
+        a.tabs[a.at].session.crosses_columns = a.preferences.crosses_columns
         a.title_bar = if a.preferences.title_bar { Mac.title_height().to_f32() } else { 0.0 }
         let laid_out = w.rect_of(ui.key("window"))
         if (if laid_out is .Some(_) { laid_out } else { size_at_first(sh) }) is .Some(rect) {

@@ -368,6 +368,11 @@ fn Text.starts_sentence(t: Text, i: u64) -> bool {
 }
 
 /// The motions of Vim: `w b e j k } { ) ( h l 0 $`.
+/// How many heights of a line the one beside it may be higher or lower: columns are seldom level, and have gaps between paragraphs.
+const LINES_AWAY: f32 = 3.0
+/// What a point to the side counts against a point up or down, when the nearest line of another column is looked for.
+const ASIDE: f32 = 0.2
+
 @derive(Copy, Eq)
 enum Motion { Word, Back, End, Down, Up, Next, Prev, NextSentence, PrevSentence, Left, Right, First, Last }
 
@@ -431,6 +436,26 @@ fn Text.move_by(t: Text, m: Motion, i: Option<u64>, x: f32) -> Option<u64> {
             .Some(t.nearest(t.lines[k], x))
         }
     }
+}
+
+/// From the end of a line the beginning of the one beside it at the same height, and from the beginning the end of the one before. None from
+/// within a line, or with nothing beside it.
+fn Text.across(t: Text, at: u64, rightward: bool) -> Option<u64> {
+    let line = t.lines[t.line_of(at)]
+    if at != (if rightward { line.b - 1 } else { line.a }) { return .None }
+    let best: Option<u64> = .None
+    let least: f32 = 3e38
+    for l in t.lines {
+        if (if rightward { l.box[0] < line.box[2] } else { l.box[2] > line.box[0] }) { continue }
+        let (up, aside) = (std.f32.abs(l.box[1] + l.box[3] - line.box[1] - line.box[3]) / 2.0, if rightward { l.box[0] - line.box[2] } else { line.box[0] - l.box[2] })
+        // of those at one height the nearest: a page may have three columns
+        let far = up + aside * ASIDE
+        if up <= height(line.box) * LINES_AWAY && far < least {
+            least = far
+            best = .Some(if rightward { l.a } else { l.b - 1 })
+        }
+    }
+    best
 }
 
 /// The letter of a line that is under `x`, or the nearest one.
@@ -595,6 +620,23 @@ test "text: the order is the one of the content, and columns are not mixed" {
     let s = ""
     for l in t.letters { std.text.push_char(mut s, std.text.Char(l.u)) }
     assert s == "A\nB\nC\nD"
+}
+
+/// The line beside line `k`.
+priv fn Text.line_across(t: Text, k: u64, rightward: bool) -> Option<u64> {
+    let to = t.across(if rightward { t.lines[k].b - 1 } else { t.lines[k].a }, rightward) ?? return .None
+    .Some(t.line_of(to))
+}
+
+test "text: from the end of a line it goes across to the nearest line of the next column, and back" {
+    let t = said([("left one", 0.0, 0.0), ("left two", 0.0, 12.0), ("left end", 0.0, 100.0), ("mid one", 100.0, 1.0), ("mid two", 100.0, 13.0), ("right one", 200.0, 0.0), ("right two", 200.0, 12.0)])
+    assert t.line_across(0, true) == .Some(3) && t.line_across(1, true) == .Some(4) && t.line_across(4, true) == .Some(6)
+    assert t.line_across(6, false) == .Some(4) && t.line_across(3, false) == .Some(0)
+    // nothing is beside these
+    assert t.line_across(2, true) is .None && t.line_across(5, true) is .None && t.line_across(0, false) is .None
+    // it begins at the edge of the other line, and only from the edge of its own
+    assert t.across(t.lines[0].b - 1, true) == .Some(t.lines[3].a) && t.across(t.lines[3].a, false) == .Some(t.lines[0].b - 1)
+    assert t.across(t.lines[0].a, true) is .None && t.across(t.lines[0].b - 1, false) is .None
 }
 
 test "text: a line from right to left stays in the order in which it is read" {

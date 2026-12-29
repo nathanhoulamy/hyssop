@@ -21,6 +21,7 @@ General:
 Reading:
 
 - **Highlight current line**: shows a band behind the line of text at the cursor. Off by default
+- **Move between columns**: at the end of a line, `l` goes to the line beside it in the next column, and at the start of a line, `h` goes back. While you select text, they stay in their line. Off by default
 - **Link style**: for links with a box around them in the PDF, as LaTeX makes them: the original box (the default), a thin underline, or hidden. The pointer still becomes a hand over a link, and without the box the link under the pointer is tinted
 - **Page spacing**: 0 to 100 points, 12 by default. The space above the first page does not change
 

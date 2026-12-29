@@ -87,6 +87,10 @@ fn all_settings() -> Vec<Setting> {
             SettingValue { word: "no", stored: "0", does: "only the cursor is shown" }
             SettingValue { word: "yes", stored: "1", does: "a band behind the line" }
         ] }
+        Setting { key: "cross-columns", stored: "crossColumns", takes: .Choices, about: "Where h and l go at the end of a line", choices: [
+            SettingValue { word: "no", stored: "0", does: "they stop there" }
+            SettingValue { word: "yes", stored: "1", does: "to the column beside it" }
+        ] }
         Setting { key: "links", stored: "links", takes: .Choices, about: "The style of links with a box around them in the PDF", choices: [
             SettingValue { word: "boxes", stored: "boxes", does: "the original box" }
             SettingValue { word: "underline", stored: "underline", does: "a thin underline" }
@@ -194,6 +198,8 @@ struct Preferences {
     seamless: bool = false
     /// A band is behind the line of the cursor.
     highlights_line: bool = false
+    /// `h` and `l` go on in the column beside theirs.
+    crosses_columns: bool = false
 }
 
 /// `stored` gives what is stored under a name, or an empty text. What is not known counts as the default.
@@ -212,6 +218,7 @@ fn Preferences.from(stored: str -> str) -> Preferences {
         title_bar: stored("titleBar") == "1"
         seamless: stored("seamlessBackground") == "1"
         highlights_line: stored("highlightLine") == "1"
+        crosses_columns: stored("crossColumns") == "1"
     }
 }
 
