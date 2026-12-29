@@ -149,10 +149,18 @@ static BOOL is_default_reader(void) {
 - (void)keyDown:(NSEvent *)event { [self interpretKeyEvents:@[event]]; }
 @end
 
-// The window has the size of its pane, and its top stays where it is.
+// The window has the size of its pane, and its top stays where it is. The buttons at the top have room between them.
 @interface Panes : NSTabViewController
 @end
 @implementation Panes
+- (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {
+    NSMutableArray *all = [NSMutableArray array];
+    for (NSToolbarItemIdentifier pane in [super toolbarDefaultItemIdentifiers:toolbar]) [all addObjectsFromArray:all.count ? @[NSToolbarSpaceItemIdentifier, pane] : @[pane]];
+    return all;
+}
+- (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {
+    return [[super toolbarAllowedItemIdentifiers:toolbar] arrayByAddingObject:NSToolbarSpaceItemIdentifier];
+}
 - (void)tabView:(NSTabView *)view didSelectTabViewItem:(NSTabViewItem *)item {
     [super tabView:view didSelectTabViewItem:item];
     NSWindow *window = self.view.window;

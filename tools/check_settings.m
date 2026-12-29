@@ -262,6 +262,8 @@ int main(int argc, const char **argv) {
         }
         NSApp.appearance = nil;
         check_controls(domain);
+        // where the field is
+        tabs.selectedTabViewItemIndex = 1;
         check_number(domain);
         check_icons();
         check_closing(window);
