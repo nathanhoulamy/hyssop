@@ -438,17 +438,20 @@ fn Session.select(mut s: Session, shape: Shape) {
     if s.cursor is .Some(anchor) { s.selection = .Some(Selection { shape, anchor }) }
 }
 
-/// Puts the cursor at the first line that begins in the window, on whichever page. False if there is none, or if a text is not here yet.
+/// Puts the cursor at the first line that begins in the window, on whichever page. The number of a page or a label in a figure is only taken
+/// if there is nothing else. False if there is no line, or if a text is not here yet.
 fn Session.show_cursor(mut s: Session, pending: Pending) -> bool {
     let (first, end) = s.view.visible()
-    for page in first..end {
-        if !s.has_text(page, pending) { return false }
-        let text = s.texts.get_view(page) ?? return false
-        let (top, scale) = (s.view.top_of(page), s.view.page_scale(page))
-        let at = text.first_between(((0.0 - top) / scale).to_f32(), ((s.view.height - top) / scale).to_f32()) ?? continue
-        s.cursor = .Some(Cursor { page, at })
-        s.column = center(text.letters[at].box)
-        return true
+    for minor in [false, true] {
+        for page in first..end {
+            if !s.has_text(page, pending) { return false }
+            let text = s.texts.get_view(page) ?? return false
+            let (top, scale) = (s.view.top_of(page), s.view.page_scale(page))
+            let at = text.first_between(((0.0 - top) / scale).to_f32(), ((s.view.height - top) / scale).to_f32(), minor) ?? continue
+            s.cursor = .Some(Cursor { page, at })
+            s.column = center(text.letters[at].box)
+            return true
+        }
     }
     false
 }
@@ -703,6 +706,17 @@ test "session: h, l, 0 and $ bring the cursor to the first line that is seen, an
     assert wide.cursor is .None && wide.view.aside > 0.0
     let _ = wide.type_keys("0")
     assert wide.cursor == .Some(Cursor { page: 0, at: 0 })
+}
+
+test "session: the cursor passes over the number of a page, unless there is nothing else" {
+    let s = seen_from(180.0, 1.0)
+    s.take_text(0, said([("12", 30.0, 185.0)]))
+    let _ = s.type_keys("h")
+    assert s.cursor == .Some(Cursor { page: 1, at: 0 })
+    let alone = seen_from(130.0, 1.0)
+    alone.take_text(0, said([("12", 30.0, 185.0)]))
+    let _ = alone.type_keys("h")
+    assert alone.cursor == .Some(Cursor { page: 0, at: 0 })
 }
 
 test "session: the cursor that waits for a text belongs to what is seen when it comes" {
