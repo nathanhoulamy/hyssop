@@ -50,6 +50,20 @@ static NSSwitch *switched(NSString *key) {
     return nil;
 }
 
+// Each switch stores what it says, hears of another process, and has a name for VoiceOver.
+static void check_switches(NSString *domain) {
+    for (NSSwitch *control in g_settings.switches) {
+        NSString *key = control.identifier;
+        BOOL before = control.state;
+        [control performClick:nil];
+        BOOL right = control.accessibilityLabel.length > 0 && [stored(key) isEqualToString:before ? @"0" : @"1"];
+        write_from_outside(@[@"write", domain, key, @"-bool", before ? @"YES" : @"NO"]);
+        wait_for(^{ return (BOOL)(control.state == before); });
+        expect(right && control.state == before, [@"the switch is stored and heard: " stringByAppendingString:key].UTF8String);
+        [g_store removeObjectForKey:key];
+    }
+}
+
 // Types into the field as people do, and leaves it by Enter.
 static NSString *typed(NumberField *number, NSString *text) {
     [g_settings.window makeFirstResponder:number.field];
@@ -261,6 +275,7 @@ int main(int argc, const char **argv) {
             }
         }
         NSApp.appearance = nil;
+        check_switches(domain);
         check_controls(domain);
         // where the field is
         tabs.selectedTabViewItemIndex = 1;
