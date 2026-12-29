@@ -506,7 +506,7 @@ static NSArray<NSString *> *g_themes;
 - (NSTabViewItem *)reading {
     return pane(@"Reading", @"book", @[group(@[
         row(@"Highlight current line", @"Show a band behind the line at the cursor", [self switchOf:@"highlightLine" otherwise:NO]),
-        row(@"Move between columns", @"Press h or l at the end of a line to change columns", [self switchOf:@"crossColumns" otherwise:NO]),
+        row(@"Move between columns", @"Press h at the start of a line or l at the end", [self switchOf:@"crossColumns" otherwise:NO]),
         row(@"Link style", @"For links with a box around them in the PDF", [self choiceOf:@"links" among:@[@"Original", @"Underlined", @"Hidden"] stored:@[@"boxes", @"underline", @"hidden"]]),
         row(@"Page spacing", @"0 to 100 points", [self numberOf:@"pageGap" from:0 to:100 otherwise:12]),
     ])]);

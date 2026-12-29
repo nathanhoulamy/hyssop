@@ -41,6 +41,8 @@ The cursor appears when you first move by word, sentence or paragraph, or press 
 
 If the page is wider than the window, `h`, `l`, Left and Right move it sideways until there is a cursor. With a cursor, the page follows on its own.
 
+After a jump, the cursor lights up for a moment so you can find it. Turn on Reduce Motion in macOS if you don't want that.
+
 ## Selecting and copying
 
 | Keys | |
