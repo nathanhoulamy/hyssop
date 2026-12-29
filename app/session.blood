@@ -8,7 +8,8 @@ const SCROLL_STEP: f64 = 60.0
 const ZOOM_STEP: f64 = 0.9
 /// Pages without text that a motion goes through before it gives up, so as not to read a whole scanned book.
 const MOST_EMPTY_PAGES: u64 = 20
-const FAR_AWAY: f32 = 1e9
+/// Points past any page, and few enough that an `f32` still tells the letters of a line apart there.
+const FAR_AWAY: f32 = 1e6
 
 /// A letter of the document.
 @derive(Copy, Eq)
@@ -241,8 +242,10 @@ fn Session.move_or_scroll(mut s: Session, motion: Motion, times: u64) {
             s.view.left -= step
             return
         }
-        if motion is .Left | .Right { s.view.pan(if motion is .Right { step } else { 0.0 - step }) }
-        if motion.in_line() { return }
+        if motion is .Left | .Right && s.view.is_wide() {
+            s.view.pan(if motion is .Right { step } else { 0.0 - step })
+            return
+        }
     }
     s.move_cursor(motion, times)
 }
@@ -262,6 +265,10 @@ fn Session.start_of(s: Session, motion: Motion) -> (u64, Option<u64>) {
 fn Session.top_in_points(s: Session) -> f32 { (s.view.offset / s.view.page_scale(s.view.page)).to_f32() }
 
 fn Session.move_cursor(mut s: Session, motion: Motion, times: u64) {
+    if s.cursor is .None && motion.in_line() {
+        s.enter_line(motion)
+        return
+    }
     if s.cursor is .None && !s.has_text(s.view.page, Pending.Move { motion, times }) { return }
     let (page, at) = s.start_of(motion)
     let left = times
@@ -286,6 +293,20 @@ fn Session.move_cursor(mut s: Session, motion: Motion, times: u64) {
         at = .None
     }
     s.settle_cursor(motion)
+}
+
+/// Without a cursor, a motion that stays in its line only brings it, to the end of the line for `$`. The page moves no more than it takes to
+/// see it.
+priv fn Session.enter_line(mut s: Session, motion: Motion) {
+    if !s.show_cursor(Pending.Move { motion, times: 1 }) { return }
+    let start = s.cursor ?? return
+    let text = s.texts.get_view(start.page) ?? return
+    let at = if motion is .Last { text.move_by(motion, .Some(start.at), 0.0) ?? start.at } else { start.at }
+    s.cursor = .Some(Cursor { page: start.page, at })
+    if motion is .Last { s.column = FAR_AWAY }
+    s.notebook.chosen = .None
+    s.view.reveal(start.page, text.letters[at].box, 0.0)
+    s.show_across(Cursor { page: start.page, at })
 }
 
 /// Where `h` and `l` go from the end of a line if they change columns. What is selected or operated on never does: it would take the rest of
@@ -413,21 +434,23 @@ fn Session.select(mut s: Session, shape: Shape) {
         s.selection = if now.shape == shape { .None } else { .Some(Selection { shape, anchor: now.anchor }) }
         return
     }
-    if s.cursor is .None {
-        if !s.has_text(s.view.page, Pending.Select { shape }) { return }
-        s.show_cursor()
-    }
+    if s.cursor is .None && !s.show_cursor(Pending.Select { shape }) { return }
     if s.cursor is .Some(anchor) { s.selection = .Some(Selection { shape, anchor }) }
 }
 
-/// Puts the cursor at the first line that is seen whole.
-fn Session.show_cursor(mut s: Session) {
-    let page = s.view.page
-    let text = s.texts.get_view(page) ?? return
-    let at = text.first_below(s.top_in_points()) ?? return
-    let box = text.letters[at].box
-    s.cursor = .Some(Cursor { page, at })
-    s.column = center(box)
+/// Puts the cursor at the first line that begins in the window, on whichever page. False if there is none, or if a text is not here yet.
+fn Session.show_cursor(mut s: Session, pending: Pending) -> bool {
+    let (first, end) = s.view.visible()
+    for page in first..end {
+        if !s.has_text(page, pending) { return false }
+        let text = s.texts.get_view(page) ?? return false
+        let (top, scale) = (s.view.top_of(page), s.view.page_scale(page))
+        let at = text.first_between(((0.0 - top) / scale).to_f32(), ((s.view.height - top) / scale).to_f32()) ?? continue
+        s.cursor = .Some(Cursor { page, at })
+        s.column = center(text.letters[at].box)
+        return true
+    }
+    false
 }
 
 fn Session.swap_ends(mut s: Session) {
@@ -644,4 +667,56 @@ test "session: h and l change columns only if the settings say so, and never whi
     let back = s.line_here()
     let _ = s.type_keys("vl")
     assert (stayed, gone, back, s.line_here()) == (.Some(0), .Some(2), .Some(0), .Some(0))
+}
+
+/// Two pages in a window of 60 points, so far down.
+priv fn seen_from(offset: f64, zoom: f64) -> Session {
+    let s = reading()
+    s.view = Viewport { pages: [(200.0, 200.0), (200.0, 200.0)], width: 200.0, height: 60.0, scale: 1.0, zoom, offset }
+    s
+}
+
+test "session: h, l, 0 and $ bring the cursor to the first line that is seen, and the page stays" {
+    for (keys, at) in [("h", 22u64), ("l", 22), ("5l", 22), ("0", 22), ("$", 35)] {
+        let s = seen_from(5.0, 1.0)
+        let _ = s.type_keys(keys)
+        assert s.cursor == .Some(Cursor { page: 0, at }) && s.view.offset == 5.0 && s.view.left == 0.0
+    }
+    // from there on they move it as always, and `$` keeps to the ends of lines
+    for (keys, at) in [("ll", 23u64), ("$$j", 45)] {
+        let s = seen_from(5.0, 1.0)
+        let _ = s.type_keys(keys)
+        assert s.cursor == .Some(Cursor { page: 0, at })
+    }
+    for keys in ["j", "yl", "y$"] {
+        let s = seen_from(5.0, 1.0)
+        assert s.type_keys(keys).len == 0 && s.cursor is .None && (s.view.left > 0.0) == (keys == "j")
+    }
+    // under the last line of a page, the next one is in view or not
+    for (offset, cursor) in [(180.0f64, Option.Some(Cursor { page: 1, at: 0 })), (60.0, Option.None)] {
+        let s = seen_from(offset, 1.0)
+        let _ = s.type_keys("h")
+        assert s.cursor == cursor && s.pending is .None && s.view.left == 0.0
+    }
+    let wide = seen_from(0.0, 2.0)
+    let _ = wide.type_keys("l")
+    assert wide.cursor is .None && wide.view.aside > 0.0
+    let _ = wide.type_keys("0")
+    assert wide.cursor == .Some(Cursor { page: 0, at: 0 })
+}
+
+test "session: the cursor that waits for a text belongs to what is seen when it comes" {
+    let s = seen_from(0.0, 1.0)
+    let _ = s.texts.remove(0)
+    let _ = s.type_keys("3l")
+    assert s.cursor is .None && s.wanted == Need.Text { page: 0 }
+    s.view.scroll(5.0)
+    s.take_text(0, said([("One is here.", 30.0, 0.0), ("Two goes on.", 30.0, 12.0)]))
+    s.resume()
+    assert s.cursor == .Some(Cursor { page: 0, at: 13 }) && s.pending is .None
+    // a scan has nothing to go to
+    let scan = seen_from(180.0, 1.0)
+    for page in 0..2 { scan.take_text(page, said([])) }
+    let _ = scan.type_keys("h$")
+    assert scan.cursor is .None && scan.pending is .None
 }
