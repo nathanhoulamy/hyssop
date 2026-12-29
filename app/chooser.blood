@@ -126,8 +126,17 @@ fn Chooser.fill(mut c: Chooser, move rows: Vec<Row>, move picker: Picker) {
 }
 
 /// The recent documents may be others by now. The old rows stay until those are there.
-fn Chooser.find_again(mut c: Chooser) {
-    if !c.recent { return }
+fn Chooser.find_again(mut c: Chooser) { if c.recent { c.look_up() } }
+
+/// From the documents that were read here to all of this Mac, or back. What is looked for stays.
+fn Chooser.switch_documents(mut c: Chooser) {
+    if !(c.listing is .Some(.Documents)) { return }
+    c.recent = !c.recent
+    c.asks_macos = .None
+    c.look_up()
+}
+
+priv fn Chooser.look_up(mut c: Chooser) {
     c.to_find = true
     c.filling = true
     c.at = 0
@@ -215,7 +224,7 @@ fn Chooser.asks(c: Chooser) -> str { if c.listing is .Some(.Chapters) { "Find a 
 /// What the panel says when it has no rows.
 fn Chooser.status(c: Chooser) -> str {
     if c.is_looking() { return "Searching\u{2026}" }
-    if c.rows.len() > 0 { return "No matches" }
+    if c.rows.len() > 0 { return if c.recent { "No recent PDFs match. Press Tab to search all PDFs" } else { "No matches" } }
     if c.listing is .Some(.Notes) { "No highlights or notes in this document" } else if c.recent { "No recent PDFs" } else { "No PDFs found" }
 }
 

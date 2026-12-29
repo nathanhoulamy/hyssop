@@ -30,25 +30,30 @@ fn draw_start(a: App, tab: Tab, mut v: ui.View<Msg>) {
     let card = v.style(ui.Style { shadow_blur: 0.0, shadow_dy: 0.0, shadow_alpha: 0.0, ..raised(t) })
     v.col("start", ui.Box { style: v.style(ui.Style { bg: colour(t.surround), clip_children: true }), w: .Fill, h: .Fill, gap: START_GAP, pad: ui.Insets { left: std.f32.floor((window - width) * 0.5), top: space_above(height) } }) { v =>
         v.col("panel", ui.Box { style: card, w: .Fixed { pt: width } }) { v => draw_list(a, tab, mut v, width, rows) }
-        draw_start_foot(mut v, t, width)
+        draw_start_foot(mut v, t, width, c.recent)
     }
 }
 
-/// Opening another file, and where all the keys are.
-priv fn draw_start_foot(mut v: ui.View<Msg>, t: Theme, width: f32) {
+/// Opening another file, the way to the other list, and where all the keys are.
+priv fn draw_start_foot(mut v: ui.View<Msg>, t: Theme, width: f32, recent: bool) {
     let button = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(t.bar_text, 0.07)), hover_bg: .Some(ui.Color.from_rgb(t.bar_text, 0.13)), pressed_bg: .Some(ui.Color.from_rgb(t.bar_text, 0.18)), corners: .Capsule })
     let font = ui.Font.sized(LIST_TEXT, ui.FACE_REGULAR)
     let words = v.style(ui.Style { color: colour(read_on(t.bar_text, mixed(t.surround, t.bar_text, 0.1))), font })
     let key = v.style(ui.Style { color: colour(read_on(t.bar_dim, mixed(t.surround, t.bar_text, 0.1))), font })
     let help = v.style(ui.Style { color: colour(read_on(t.bar_dim, t.surround)), font: small_font() })
-    v.row("foot", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: START_FOOT }, align: .Center }) { v =>
+    v.row("foot", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: START_FOOT }, align: .Center, gap: LINE_GAP }) { v =>
         v.row("open", ui.Box { style: button, w: .Hug, h: .Fill, align: .Center, gap: LINE_GAP, pad: ui.Insets { left: INSET, right: INSET } }) { v =>
             v.on_click(Msg.Act { what: .OpenFile })
             v.text("label", "Open File\u{2026}", words)
             v.text("key", "\u{2318}O", key)
         }
+        v.row("switch", ui.Box { style: button, w: .Hug, h: .Fill, align: .Center, gap: LINE_GAP, pad: ui.Insets { left: INSET, right: INSET } }) { v =>
+            v.on_click(Msg.SwitchDocuments)
+            v.text("label", if recent { "Search All PDFs" } else { "Show Recent" }, words)
+            v.text("key", "Tab", key)
+        }
         // it ends where the numbers and the text in the panel do
-        v.row("space", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { right: INSET } }) { v => v.text("help", if width > 480.0 { "Keyboard shortcuts: \u{2318}/ or g?" } else { "Shortcuts: \u{2318}/" }, help) }
+        v.row("space", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { right: INSET } }) { v => v.text("help", if width > 560.0 { "Keyboard shortcuts: \u{2318}/ or g?" } else if width > 420.0 { "Shortcuts: \u{2318}/" } else { "" }, help) }
     }
 }
 
@@ -127,4 +132,30 @@ test "start: the list of all documents waits for the answer to the word on acces
         a.go_on_with_list(answer)
         assert !a.tabs[0].session.chooser.to_find
     }
+}
+
+test "start: Tab goes to all documents and back, and keeps what is looked for" {
+    let a = App { tabs: [Tab.blank()] }
+    a.arrive()
+    a.tabs[0].session.chooser.fill([Row.of_document("~/a.pdf")], Picker.new(["~/a.pdf"], MOST_MATCHES))
+    a.type_prompt("zz")
+    a.look_for_choice()
+    let _ = a.tabs[0].session.chooser.advance(std.u64.MAX)
+    assert a.tabs[0].session.chooser.status().contains("Press Tab")
+    for all in [true, false] {
+        a.tabs[0].session.chooser.to_find = false
+        assert a.prompt_key(.Tab) && a.prompt.text == "zz"
+        assert a.tabs[0].session.chooser.recent != all && a.tabs[0].session.chooser.to_find && a.tabs[0].session.chooser.picker.query == "zz"
+    }
+    // also when Escape has left the field, which then has the keys again
+    a.type_prompt("")
+    assert a.prompt_key(.Escape) && a.prompt.open is .None
+    a.key(.Tab, ui.Mods {})
+    assert !a.tabs[0].session.chooser.recent && a.prompt.open is .Some(.Choice)
+    // in no other line, and in no other list
+    a.prompt.start(.Command, "")
+    assert !a.prompt_key(.Tab)
+    let chapters = Chooser { listing: .Some(.Chapters) }
+    chapters.switch_documents()
+    assert !chapters.to_find && !chapters.recent
 }

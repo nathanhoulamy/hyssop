@@ -325,6 +325,10 @@ fn App.perform(mut a: App, command: Command) {
         return
     }
     a.tabs[a.at].session.perform(command)
+    if a.tabs[a.at].is_empty() && command.action is .JumpForward {
+        a.switch_documents()
+        return
+    }
     if a.tabs[a.at].is_empty() && command.action is .Choose { listing: .Documents } {
         a.obey(.Documents)
         return
@@ -348,6 +352,13 @@ fn App.act(mut a: App, what: TabAction, count: u64) {
         .SaveCopy => if a.tabs[a.at].is_empty() { a.tabs[a.at].copy_to("", .Over) } else { a.to_place = true }
         .Print => a.obey(.Print)
     }
+    a.changed = true
+}
+
+/// Tab and the button on the start page, whether its field has the keys or not.
+fn App.switch_documents(mut a: App) {
+    a.tabs[a.at].session.chooser.switch_documents()
+    if a.prompt.open is .None { a.choose_document() }
     a.changed = true
 }
 
@@ -404,6 +415,10 @@ fn App.prompt_key(mut a: App, key: ui.KeyIn) -> bool {
         .Backspace => {
             if a.prompt.text.len > 0 { return false }
             if !(a.tabs[a.at].is_empty() && a.prompt.open is .Some(.Choice)) { a.close_prompt() }
+        }
+        .Tab => {
+            if !(a.prompt.open is .Some(.Choice)) { return false }
+            a.tabs[a.at].session.chooser.switch_documents()
         }
         .Up | .Down => if a.prompt.open is .Some(.Choice) { a.tabs[a.at].session.chooser.move_by(if key is .Up { -1 } else { 1 }) } else {
             a.prompt.recall(key is .Up)
@@ -913,6 +928,7 @@ fn on(mut a: App, move msg: Msg, move commands: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             a.submit_prompt()
         }
         .Act { what } => a.act(what, 0)
+        .SwitchDocuments => a.switch_documents()
         .ShowTab { at } => a.go_to(at)
     }
     a.changed = true

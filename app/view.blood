@@ -17,7 +17,7 @@ const PREVIEW_PAD: f32 = 8.0
 const HINT_SIZE: f32 = 12.0
 const HINT_PAD: f32 = 4.0
 
-enum Msg { Typed { text: str }, Use { tool: Tool }, Chosen { row: u64 }, Act { what: TabAction }, ShowTab { at: u64 } }
+enum Msg { Typed { text: str }, Use { tool: Tool }, Chosen { row: u64 }, Act { what: TabAction }, SwitchDocuments, ShowTab { at: u64 } }
 
 struct Styles { desk: ui.StyleId, selection: ui.StyleId, found: ui.StyleId, cursor: ui.StyleId, panel: ui.StyleId, arrived: ui.StyleId, hint: ui.StyleId, note: ui.StyleId, dim: ui.StyleId, under_pointer: ui.StyleId, underline: Option<ui.StyleId>, band: bool, glow: Option<(Glow, Tint)> }
 

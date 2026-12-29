@@ -144,7 +144,7 @@ The list leaves out hidden folders, caches, the rest of `~/Library`, and files i
 
 **Moving the window**: drag an empty part of the tab bar, or of the page at the top of the window.
 
-**New tab**: it lists the PDFs you read in Hyssop, the last one first. Type to filter them, press `Cmd-o` to open another file, or type `:e` to search all PDFs on your Mac.
+**New tab**: it lists the PDFs you read in Hyssop, the last one first. Type to filter them, or press `Cmd-o` to open another file. `Tab` switches to all PDFs on your Mac, like `gf`, and back. What you typed stays.
 
 **File > Open Recent**: it lists the last ten documents you closed, if the files are still there. **Clear Menu** empties it, and the list in a new tab too. Documents still open where you left off.
 

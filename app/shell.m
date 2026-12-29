@@ -557,7 +557,7 @@ static unsigned short place_of(unichar key) {
     return 0;
 }
 // Testing only: presses a key in our own window, or in the question over it, by the way that a real one comes. 27 is Escape, 4 and 21
-// are Control with d and u, 17 is Cmd-Q and 31 is Cmd-/. From U+E000 on they are all keys with Cmd, capitals with Shift too, but
+// are Control with d and u, 9 is Control with i and U+21E5 is Tab, 17 is Cmd-Q and 31 is Cmd-/. From U+E000 on they are all keys with Cmd, capitals with Shift too, but
 // U+E009 is Ctrl-Tab, and the arrows up and down are Cmd with + and -. Those with Cmd go to the menu first, as the system does it.
 // U+E100 prints all menus, and those after it choose an item by the number that it has there.
 void shell_check_menus(uint32_t number);
@@ -580,13 +580,13 @@ void shell_press(uint32_t ch) {
         return;
     }
     bool ctrl = ch < 32 && ch != 27 && ch != 13;
-    unichar c = (unichar)ch, plain = ctrl ? (unichar)(ch + 96) : c;
+    unichar c = ch == 0x21e5 ? '\t' : (unichar)ch, plain = ctrl ? (unichar)(ch + 96) : c;
     NSEventModifierFlags f = ctrl ? NSEventModifierFlagControl : (ch >= 'A' && ch <= 'Z') || (ch < 128 && strchr("{}+()$:?*#", (int)ch)) ? NSEventModifierFlagShift : 0;
     for (int up = 0; up < 2; up++) {
         NSEvent *e = [NSEvent keyEventWithType:up ? NSEventTypeKeyUp : NSEventTypeKeyDown location:NSZeroPoint modifierFlags:f
             timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil
             characters:[NSString stringWithCharacters:&c length:1] charactersIgnoringModifiers:[NSString stringWithCharacters:&plain length:1]
-            isARepeat:NO keyCode:ch == 27 ? 53 : ch == 13 ? 36 : ch == 127 ? 51 : ch == 4 ? 2 : ch == 6 ? 3 : ch == 2 ? 11 : ch == 0xf72c ? 116 : ch == 0xf72d ? 121 : ch == 0xf700 ? 126 : ch == 0xf701 ? 125 : ch == 10 ? 38 : ch == 11 ? 40 : ch == 14 ? 45 : ch == 16 ? 35 : ch == 21 ? 32 : ch == 22 ? 9 : ch == 15 ? 31 : ch == 9 ? 34 : ch == 7 ? 5 : ch == 0xf704 ? 122 : ch == 0xf70b ? 100 : 0];
+            isARepeat:NO keyCode:ch == 27 ? 53 : ch == 0x21e5 ? 48 : ch == 13 ? 36 : ch == 127 ? 51 : ch == 4 ? 2 : ch == 6 ? 3 : ch == 2 ? 11 : ch == 0xf72c ? 116 : ch == 0xf72d ? 121 : ch == 0xf700 ? 126 : ch == 0xf701 ? 125 : ch == 10 ? 38 : ch == 11 ? 40 : ch == 14 ? 45 : ch == 16 ? 35 : ch == 21 ? 32 : ch == 22 ? 9 : ch == 15 ? 31 : ch == 9 ? 34 : ch == 7 ? 5 : ch == 0xf704 ? 122 : ch == 0xf70b ? 100 : 0];
         if (!w.sheet) [NSApp postEvent:e atStart:NO];
         else if (!up && ch != 13) [w performKeyEquivalent:e];
         // Enter is for the first button, but only of a window that has the keys

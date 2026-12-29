@@ -176,6 +176,11 @@ try:
     opened = [len(re.findall("says: File not found: /a/first.pdf", type_keys(keys, one, **access))) for keys in ("gf\x1b\r", "gf\r", "gf\r")]
     check("gf tells of access until the reader goes on from that", opened == [1, 0, 1], opened)
 
+    # only the list of all documents tells of access, where Return is for Continue
+    subprocess.run(["defaults", "delete", domain, "accessExplained"], capture_output=True)
+    opened = [len(re.findall("says: File not found: /a/first.pdf", type_keys(keys, **access))) for keys in ("first\r", "first\u21e5\r", "first\u21e5\u21e5\r")]
+    check("Tab goes from the recent documents to all, and back, with what was typed", opened == [1, 0, 1], opened)
+
     said = type_keys("k", one)
     check("and keeps where the reader stopped", int(re.search(r"page (\d+)", said)[1]) > 1, said)
 finally:
