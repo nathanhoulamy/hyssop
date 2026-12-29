@@ -69,21 +69,15 @@ void shell_edit_text(const uint8_t *path, size_t n) {
 // To forget them keeps where the reader stopped in each, and only says since when they count.
 // ponytail: it asks for ten files whether they are there; one on a server that does not answer would keep the menu waiting.
 static NSString *const BOOKMARK = @"stopped ", *const FORGOTTEN = @"recentForgotten";
-NSInteger recent_since(void) { return stored(FORGOTTEN).integerValue; }
-// Path and time of each that was closed since then. It may be called from any thread.
-NSDictionary<NSString *, NSNumber *> *closed_documents(void) {
+NSArray<NSString *> *recent_documents(NSUInteger most) {
     NSDictionary<NSString *, id> *all = g_domain ? [g_store persistentDomainForName:g_domain] : @{};
-    NSInteger since = recent_since();
+    NSInteger since = stored(FORGOTTEN).integerValue;
     NSMutableDictionary<NSString *, NSNumber *> *closed = [NSMutableDictionary dictionary];
     for (NSString *key in all) {
         if (![key hasPrefix:BOOKMARK]) continue;
         NSInteger at = [[all[key] description] componentsSeparatedByString:@" "].lastObject.integerValue;
         if (at > since) closed[[key substringFromIndex:BOOKMARK.length]] = @(at);
     }
-    return closed;
-}
-NSArray<NSString *> *recent_documents(NSUInteger most) {
-    NSDictionary<NSString *, NSNumber *> *closed = closed_documents();
     NSMutableArray<NSString *> *paths = [NSMutableArray array];
     for (NSString *path in [closed keysSortedByValueUsingComparator:^(NSNumber *a, NSNumber *b) { return [b compare:a]; }])
         if (paths.count < most && [NSFileManager.defaultManager fileExistsAtPath:path]) [paths addObject:path];
@@ -616,7 +610,7 @@ void shell_offer_settings(const uint8_t *domain, size_t n) {
     @autoreleasepool {
         shell_use_settings(domain, n);
         g_settings = [Settings new];
-        for (NSString *key in @[@"closing", @"opening", @"opensWhereStopped", @"theme", @"lightTheme", @"darkTheme", @"links", @"titleBar", @"tabs", @"pageGap", @"seamlessBackground", @"highlightLine", @"crossColumns", @"icon", FORGOTTEN]) [g_store addObserver:g_settings forKeyPath:key options:0 context:NULL];
+        for (NSString *key in @[@"closing", @"opening", @"opensWhereStopped", @"theme", @"lightTheme", @"darkTheme", @"links", @"titleBar", @"tabs", @"pageGap", @"seamlessBackground", @"highlightLine", @"crossColumns", @"icon"]) [g_store addObserver:g_settings forKeyPath:key options:0 context:NULL];
         [g_settings wearTheme];
         keep_icon();
         NSMenu *menu = NSApp.mainMenu.itemArray.firstObject.submenu;

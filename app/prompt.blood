@@ -83,8 +83,6 @@ enum Order {
     GoToPage { number: u64 }
     /// To choose one.
     Documents
-    /// Those used until now are no longer the first ones in the lists.
-    ClearRecent
     /// The sheet with all the keys.
     Keys
     /// Slides, or the end of them.
@@ -113,7 +111,6 @@ fn order_of(said: str) -> Order {
     }
     if line == "help" || line == "h" || line == "keys" { return .Keys }
     if line == "present" { return .Present }
-    if line == "clearrecent" { return .ClearRecent }
     for word in ["e ", "edit "] { if line.starts_with(word) { return Order.Open { path: line[word.len..line.len].trim() } } }
     let page: Option<u64> = try std.num.parse_u64(line)
     if page is .Some(number) { return Order.GoToPage { number } }
@@ -146,7 +143,7 @@ test "prompt: what a line means" {
     assert order_of("q!") is .Close { anyway } && anyway
     assert order_of("qa") is .Quit { anyway } && !anyway && order_of("qa!") is .Quit { anyway: all } && all
     assert order_of("tabe") is .NewTab && order_of("tabe ~/a b.pdf") is .OpenInTab { path: tab } && tab == "~/a b.pdf"
-    assert order_of("w") is .Save && order_of("wq") is .SaveAndClose && order_of("present") is .Present && order_of("clearrecent") is .ClearRecent
+    assert order_of("w") is .Save && order_of("wq") is .SaveAndClose && order_of("present") is .Present
     assert order_of("w ~/a b.pdf ") is .SaveCopy { path: new, over: false } && new == "~/a b.pdf" && order_of("write! b") is .SaveCopy { path: old, over: true } && old == "b"
     assert order_of("print") is .Print && order_of("w ") is .Save && order_of("w!") is .SaveAnyway && order_of("write! ") is .SaveAnyway
     assert order_of("12") is .GoToPage { number } && number == 12
