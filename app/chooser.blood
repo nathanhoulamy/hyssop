@@ -82,6 +82,8 @@ struct Chooser {
     picker: Picker = Picker.new([], MOST_MATCHES)
     /// Whether there are rows still to come.
     filling: bool = false
+    /// The documents are those that were read here, and not all of this Mac.
+    recent: bool = false
     /// The window has to have the documents looked for.
     to_find: bool = false
     /// The pages that the list of notes goes through, once they are known, and the next one.
@@ -119,6 +121,15 @@ fn Chooser.fill(mut c: Chooser, move rows: Vec<Row>, move picker: Picker) {
     c.picker.look_for(query)
     c.shown = []
     c.filling = false
+}
+
+/// The recent documents may be others by now. The old rows stay until those are there.
+fn Chooser.find_again(mut c: Chooser) {
+    if !c.recent { return }
+    c.to_find = true
+    c.filling = true
+    c.at = 0
+    c.top = 0.0
 }
 
 fn Chooser.look_for(mut c: Chooser, query: str) {
@@ -197,19 +208,25 @@ fn Chooser.tally(c: Chooser) -> str {
 }
 
 /// What its field says while it is empty.
-fn Chooser.asks(c: Chooser) -> str { if c.listing is .Some(.Chapters) { "Find a chapter" } else if c.listing is .Some(.Notes) { "Find a highlight or note" } else { "Find a PDF on this Mac" } }
+fn Chooser.asks(c: Chooser) -> str { if c.listing is .Some(.Chapters) { "Find a chapter" } else if c.listing is .Some(.Notes) { "Find a highlight or note" } else if c.recent { "Find a recent PDF" } else { "Find a PDF on this Mac" } }
 
 /// What the panel says when it has no rows.
 fn Chooser.status(c: Chooser) -> str {
     if c.is_looking() { return "Searching\u{2026}" }
     if c.rows.len() > 0 { return "No matches" }
-    if c.listing is .Some(.Notes) { "No highlights or notes in this document" } else { "No PDFs found" }
+    if c.listing is .Some(.Notes) { "No highlights or notes in this document" } else if c.recent { "No recent PDFs" } else { "No PDFs found" }
 }
 
 /// What a page is called: by its label if the document has them, and otherwise by its number.
 fn Session.page_name(s: Session, page: u64) -> str {
     if s.labels is .Some(all) { if page < all.len() && all[page].len > 0 { return cut(all[page], MOST_IN_PAGE_NAME) } }
     "${page + 1}"
+}
+
+/// The documents that were read here, for the start page.
+fn Session.choose_recent(mut s: Session) {
+    s.choose_from(.Documents)
+    s.chooser.recent = true
 }
 
 fn Session.choose_from(mut s: Session, listing: Listing) {

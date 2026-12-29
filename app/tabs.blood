@@ -134,7 +134,10 @@ fn App.arrive(mut a: App) {
     a.tabs[a.at].shown = a.shown
     a.keymap.forget()
     a.prompt.open = .None
-    if a.tabs[a.at].is_empty() { a.choose_document() }
+    if a.tabs[a.at].is_empty() {
+        a.tabs[a.at].session.chooser.find_again()
+        a.choose_document()
+    }
     a.changed = true
 }
 

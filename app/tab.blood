@@ -65,10 +65,10 @@ struct Tab {
     copied: Option<Changes> = .None
 }
 
-/// The start page, which has the documents of this Mac looked for.
+/// The start page, with the documents that were read last.
 fn Tab.blank() -> Tab {
     let tab = Tab {}
-    tab.session.choose_from(.Documents)
+    tab.session.choose_recent()
     tab
 }
 
@@ -175,10 +175,10 @@ fn Tab.send_copy(mut tab: Tab, work: std.sync.Channel<Work>, home: str) needs { 
 fn Tab.copies(tab: Tab) -> bool { tab.copying || tab.to_copy is .Some(_) }
 
 /// Hands over what has to be done elsewhere for the tab that is seen. The first errand starts its engine.
-fn Tab.send_errands(mut tab: Tab, work: std.sync.Channel<Work>, lookups: std.sync.Channel<u64>) {
+fn Tab.send_errands(mut tab: Tab, work: std.sync.Channel<Work>, lookups: std.sync.Channel<Lookup>) {
     if tab.session.chooser.to_find {
         tab.session.chooser.to_find = false
-        let _ = lookups.try_send(tab.id)
+        let _ = lookups.try_send(Lookup { tab: tab.id, recent: tab.session.chooser.recent })
     }
     if tab.is_empty() { return }
     if !tab.begun {

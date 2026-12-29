@@ -200,6 +200,8 @@ struct Preferences {
     highlights_line: bool = false
     /// `h` and `l` go on in the column beside theirs.
     crosses_columns: bool = false
+    /// When the recent documents were cleared, in seconds. It is no setting, but comes from other windows as they do.
+    recent_since: str = ""
 }
 
 /// `stored` gives what is stored under a name, or an empty text. What is not known counts as the default.
@@ -219,6 +221,7 @@ fn Preferences.from(stored: str -> str) -> Preferences {
         seamless: stored("seamlessBackground") == "1"
         highlights_line: stored("highlightLine") == "1"
         crosses_columns: stored("crossColumns") == "1"
+        recent_since: stored("recentForgotten")
     }
 }
 

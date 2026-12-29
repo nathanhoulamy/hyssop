@@ -1,5 +1,5 @@
-/// The start page, which a tab without a document shows: the field and the rows of the panel, for the documents of this Mac, the last
-/// used of them first, and the way to all others.
+/// The start page, which a tab without a document shows: the field and the rows of the panel, for the documents that were read here, the
+/// last one first, and the way to all others.
 namespace reader
 
 const START_ROWS: f32 = 9.0
@@ -61,7 +61,7 @@ fn is_on_start_field(w: ui.Scene<Msg>, x: f32, y: f32) -> bool {
 test "start: the page is typed into and clicked, and Escape leaves the keys to the window" {
     let a = App { tabs: [Tab.blank()] }
     a.arrive()
-    assert a.prompt.open == .Some(PromptKind.Choice) && a.tabs[0].session.chooser.to_find
+    assert a.prompt.open == .Some(PromptKind.Choice) && a.tabs[0].session.chooser.to_find && a.tabs[0].session.chooser.recent
     let paths = ["~/b/one.pdf", "~/b/two.pdf", "~/c/three.pdf"]
     a.tabs[0].session.chooser.fill([Row.of_document(path) for path in paths], Picker.new([path.clone() for path in paths], MOST_MATCHES))
     let _ = a.tabs[0].session.view.resize(1600.0, 1200.0, 2.0, 1.0)
@@ -87,4 +87,23 @@ test "start: the page is typed into and clicked, and Escape leaves the keys to t
     w.input_with(mut a, ui.Input.Down { x: row.x + 30.0, y: row.y + 5.0 }, draw, on)
     w.input_with(mut a, ui.Input.Up { x: row.x + 30.0, y: row.y + 5.0 }, draw, on)
     assert a.tabs[0].session.to_open == .Some("~/c/three.pdf")
+}
+
+test "start: it lists what was read here, and all of this Mac when that is asked for" {
+    let a = App { tabs: [Tab.blank()] }
+    a.arrive()
+    a.tabs[0].session.chooser.fill([Row.of_document("~/a.pdf")], Picker.new(["~/a.pdf"], MOST_MATCHES))
+    a.tabs[0].session.chooser.to_find = false
+    // cleared in the menu, or in another window
+    a.prefer(Preferences { recent_since: "12" })
+    assert a.tabs[0].session.chooser.to_find && a.tabs[0].session.chooser.recent
+    for said in ["e", "edit"] {
+        a.tabs[0].session.choose_recent()
+        a.obey(order_of(said))
+        assert !a.tabs[0].session.chooser.recent && a.tabs[0].session.chooser.to_find && a.prompt.open is .Some(.Choice)
+    }
+    // that list has nothing to do with what is recent
+    a.tabs[0].session.chooser.to_find = false
+    a.prefer(Preferences { recent_since: "13" })
+    assert !a.tabs[0].session.chooser.to_find
 }

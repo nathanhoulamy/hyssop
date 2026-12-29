@@ -610,7 +610,7 @@ void shell_offer_settings(const uint8_t *domain, size_t n) {
     @autoreleasepool {
         shell_use_settings(domain, n);
         g_settings = [Settings new];
-        for (NSString *key in @[@"closing", @"opening", @"opensWhereStopped", @"theme", @"lightTheme", @"darkTheme", @"links", @"titleBar", @"tabs", @"pageGap", @"seamlessBackground", @"highlightLine", @"crossColumns", @"icon"]) [g_store addObserver:g_settings forKeyPath:key options:0 context:NULL];
+        for (NSString *key in @[@"closing", @"opening", @"opensWhereStopped", @"theme", @"lightTheme", @"darkTheme", @"links", @"titleBar", @"tabs", @"pageGap", @"seamlessBackground", @"highlightLine", @"crossColumns", @"icon", FORGOTTEN]) [g_store addObserver:g_settings forKeyPath:key options:0 context:NULL];
         [g_settings wearTheme];
         keep_icon();
         NSMenu *menu = NSApp.mainMenu.itemArray.firstObject.submenu;

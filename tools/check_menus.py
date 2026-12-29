@@ -166,7 +166,10 @@ try:
     said = type_keys(LIST + chr(0xE100 + 200) + LIST)
     recent = [line.split("|")[1] for where, line in Menu(said).lines if where == "File/Open Recent" and line != "-"]
     check("a file that is gone is not there, and one that is opens", "two.pdf" not in recent and re.search(r"\|(one.pdf)\|", said.rsplit("menu Window", 1)[1]), said)
-    said = type_keys(chr(0xE100 + 203) + LIST)
+    said = type_keys("\r" + LIST)
+    check("a new tab has what was closed last", re.search(r"\|(one.pdf)\|", said.rsplit("menu Window", 1)[1]), said)
+    said = type_keys(chr(0xE100 + 203) + "\r" + LIST)
+    check("and nothing once that is cleared", re.search(r"\|(Hyssop)\|", said.rsplit("menu Window", 1)[1]), said)
     check("Clear Menu clears it", re.search(r"File/Open Recent: 0\|Clear Menu\|\|\|grey", said) and "File/Open Recent: 0|one" not in said, said)
     said = type_keys("k", one)
     check("and keeps where the reader stopped", int(re.search(r"page (\d+)", said)[1]) > 1, said)

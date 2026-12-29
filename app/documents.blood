@@ -11,6 +11,7 @@ shareable extern service Documents {
     fn pick_place(document: [u8], mut out: [u8]) -> u64 = "shell_pick_place";
     fn accept() = "shell_accept_documents";
     fn find(mut out: [u8]) -> u64 = "shell_find_documents";
+    fn recent(mut out: [u8]) -> u64 = "shell_recent_documents";
     fn open(path: [u8]) = "shell_open_document";
 }
 
@@ -85,6 +86,13 @@ fn found_documents(home: str) -> Vec<str> needs { Documents } {
     let bytes: Vec<u8> = Vec.filled<u8>(MOST_PATHS, 0)
     let length = Documents.find(mut bytes)
     [shortened(path, home) for path in paths_in(bytes.view_of()[0..length]) if is_kept_by_people(path, home)]
+}
+
+/// Those that were closed here, the last one first.
+fn recent_documents(home: str) -> Vec<str> needs { Documents } {
+    let bytes: Vec<u8> = Vec.filled<u8>(MOST_ARRIVED, 0)
+    let length = Documents.recent(mut bytes)
+    [shortened(path, home) for path in paths_in(bytes.view_of()[0..length])]
 }
 
 /// The real path of a file that is there, however it was written, also in other capitals, so that two of the same document are

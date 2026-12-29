@@ -209,6 +209,7 @@ fn App.title(a: App) -> str { if a.tabs[a.at].is_empty() { "Hyssop" } else { a.t
 /// Takes what is chosen in the settings now, which may be in another window.
 fn App.prefer(mut a: App, move now: Preferences) {
     a.changed = a.changed || now != a.preferences
+    if now.recent_since != a.preferences.recent_since { for i in 0..a.tabs.len() { a.tabs[i].session.chooser.find_again() } }
     a.preferences = move now
 }
 
@@ -322,6 +323,10 @@ fn App.perform(mut a: App, command: Command) {
         return
     }
     a.tabs[a.at].session.perform(command)
+    if a.tabs[a.at].is_empty() && command.action is .Choose { listing: .Documents } {
+        a.obey(.Documents)
+        return
+    }
     if a.tabs[a.at].is_empty() && (command.action is .Choose { .. } || command.action is .OpenPrompt { kind } && !(kind is .Command)) {
         a.choose_document()
         return
@@ -420,7 +425,7 @@ fn App.submit_prompt(mut a: App) {
         .Choice => {
             a.tabs[a.at].session.accept_choice()
             // the list of the start page is there again if the document is not
-            if a.tabs[a.at].is_empty() { a.tabs[a.at].session.choose_from(.Documents) }
+            if a.tabs[a.at].is_empty() { a.tabs[a.at].session.choose_recent() }
         }
         .SearchForward | .SearchBackward => a.tabs[a.at].session.accept_search(line)
     }
@@ -455,7 +460,10 @@ fn App.obey(mut a: App, move order: Order) {
         .Close { anyway } => a.leave(a.at, anyway)
         .Quit { anyway } => a.leave_all(anyway)
         .GoToPage { number } => if a.presents() { a.show_slide(std.num.max(number, 1) - 1) } else { a.tabs[a.at].session.perform(Command { action: .LastPage, count: std.num.max(number, 1) }) }
-        .Documents => if a.tabs[a.at].is_empty() { a.choose_document() } else { a.tabs[a.at].session.choose_from(.Documents) }
+        .Documents => {
+            a.tabs[a.at].session.choose_from(.Documents)
+            if a.tabs[a.at].is_empty() { a.choose_document() }
+        }
         .Open { path } => a.tabs[a.at].session.to_open = .Some(path)
         .NewTab => a.open_empty()
         .OpenInTab { path } => {
@@ -515,7 +523,7 @@ fn App.ask_to_save(mut a: App) needs { Defaults } {
 fn App.bury(mut a: App, mut sh: ui.Window, work: std.sync.Channel<Work>) needs { ui.WindowHost, Defaults, std.sys.Clock } {
     for i in 0..a.gone.len() {
         a.gone[i].rest(mut sh, .Nothing)
-        if a.preferences.opens_where_stopped { a.gone[i].leave_bookmark() }
+        a.gone[i].leave_bookmark()
         let _ = work.try_send(Work.Forget { tab: a.gone[i].id })
     }
     a.gone = []
@@ -568,7 +576,7 @@ fn open(paths: Vec<str>, move bench: Bench) -> u8 needs { ui.WindowHost, ui.desk
     let home = std.sys.Env.var("HOME") ?? ""
     let work = std.sync.Channel.unbounded<Work>()
     let replies = std.sync.Channel.unbounded<Told>()
-    let lookups = std.sync.Channel.unbounded<u64>()
+    let lookups = std.sync.Channel.unbounded<Lookup>()
     let a = App { tabs: [Tab.blank()] }
     a.arrive()
     a.open_all([file_at(path, home) ?? path.clone() for path in paths], .Tab)
@@ -591,7 +599,7 @@ fn open(paths: Vec<str>, move bench: Bench) -> u8 needs { ui.WindowHost, ui.desk
 }
 
 /// Opens the window and stays in it. False if there is none.
-priv fn show(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.Channel<u64>, replies: std.sync.Channel<Told>, move bench: Bench) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock, Mac, Probe, Documents, Menus, Printing, Editor, Defaults } {
+priv fn show(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.Channel<Lookup>, replies: std.sync.Channel<Told>, move bench: Bench) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock, Mac, Probe, Documents, Menus, Printing, Editor, Defaults } {
     bench.prepare()
     Documents.accept()
     Mac.need_no_autofill()
@@ -620,7 +628,7 @@ priv fn size_at_first(sh: ui.Window) -> Option<ui.Rect> needs { ui.WindowHost } 
     if size.w == 0 { .None } else { .Some(ui.Rect { x: 0.0, y: 0.0, w: size.w.to_f32() / scale, h: size.h.to_f32() / scale }) }
 }
 
-fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.Channel<u64>, replies: std.sync.Channel<Told>, mut sh: ui.Window, mut w: ui.Scene<Msg>, move bench: Bench) needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock, Mac, Probe, Documents, Menus, Printing, Editor, Defaults } {
+fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.Channel<Lookup>, replies: std.sync.Channel<Told>, mut sh: ui.Window, mut w: ui.Scene<Msg>, move bench: Bench) needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock, Mac, Probe, Documents, Menus, Printing, Editor, Defaults } {
     let (bindings, complaint) = read_bindings()
     a.keymap = Keymap { bindings }
     a.build_menus()
@@ -770,7 +778,7 @@ fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.C
         }
     }
     Mac.keep_awake(false)
-    if a.preferences.opens_where_stopped { for tab in a.tabs { tab.leave_bookmark() } }
+    for tab in a.tabs { tab.leave_bookmark() }
 }
 
 /// How long to wait for an event when nothing is on its way, in milliseconds.

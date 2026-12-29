@@ -35,6 +35,13 @@
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © 2026 The Hyssop contributors. MIT licence.</string>
+	<!-- what macOS says when it asks, see ask_for_folders in app/documents.m -->
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Hyssop lists the PDFs in this folder when you search your Mac for one.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Hyssop lists the PDFs in this folder when you search your Mac for one.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Hyssop lists the PDFs in this folder when you search your Mac for one.</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

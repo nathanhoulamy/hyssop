@@ -113,12 +113,16 @@ fn run_errands(exe: str, tab: u64, paths: std.sync.Channel<str>, doors: std.sync
     std.sync.Channel.release(move errands)
 }
 
+/// The documents that a tab wants to list: all of this Mac, or those that were read here.
+@derive(Copy)
+struct Lookup { tab: u64, recent: bool }
+
 /// Looks for the documents each time a tab asks, until nobody can ask any more. The rows are made ready here, as there may be
 /// tens of thousands.
-fn find_documents(home: str, asks: std.sync.Channel<u64>, replies: std.sync.Channel<Told>) needs { Documents } {
-    while (try asks.recv()) is .Ok(tab) {
-        let paths = found_documents(home)
-        let _ = replies.try_send(Told { tab, reply: Reply.Documents { rows: [Row.of_document(path) for path in paths], picker: Picker.new(paths, MOST_MATCHES) } })
+fn find_documents(home: str, asks: std.sync.Channel<Lookup>, replies: std.sync.Channel<Told>) needs { Documents } {
+    while (try asks.recv()) is .Ok(ask) {
+        let paths = if ask.recent { recent_documents(home) } else { found_documents(home) }
+        let _ = replies.try_send(Told { tab: ask.tab, reply: Reply.Documents { rows: [Row.of_document(path) for path in paths], picker: Picker.new(paths, MOST_MATCHES) } })
     }
 }
 
