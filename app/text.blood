@@ -367,12 +367,12 @@ fn Text.starts_sentence(t: Text, i: u64) -> bool {
     false
 }
 
-/// The motions of Vim: `w b e j k } { ) ( h l 0 $`.
 /// How many heights of a line the one beside it may be higher or lower: columns are seldom level, and have gaps between paragraphs.
 const LINES_AWAY: f32 = 3.0
 /// What a point to the side counts against a point up or down, when the nearest line of another column is looked for.
 const ASIDE: f32 = 0.2
 
+/// The motions of Vim: `w b e j k } { ) ( h l 0 $`.
 @derive(Copy, Eq)
 enum Motion { Word, Back, End, Down, Up, Next, Prev, NextSentence, PrevSentence, Left, Right, First, Last }
 
@@ -440,20 +440,31 @@ fn Text.move_by(t: Text, m: Motion, i: Option<u64>, x: f32) -> Option<u64> {
 
 /// From the end of a line the beginning of the one beside it at the same height, and from the beginning the end of the one before. None from
 /// within a line, or with nothing beside it.
-fn Text.across(t: Text, at: u64, rightward: bool) -> Option<u64> {
-    let line = t.lines[t.line_of(at)]
-    if at != (if rightward { line.b - 1 } else { line.a }) { return .None }
+fn Text.across(t: Text, at: u64, onward: bool) -> Option<u64> {
+    let k = t.line_of(at)
+    let line = t.lines[k]
+    if at != (if onward { line.b - 1 } else { line.a }) { return .None }
+    // a line of Hebrew ends at its left, and the next column is there
+    let rightward = onward == (t.letters[line.a].box[0] <= t.letters[line.b - 1].box[0])
+    let (x0, x1) = t.column(k)
+    let minor = t.minor(k)
     let best: Option<u64> = .None
     let least: f32 = 3e38
-    for l in t.lines {
+    for j in 0..t.lines.len() {
+        let l = t.lines[j]
         if (if rightward { l.box[0] < line.box[2] } else { l.box[2] > line.box[0] }) { continue }
-        let (up, aside) = (std.f32.abs(l.box[1] + l.box[3] - line.box[1] - line.box[3]) / 2.0, if rightward { l.box[0] - line.box[2] } else { line.box[0] - l.box[2] })
-        // of those at one height the nearest: a page may have three columns
-        let far = up + aside * ASIDE
-        if up <= height(line.box) * LINES_AWAY && far < least {
-            least = far
-            best = .Some(if rightward { l.a } else { l.b - 1 })
-        }
+        let up = std.f32.abs(center_y(l.box) - center_y(line.box))
+        if up > height(line.box) * LINES_AWAY { continue }
+        // of those at one height the nearest: a page may have three columns. The short end of a paragraph is as near as its column
+        let (l0, l1) = t.column(j)
+        let far = up + std.f32.max(if rightward { l0 - line.box[2] } else { line.box[0] - l1 }, 0.0) * ASIDE
+        if far >= least { continue }
+        // beside the short end of a paragraph, the formula under it is in the same column
+        if !level(l.box, line.box) && (if rightward { l.box[0] < x1 } else { l.box[2] > x0 }) { continue }
+        // from the text not to the number of the page, the marks of a figure or the stamp at the edge
+        if !minor && t.minor(j) { continue }
+        least = far
+        best = .Some(if onward { l.a } else { l.b - 1 })
     }
     best
 }
@@ -637,6 +648,28 @@ test "text: from the end of a line it goes across to the nearest line of the nex
     // it begins at the edge of the other line, and only from the edge of its own
     assert t.across(t.lines[0].b - 1, true) == .Some(t.lines[3].a) && t.across(t.lines[3].a, false) == .Some(t.lines[0].b - 1)
     assert t.across(t.lines[0].a, true) is .None && t.across(t.lines[0].b - 1, false) is .None
+}
+
+test "text: it does not go across to a stamp, the number of a page, or a formula under the end of a paragraph" {
+    let t = said([("19", 0.0, 12.0), ("it is the matrix of all outputs", 50.0, 0.0), ("written as", 50.0, 12.0), ("Attention of them", 130.0, 36.0), ("the next column has this", 400.0, 14.0), ("23", 600.0, 14.0)])
+    assert t.line_across(1, false) is .None && t.line_across(2, false) is .None && t.line_across(4, true) is .None
+    assert t.line_across(2, true) == .Some(4) && t.line_across(4, false) == .Some(2)
+}
+
+test "text: in writing from right to left the next column is the one to the left" {
+    // two columns of alef bet gimel, each letter to the left of the one before
+    let raw: Vec<Letter> = []
+    for x in [100.0f32, 0.0] {
+        if raw.len() > 0 { raw.push(Letter { u: 10, box: [x, 0.0, x, 10.0] }) }
+        for i in 0..3 {
+            let left = x + 12.0 - i.to_f32() * 6.0
+            raw.push(Letter { u: 0x5d0 + i.to_u32(), box: [left, 0.0, left + 6.0, 10.0] })
+        }
+    }
+    let from: Vec<u32> = [i.to_u32() for i in 0..raw.len()]
+    let t = Text.of(raw, from)
+    assert t.lines.len() == 2 && t.line_across(0, true) == .Some(1) && t.line_across(1, false) == .Some(0)
+    assert t.line_across(0, false) is .None && t.line_across(1, true) is .None
 }
 
 test "text: a line from right to left stays in the order in which it is read" {
