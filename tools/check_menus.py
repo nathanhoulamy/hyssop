@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Lists and uses the menus of the real window, which is not shown: python3 -I tools/check_menus.py FILE.pdf, with HYSSOP=PROGRAM for
+another one than build/hyssop, and --list to see all of them in each situation. FILE is a document with "some words"
+in many lines of its first page, some pages more and no annotations, as `check.sh` makes it; it is only read. The last line says how it ended."""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+shows = "--list" in sys.argv
+files = [a for a in sys.argv[1:] if a != "--list"]
+if len(files) != 1:
+    sys.exit(__doc__)
+hyssop = os.environ.get("HYSSOP", str(Path(__file__).resolve().parent.parent / "build/hyssop"))
+domain = f"org.hyssop.check.menu{os.getpid()}"
+work = tempfile.TemporaryDirectory()
+folder = Path(work.name).resolve() / "a folder"
+(folder / "other").mkdir(parents=True)
+one, two, same = folder / "one.pdf", folder / "two.pdf", folder / "other/one.pdf"
+for path in (one, two, same):
+    shutil.copyfile(files[0], path)
+(folder / "hyssop").mkdir()
+keys_file = folder / "hyssop/keys"
+LIST = chr(0xE100)
+wrong = 0
+
+
+def cmd(key):
+    return chr(0xE000 + ord(key))
+
+
+def check(name, good, told=""):
+    global wrong
+    wrong += not good
+    print(f"{'right' if good else 'WRONG'}: {name}{'' if good else ': ' + str(told)}", flush=True)
+
+
+def type_keys(keys, *documents, **more):
+    env = {**os.environ, "HYSSOP_DEFAULTS": domain, "XDG_CONFIG_HOME": str(folder), "HYSSOP_CHECK_SIZE": "{600,500}", **more}
+    run = subprocess.run([hyssop, "--keys", ":".join(map(str, documents)), f"{work.name}/last.png", keys], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120, cwd=folder)
+    if run.returncode != 0:
+        raise RuntimeError(f"hyssop ended with {run.returncode}: {run.stderr[-300:]}")
+    return run.stderr
+
+
+def forget(stops):
+    """Default settings, and whether documents open where they were closed."""
+    subprocess.run(["defaults", "delete", domain], capture_output=True)
+    if not stops:
+        subprocess.run(["defaults", "write", domain, "opensWhereStopped", "0"], check=True)
+
+
+class Menu(dict):
+    """What a list says of each item of ours: title -> (menu, number, key with Cmd, key beside it, whether it can be chosen, whether it is on)."""
+
+    def __init__(self, said):
+        self.lines = re.findall(r"^menu (.*?): (.*)$", said, re.M)
+        for menu, line in self.lines:
+            if line == "-":
+                continue
+            number, title, key, own, state = line.split("|")
+            # the system has some with numbers of their own
+            if 0 < int(number) < 100 and "Writing" not in menu:
+                self[title] = (menu, int(number), key, own, "grey" not in state, "on" in state)
+
+    def can(self):
+        return [t for t, item in self.items() if item[4]]
+
+    def on(self):
+        return [t for t, item in self.items() if item[5]]
+
+
+numbers = {}
+
+
+def choose(title):
+    return chr(0xE100 + numbers[title])
+
+
+def situation(name, keys, *documents, can, on):
+    """`can` are the items that can be chosen beside those that always can."""
+    menu = Menu(type_keys(keys + LIST, *documents))
+    if shows:
+        print(f"\n== {name}")
+        for where, line in menu.lines:
+            number, title, key, own, state = line.split("|") if line != "-" else ("", "----", "", "", "")
+            print(f"{where:18} {title:26} {key or own:8} {state}")
+    always = ["New Tab", "Open…", "Open Recent", "Close Tab", "Close Window", "Minimize", "Zoom", "Keyboard Shortcuts", "Command-Line Tool…"]
+    # whether there is something to paste is up to the clipboard of the person
+    lacks, more = set(always + can) - set(menu.can()) - {"Paste"}, set(menu.can()) - set(always + can)
+    check(f"the menus of {name}", not lacks and not more and menu.on() == on, f"grey: {sorted(lacks)}, not grey: {sorted(more)}, on: {menu.on()}")
+    return menu
+
+
+SEEN = ["System", "Light", "Dark", "Top", "Bottom", "Left", "Right"]
+FILE = ["Save a Copy…", "Print…", "Show in Finder"]
+TURN = ["Next Page", "Previous Page", "First Page", "Last Page", "Go to Page…"]
+READ = [*FILE, *SEEN, *TURN, "Find…", "Zoom In", "Zoom Out", "Original Colors", "Present", "Table of Contents", "All Highlights and Notes", "Add Note"]
+COLOURS = ["Yellow", "Green", "Blue", "Purple", "Pink"]
+TEXT = ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"]
+USUAL = ["System", "Top"]
+
+try:
+    forget(False)
+    # its field has the keys
+    menu = situation("an empty window", "", can=[*SEEN, *TEXT], on=USUAL)
+    numbers = {title: item[1] for title, item in menu.items()}
+    titles = [(where, line.split("|")[1]) for where, line in menu.lines if line != "-" and 0 < int(line.split("|")[0]) < 100 and "Writing" not in where]
+    check("each of ours is there once, and the keys with Cmd too", len(titles) == len(set(t for _, t in titles)) == max(numbers.values()), titles)
+    lines = [(where, line) for where, line in menu.lines]
+    check("no two lines follow each other", all(a != b or a[1] != "-" for a, b in zip(lines, lines[1:])) and lines[0][1] != "-", "")
+    keys = [item[2] for item in menu.values() if item[2]]
+    check("no two of ours have one key", len(keys) == len(set(keys)), keys)
+    situation("a document", "", one, can=READ, on=USUAL)
+    situation("two tabs, after a jump", "G", one, two, can=[*READ, "Next Tab", "Previous Tab", "Back"], on=USUAL)
+    situation("a selection", "wve", one, can=[*READ, "Copy", *COLOURS], on=USUAL)
+    situation("a highlight at the cursor", "wve3s", one, can=[*READ, "Save", "Undo", *COLOURS, "Edit Note", "Delete"], on=["Blue", *USUAL])
+    situation("a field", "/", one, can=[*FILE, *SEEN, *TEXT], on=USUAL)
+    situation("a note that is written", "wa", one, can=[*FILE, *SEEN, "Save", "Zoom In", "Zoom Out", "Paste", "Select All"], on=USUAL)
+    talk = situation("a talk", "gp", one, two, can=[*FILE, *TURN, "Next Tab", "Previous Tab", "End Presentation"], on=["System", "Top"])
+    menu = Menu(type_keys("wves" + cmd("w") + LIST, one))
+    check("while there is a question, there is only Close Tab", [t for t in menu.can() if t not in ("Open Recent", "Minimize", "Zoom")] == ["Close Tab"], menu.can())
+
+    menu = Menu(type_keys(LIST, one))
+    check("the keys are shown", [menu[t][3] for t in ("Next Page", "Go to Page…", "Purple", "Back", "Present", "Original Colors")] == ["Ctrl-f", ":12", "4s", "Ctrl-o", "gp", "F8"], menu)
+    check("those of a talk are its own", talk["Next Page"][3] == "l" and talk["Find…"][3] == "" and talk["End Presentation"][3] == "gp", talk)
+    keys_file.write_text("map <C-n> page-down\nunmap <C-f>\nunmap <PageDown>\nunmap gh\n")
+    menu = Menu(type_keys(LIST, one))
+    check("and those of the reader's own are", (menu["Next Page"][3], menu["All Highlights and Notes"][3]) == ("Ctrl-n", ""), menu)
+    keys_file.unlink()
+
+    said = type_keys(choose("Last Page") + choose("Back"), one)
+    check("Last Page and Back go there and back", re.findall(r"page (\d+)", said)[0] != "1" and re.findall(r"page (\d+)", said)[-1] == "1", said)
+    said = type_keys(choose("Next Page") + "wve" + choose("Green") + choose("Undo") + choose("Redo") + LIST, one)
+    check("a colour, Undo and Redo", Menu(said).on() == ["Green", *USUAL], said)
+    said = type_keys(choose("Find Next") + choose("Show in Finder"), one)
+    check("a grey item does nothing, and the Finder is told the file", "that item is grey: Find Next" in said and "the Finder shows one.pdf" in said, said)
+    said = type_keys(choose("Present") + choose("Next Page") + choose("Present") + LIST, one)
+    check("Present begins and ends", "Present" in Menu(said), said)
+    type_keys(choose("Dark") + choose("Left"), one)
+    said = type_keys(LIST, one)
+    check("Appearance and Tab Bar Position are kept, and what is on moves with them", Menu(said).on() == ["Dark", "Left"], said)
+    forget(False)
+
+    said = type_keys(cmd("f") + "some words\r" + cmd("g") * 2 + cmd("G"), one)
+    check("Cmd-F opens the field, and Cmd-G and Shift-Cmd-G go from match to match", re.findall(r"^(?:13|57\d+) -> .*?: (\d+) of", said, re.M) == ["1", "2", "3", "2"], said)
+    said = type_keys("wves" + cmd("z") + LIST + cmd("Z") + LIST, one)
+    first, last = said.split("menu Hyssop: 0|Settings", 2)[1:]
+    check("Cmd-Z and Shift-Cmd-Z while reading", "|Redo|⇧⌘Z||\n" in first and "|Undo|⌘Z||grey" in first and "|Undo|⌘Z||\n" in last, said)
+    said = type_keys("wves" + cmd("s") + "gg" + LIST, two)
+    check("Cmd-S saves", two.stat().st_size > one.stat().st_size, said)
+    said = type_keys(cmd("/") + cmd("c"), one)
+    check("Cmd-/ and a key of a grey item are no harm", said.count("->") == 2, said)
+    two.unlink()
+    shutil.copyfile(files[0], two)
+
+    forget(True)
+    for path in (one, two, same):
+        type_keys("G", path)
+    recent = [line.split("|")[1] for where, line in Menu(type_keys(LIST)).lines if where == "File/Open Recent" and line != "-"]
+    check("Open Recent has what was closed, and tells two of one name apart", sorted(recent[:-1]) == ["one.pdf (a folder)", "one.pdf (other)", "two.pdf"] and recent[-1] == "Clear Menu", recent)
+    two.unlink()
+    said = type_keys(LIST + chr(0xE100 + 200) + LIST)
+    recent = [line.split("|")[1] for where, line in Menu(said).lines if where == "File/Open Recent" and line != "-"]
+    check("a file that is gone is not there, and one that is opens", "two.pdf" not in recent and re.search(r"\|(one.pdf)\|", said.rsplit("menu Window", 1)[1]), said)
+    said = type_keys(chr(0xE100 + 203) + LIST)
+    check("Clear Menu clears it", re.search(r"File/Open Recent: 0\|Clear Menu\|\|\|grey", said) and "File/Open Recent: 0|one" not in said, said)
+    said = type_keys("k", one)
+    check("and keeps where the reader stopped", int(re.search(r"page (\d+)", said)[1]) > 1, said)
+finally:
+    subprocess.run(["defaults", "delete", domain], capture_output=True)
+    (Path.home() / f"Library/Preferences/{domain}.plist").unlink(missing_ok=True)
+print("all is right" if wrong == 0 else f"{wrong} checks went WRONG")
+sys.exit(wrong > 0)

@@ -1,0 +1,595 @@
+/// Where the reader is in the document: pages one under another, a zoom, and movements that take time. In pixels, unless it
+/// says points. Nothing here knows what is on the pages.
+namespace reader
+
+/// Between two pages, in points of the screen, until another one is chosen.
+const GAP: f64 = 12.0
+/// Of text as most papers have it, in points.
+const TWO_LINES: f64 = 24.0
+/// Time in which a movement covers two thirds of what is left of it.
+const GLIDE_NS: f64 = 55e6
+/// The longest step of a movement, for when a frame comes late.
+const LONGEST_FRAME_NS: f64 = 50e6
+/// What a movement takes as the time of its first frame.
+const FIRST_FRAME_NS: f64 = 8e6
+/// How much of a pull past an end the pages follow at first, and less the further they are.
+const GIVE: f64 = 0.3
+/// How fast the pages come back from past an end, in a second: after 80 ms they are furthest, and after half a second there.
+const SPRING: f64 = 12.5
+/// How much of their speed they keep when they meet an end.
+const BOUNCE: f64 = 0.3
+/// Pixels, and pixels in a second, that nobody sees.
+const SETTLED: f64 = 0.5
+const SETTLED_SPEED: f64 = 20.0
+/// Part of the window, at the top and at the bottom, that a motion keeps the cursor out of.
+const MARGIN: f64 = 0.15
+/// The same at the sides.
+const EDGE: f64 = 0.02
+/// Where in the window something far away is put when it is shown, from the top.
+const SHOWN_AT: f64 = 0.35
+const SMALLEST_ZOOM: f64 = 0.25
+const LARGEST_ZOOM: f64 = 5.0
+/// The toolkit holds 256 images at once, and what is seen of the pages may need 100.
+const MOST_IN_REACH: u64 = 16
+/// Pixels of the longer side of a page.
+const SMALLEST_SIDE: f64 = 16.0
+/// A page of this size takes some 100 MB, and several are kept.
+const LARGEST_SIDE: f64 = 6000.0
+
+struct Viewport {
+    /// Width and height of each page, in points.
+    pages: Vec<(f64, f64)> = []
+    /// What is at the top of the window: a page, and how much of it has gone by.
+    page: u64 = 0
+    offset: f64 = 0.0
+    /// Still to go.
+    left: f64 = 0.0
+    last_tick: u64 = 0
+    /// 1 is as wide as the window.
+    zoom: f64 = 1.0
+    /// How far the middle of the window is to the right of the middle of the pages.
+    aside: f64 = 0.0
+    /// Past the first or the last page, and past the sides of a page. The position itself always stays inside.
+    beyond: Stretch = Stretch {}
+    beside: Stretch = Stretch {}
+    /// Fingers are on the pages, which do not come back until they lift.
+    held: bool = false
+    width: f64 = 0.0
+    height: f64 = 0.0
+    /// Pixels in a point of the screen.
+    scale: f64 = 2.0
+    /// One page at a time, whole and in the middle, for a talk. The zoom and how far aside the pages are stay for afterwards.
+    fitted: bool = false
+    /// Between two pages, and under the last one, in points of the screen.
+    gap: f64 = GAP
+}
+
+/// How far something is pulled past its end as on a rubber band, in pixels, and how fast that grows by itself, in a second.
+@derive(Copy)
+struct Stretch { by: f64 = 0.0, speed: f64 = 0.0 }
+
+/// How far something of the size `room` follows a pull past its end.
+fn stretched(pull: f64, room: f64) -> f64 { pull * GIVE / (1.0 + std.f64.abs(pull) * GIVE / room) }
+/// The other way round.
+fn pull_for(stretch: f64, room: f64) -> f64 { stretch / GIVE / (1.0 - std.f64.abs(stretch) / room) }
+
+fn Stretch.is_still(s: Stretch) -> bool { s.by == 0.0 && s.speed == 0.0 }
+
+/// Follows the fingers, and gives what they do once it is back at the end.
+fn Stretch.pull(mut s: Stretch, by: f64, room: f64) -> f64 {
+    s.speed = 0.0
+    if s.by == 0.0 { return by }
+    let pull = pull_for(s.by, room) + by
+    let past = pull * s.by > 0.0
+    s.by = if past { stretched(pull, room) } else { 0.0 }
+    if past { 0.0 } else { pull }
+}
+
+/// Comes back for some seconds, without going past the end on the other side.
+fn Stretch.relax(mut s: Stretch, seconds: f64) {
+    let push = s.speed + SPRING * s.by
+    let left = std.f64.exp(0.0 - SPRING * seconds)
+    s.by = (s.by + push * seconds) * left
+    s.speed = (s.speed - SPRING * push * seconds) * left
+    if std.f64.abs(s.by) < SETTLED && std.f64.abs(s.speed) < SETTLED_SPEED { s = Stretch {} }
+}
+
+@derive(Copy)
+struct PageSize { width: f64, height: f64, side: u64 }
+
+/// Size of a page, rounded just as the engine will round it. `side` is the longer one.
+fn Viewport.size(v: Viewport, page: u64) -> PageSize { if v.fitted { fitted_size(v.pages[page], v.width, v.height) } else { v.size_at(page, v.zoom) } }
+
+/// Of a page that is not seen yet, enough for the moment in which it comes into view.
+fn Viewport.preview_size(v: Viewport, page: u64) -> PageSize { v.size_at(page, SMALLEST_ZOOM) }
+
+fn Viewport.size_at(v: Viewport, page: u64, zoom: f64) -> PageSize {
+    let (w, h) = v.pages[page]
+    let longer = std.f64.max(w, h)
+    let side = std.f64.floor(std.f64.max(v.width * zoom, SMALLEST_SIDE) * longer / w + 0.5)
+    PageSize.of(w, h, side)
+}
+
+/// Of a page that is as large as it fits into a window.
+fn fitted_size(page: (f64, f64), width: f64, height: f64) -> PageSize {
+    let (w, h) = page
+    // a page of just the shape of the window fills it, whatever the last digits are
+    PageSize.of(w, h, std.f64.floor(std.f64.min(width / w, height / h) * std.f64.max(w, h) + 0.01))
+}
+
+priv fn PageSize.of(w: f64, h: f64, wanted: f64) -> PageSize {
+    let longer = std.f64.max(w, h)
+    let side = std.f64.clamp(wanted, SMALLEST_SIDE, LARGEST_SIDE)
+    PageSize { width: at_least_one(w * side / longer), height: at_least_one(h * side / longer), side: side.to_u64() }
+}
+
+fn at_least_one(x: f64) -> f64 { std.f64.max(1.0, std.f64.floor(x + 0.5)) }
+
+/// Pixels in a point of a page.
+fn Viewport.page_scale(v: Viewport, page: u64) -> f64 { v.size(page).height / v.pages[page].1 }
+
+/// How far a whole page goes, in pixels: what the window shows but for two lines, by which the eye finds its place again.
+fn Viewport.window_page(v: Viewport) -> f64 { std.f64.max(v.height - TWO_LINES * v.page_scale(v.page), v.height * 0.5) }
+
+/// Between two pages, in pixels.
+fn Viewport.gap_now(v: Viewport) -> f64 { v.gap * v.scale }
+
+fn Viewport.height_with_gap(v: Viewport, page: u64) -> f64 { v.size(page).height + v.gap_now() }
+
+/// From the top of the window to the top of a page.
+fn Viewport.top_of(v: Viewport, page: u64) -> f64 {
+    if v.fitted { return std.f64.floor((v.height - v.size(page).height) * 0.5) }
+    let y = 0.0 - v.offset - v.beyond.by
+    for i in v.page..std.num.max(v.page, page) { y += v.height_with_gap(i) }
+    for i in std.num.min(v.page, page)..v.page { y -= v.height_with_gap(i) }
+    y
+}
+
+/// From the left of the window to the left of a page, which is in the middle if it is not wider than the window.
+fn Viewport.left_of(v: Viewport, page: u64) -> f64 {
+    let hidden = v.size(page).width - v.width
+    std.f64.floor(0.0 - hidden * 0.5 - (if hidden > 0.0 { std.f64.clamp(v.aside, hidden * -0.5, hidden * 0.5) } else { 0.0 }) - v.beside.by)
+}
+
+/// Moves the pages sideways, no further than their edge.
+fn Viewport.pan(mut v: Viewport, by: f64) {
+    if v.pages.len() == 0 || v.fitted { return }
+    let most = std.f64.max(v.size(v.page).width - v.width, 0.0) * 0.5
+    v.aside = std.f64.clamp(v.aside + by, 0.0 - most, most)
+}
+
+/// Pans at once so that a line can be seen, or at least a box of it, both in points of the page.
+fn Viewport.reveal_across(mut v: Viewport, page: u64, line: [f32; 4], box: [f32; 4]) {
+    let scale = v.page_scale(page)
+    let edge = v.width * EDGE
+    let whole = (line[2] - line[0]).to_f64() * scale <= v.width - edge * 2.0
+    let part = if whole { line } else { box }
+    let left = v.left_of(page) + part[0].to_f64() * scale
+    let right = v.left_of(page) + part[2].to_f64() * scale
+    if left < edge { v.pan(left - edge) } else if right > v.width - edge { v.pan(right - v.width + edge) }
+}
+
+/// Pages that can be seen, `first..end`.
+fn Viewport.visible(v: Viewport) -> (u64, u64) { v.visible_in(v.height) }
+
+/// The same in a window of another height.
+fn Viewport.visible_in(v: Viewport, height: f64) -> (u64, u64) {
+    if v.fitted { return (v.page, std.num.min(v.page + 1, v.pages.len())) }
+    let end = v.page
+    let y = 0.0 - v.offset - v.beyond.by
+    while end < v.pages.len() && y < height {
+        y += v.height_with_gap(end)
+        end += 1
+    }
+    (v.page, end)
+}
+
+/// The page that takes most of the window.
+fn Viewport.main_page(v: Viewport) -> u64 {
+    let (first, end) = v.visible()
+    let (best, most): (u64, f64) = (v.page, 0.0)
+    for page in first..end {
+        let top = v.top_of(page)
+        let seen = std.f64.min(top + v.size(page).height, v.height) - std.f64.max(top, 0.0)
+        if seen <= most { continue }
+        best = page
+        most = seen
+    }
+    best
+}
+
+/// How many pages can be in the window at once at the smallest zoom.
+fn Viewport.reach(v: Viewport) -> u64 {
+    if v.fitted { return 0 }
+    // ponytail: as if all were like this one, and `MOST_IN_REACH`; pages past it come into view empty for a moment
+    std.num.min(std.f64.ceil(v.height / (v.preview_size(v.page).height + v.gap_now())).to_u64() + 1, MOST_IN_REACH)
+}
+
+/// The page at a height of the window, and how far down it is, in points. Outside the document, its nearest end.
+fn Viewport.page_at(v: Viewport, y: f64) -> (u64, f64) {
+    if v.pages.len() == 0 { return (0, 0.0) }
+    if v.fitted { return (v.page, std.f64.clamp((y - v.top_of(v.page)) / v.page_scale(v.page), 0.0, v.pages[v.page].1)) }
+    let page = v.page
+    let down = y + v.offset + v.beyond.by
+    while down < 0.0 && page > 0 {
+        page -= 1
+        down += v.height_with_gap(page)
+    }
+    while down >= v.height_with_gap(page) && page + 1 < v.pages.len() {
+        down -= v.height_with_gap(page)
+        page += 1
+    }
+    (page, std.f64.clamp(down / v.page_scale(page), 0.0, v.pages[page].1))
+}
+
+fn Viewport.normalise(mut v: Viewport) {
+    while v.offset < 0.0 && v.page > 0 {
+        v.page -= 1
+        v.offset += v.height_with_gap(v.page)
+    }
+    while v.page + 1 < v.pages.len() && v.offset >= v.height_with_gap(v.page) {
+        v.offset -= v.height_with_gap(v.page)
+        v.page += 1
+    }
+}
+
+/// Puts the position inside the document again, with the end of the last page at the bottom of the window. Gives how far it was
+/// outside, with a minus over the first page.
+fn Viewport.settle(mut v: Viewport) -> f64 {
+    if v.fitted {
+        v.offset = 0.0
+        return 0.0
+    }
+    v.normalise()
+    let outside = std.f64.min(v.offset, 0.0)
+    v.offset -= outside
+    let below = 0.0 - v.offset
+    let page = v.page
+    while page < v.pages.len() && below < v.height {
+        below += v.height_with_gap(page)
+        page += 1
+    }
+    if below < v.height {
+        outside += v.height - below
+        v.offset -= v.height - below
+        v.normalise()
+    }
+    // a document that is lower than the window
+    let above = std.f64.min(v.offset, 0.0)
+    v.offset -= above
+    outside + above
+}
+
+/// Whether something goes on by itself.
+fn Viewport.moves(v: Viewport) -> bool { v.left != 0.0 || !v.held && !(v.beyond.is_still() && v.beside.is_still()) }
+
+/// Ends all movements, and is back from past the ends.
+fn Viewport.stop(mut v: Viewport) {
+    v.left = 0.0
+    v.beyond = Stretch {}
+    v.beside = Stretch {}
+}
+
+/// The time of a frame of a movement, in nanoseconds. For the first one `last` is 0.
+fn frame_time(last: u64, now: u64) -> f64 { if last > 0 && now > last { std.f64.min((now - last).to_f64(), LONGEST_FRAME_NS) } else { FIRST_FRAME_NS } }
+
+/// Moves as much as corresponds to the time of this frame.
+fn Viewport.glide(mut v: Viewport, now: u64) {
+    if !v.moves() { return }
+    let elapsed = frame_time(v.last_tick, now)
+    v.last_tick = now
+    let step = if std.f64.abs(v.left) < 0.5 { v.left } else { v.left * (1.0 - std.f64.exp(0.0 - elapsed / GLIDE_NS)) }
+    v.offset += step
+    v.left -= step
+    if v.settle() != 0.0 { v.left = 0.0 }
+    if !v.held {
+        v.beyond.relax(elapsed / 1e9)
+        v.beside.relax(elapsed / 1e9)
+    }
+    if !v.moves() { v.last_tick = 0 }
+}
+
+/// Fingers are laid on the pages, which stay where they are.
+fn Viewport.touch(mut v: Viewport) {
+    v.left = 0.0
+    v.beyond.speed = 0.0
+    v.beside.speed = 0.0
+}
+
+/// Moves with the fingers, and past the ends as on a rubber band.
+fn Viewport.follow(mut v: Viewport, across: f64, down: f64) {
+    v.left = 0.0
+    v.offset += v.beyond.pull(down, v.height)
+    let outside = v.settle()
+    if outside != 0.0 { v.beyond.by = stretched(outside, v.height) }
+    let aside = v.pan_out(v.beside.pull(across, v.width))
+    if aside != 0.0 { v.beside.by = stretched(aside, v.width) }
+}
+
+/// Goes on after the fingers, at so many pixels in a second, until an end, where it bounces. False once nothing more is to come.
+fn Viewport.coast(mut v: Viewport, across: f64, down: f64, across_speed: f64, down_speed: f64) -> bool {
+    // what was pulled out is on its way back
+    if v.beyond.by != 0.0 || v.beside.by != 0.0 { return false }
+    v.left = 0.0
+    v.offset += down
+    if v.settle() != 0.0 {
+        v.beyond.speed = down_speed * BOUNCE
+        return false
+    }
+    if v.pan_out(across) == 0.0 { return true }
+    v.beside.speed = across_speed * BOUNCE
+    false
+}
+
+/// Moves the pages sideways, and gives how far that would be past the edge of a page that is wider than the window.
+fn Viewport.pan_out(mut v: Viewport, by: f64) -> f64 {
+    let before = v.aside
+    v.pan(by)
+    if v.pages.len() == 0 || !v.is_wide() { 0.0 } else { by - (v.aside - before) }
+}
+
+fn Viewport.is_wide(v: Viewport) -> bool { v.pages.len() > 0 && v.size(v.page).width > v.width }
+
+/// Moves at once.
+fn Viewport.scroll(mut v: Viewport, by: f64) {
+    v.offset += by
+    v.left = 0.0
+    let _ = v.settle()
+}
+
+/// Goes at once to a page, from `y` points under its top.
+fn Viewport.go(mut v: Viewport, page: u64, y: f64) {
+    if v.pages.len() == 0 { return }
+    v.page = std.num.min(page, v.pages.len() - 1)
+    v.offset = y * v.page_scale(v.page)
+    v.stop()
+    let _ = v.settle()
+}
+
+/// Starts to move so that a box of a page, in points, ends inside the window, with a part of it as margin.
+fn Viewport.reveal(mut v: Viewport, page: u64, box: [f32; 4], margin: f64) {
+    let scale = v.page_scale(page)
+    let top = v.top_of(page) + box[1].to_f64() * scale
+    let bottom = v.top_of(page) + box[3].to_f64() * scale
+    let edge = v.height * margin
+    // where it will be when the movement that goes on now ends
+    let rest = v.left - v.beyond.by
+    if top - rest < edge { v.left = top - edge + v.beyond.by } else if bottom - rest > v.height - edge { v.left = bottom - v.height + edge + v.beyond.by }
+}
+
+/// Moves to a box of a page: a little if it is near, and at once if it is further than a window.
+fn Viewport.show(mut v: Viewport, page: u64, box: [f32; 4]) {
+    let top = v.top_of(page) + box[1].to_f64() * v.page_scale(page)
+    if top > 0.0 - v.height && top < v.height * 2.0 {
+        v.reveal(page, box, MARGIN)
+        return
+    }
+    v.go(page, box[1].to_f64() - v.height * SHOWN_AT / v.page_scale(page))
+}
+
+/// Changes something that the sizes of the pages depend on, and stays at the same place of the page. Gives how much further down the
+/// pages are all the same, as they end where the window ends.
+fn Viewport.resize(mut v: Viewport, width: f64, height: f64, scale: f64, zoom: f64) -> f64 {
+    let measured = v.pages.len() > 0 && v.width > 0.0
+    let part = if measured { v.offset / v.size(v.page).height } else { 0.0 }
+    let across = if measured { v.aside / v.size_at(v.page, v.zoom).width } else { 0.0 }
+    v.width = width
+    v.height = height
+    v.scale = scale
+    v.zoom = zoom
+    v.beyond = Stretch {}
+    v.beside = Stretch {}
+    if v.pages.len() == 0 { return 0.0 }
+    v.offset = part * v.size(v.page).height
+    v.aside = across * v.size_at(v.page, v.zoom).width
+    v.pan(0.0)
+    v.settle()
+}
+
+/// Puts the pages further apart or closer together. What is at the top of the window stays there: a line of a page, or where the
+/// next one begins if the window begins between two.
+fn Viewport.part(mut v: Viewport, gap: f64) {
+    let further = (gap - v.gap) * v.scale
+    v.gap = gap
+    if v.pages.len() == 0 { return }
+    if v.offset >= v.size(v.page).height { v.offset += further }
+    let _ = v.settle()
+}
+
+/// It stops where the page would become too large, and for a moment at the width of the window.
+fn Viewport.zoom_by(mut v: Viewport, factor: f64) {
+    if v.pages.len() == 0 || v.width <= 0.0 || v.fitted { return }
+    let (w, h) = v.pages[v.page]
+    let most = std.f64.clamp(LARGEST_SIDE / (v.width * std.f64.max(w, h) / w), 1.0, LARGEST_ZOOM)
+    let zoom = std.f64.clamp(v.zoom * factor, SMALLEST_ZOOM, most)
+    if (v.zoom - 1.0) * (zoom - 1.0) < 0.0 { zoom = 1.0 }
+    let _ = v.resize(v.width, v.height, v.scale, zoom)
+}
+
+priv fn three_pages() -> Viewport { Viewport { pages: [(100.0, 200.0), (100.0, 200.0), (100.0, 200.0)], width: 100.0, height: 150.0 } }
+
+test "viewport: it stays inside the document" {
+    let v = three_pages()
+    v.scroll(-50.0)
+    assert v.page == 0 && v.offset == 0.0
+    v.scroll(230.0)
+    assert v.page == 1 && v.offset == 6.0
+    v.scroll(5000.0)
+    assert v.page == 2 && v.offset == 200.0 + v.gap_now() - 150.0
+    v.scroll(-200.0)
+    assert v.page == 1
+}
+
+test "viewport: a larger window shows the same place, but nothing below the end" {
+    let v = three_pages()
+    assert v.resize(100.0, 160.0, 2.0, 1.0) == 0.0 && v.top_of(0) == 0.0
+    v.go(2, 1000.0)
+    let end = v.top_of(2)
+    assert v.resize(100.0, 200.0, 2.0, 1.0) == 40.0 && v.top_of(2) == end + 40.0
+    assert v.resize(100.0, 160.0, 2.0, 1.0) == 0.0 && v.top_of(2) == end + 40.0
+}
+
+test "viewport: the place stays when the gap changes, at the beginning, in a page, between two and at the end" {
+    // each with the page whose top is not to move
+    for (at, page) in [(0.0f64, 0u64), (130.0, 0), (200.0, 1), (210.0, 1), (300.0, 1), (9999.0, 2)] {
+        let v = three_pages()
+        v.scroll(at)
+        let top = v.top_of(page)
+        for gap in [40.0f64, 100.0, 41.0, GAP] {
+            v.part(gap)
+            assert v.top_of(page) == top && v.height_with_gap(0) == 200.0 + gap * 2.0
+        }
+        v.part(0.0)
+        // nothing is below the last page then, which comes down by the gap that was there
+        assert v.top_of(page) == top + (if at > 1000.0 { GAP * 2.0 } else { 0.0 }) && v.top_of(2) - v.top_of(1) == 200.0
+        // edge to edge, every height belongs to a page
+        v.go(1, 0.0)
+        assert v.page_at(-1.0) == (0, 199.0) && v.page_at(0.0) == (1, 0.0)
+        v.scroll(9999.0)
+        assert v.top_of(2) + 200.0 == v.height
+    }
+    // as wide on a screen with one pixel in a point
+    let v = three_pages()
+    let _ = v.resize(100.0, 150.0, 1.0, 1.0)
+    assert v.top_of(1) == 200.0 + GAP
+}
+
+test "viewport: a height of the window is a place of a page, and back" {
+    let v = three_pages()
+    v.go(1, 0.0)
+    assert v.page_at(10.0).0 == 1 && v.page_at(10.0).1 == 10.0
+    assert v.page_at(0.0 - v.gap_now() - 20.0).0 == 0 && v.page_at(0.0 - v.gap_now() - 20.0).1 == 180.0
+    assert v.page_at(9999.0).0 == 2 && v.page_at(9999.0).1 == 200.0
+    assert v.top_of(2) == 200.0 + v.gap_now() && v.top_of(0) == 0.0 - 200.0 - v.gap_now()
+}
+
+test "viewport: what is looked for ends inside the margins, and a zoom keeps the place" {
+    let v = three_pages()
+    v.reveal(0, [0.0, 180.0, 10.0, 190.0], MARGIN)
+    let now: u64 = 1
+    while v.left != 0.0 {
+        v.glide(now)
+        now += 16_000_000
+    }
+    assert v.top_of(0) + 190.0 <= 150.0 * (1.0 - MARGIN) + 0.01
+    v.go(1, 0.0)
+    v.scroll(100.0)
+    v.zoom_by(0.5)
+    assert v.page == 1 && v.offset == 50.0
+}
+
+test "viewport: a whole page keeps two lines, and is never less than half of the window" {
+    let v = Viewport { pages: [(600.0, 800.0)], width: 600.0, height: 500.0 }
+    assert std.f64.abs(v.height - v.window_page() - TWO_LINES * v.page_scale(0)) < 0.01
+    v.height = 30.0
+    assert v.window_page() == 15.0
+}
+
+test "viewport: a page wider than the window moves sideways as far as its edges" {
+    let v = three_pages()
+    v.pan(30.0)
+    assert v.left_of(0) == 0.0
+    v.zoom_by(2.0)
+    assert v.left_of(0) == -50.0
+    v.pan(-500.0)
+    assert v.left_of(0) == 0.0
+    // a line that fits is shown whole, and of a longer one the letter
+    v.reveal_across(0, [60.0, 0.0, 90.0, 10.0], [60.0, 0.0, 65.0, 10.0])
+    assert v.left_of(0) + 180.0 <= 100.0
+    v.reveal_across(0, [0.0, 0.0, 100.0, 10.0], [0.0, 0.0, 5.0, 10.0])
+    assert v.left_of(0) >= 0.0
+    v.zoom_by(0.3)
+    assert v.zoom == 1.0 && v.left_of(0) == 0.0
+}
+
+test "viewport: fingers pull the pages a little past an end, and it comes back when they lift" {
+    let v = three_pages()
+    v.held = true
+    v.follow(0.0, -20.0)
+    assert v.page == 0 && v.offset == 0.0 && v.top_of(0) > 5.0 && v.top_of(0) < 6.0 && v.page_at(3.0) == (0, 0.0)
+    let small = v.top_of(0)
+    v.follow(0.0, -2000.0)
+    assert v.top_of(0) > small && v.top_of(0) < v.height && !v.moves()
+    // back by the same way, and on from there
+    v.follow(0.0, 2030.0)
+    assert std.f64.abs(v.offset - 10.0) < 0.001 && v.beyond.by == 0.0
+    v.follow(0.0, 9999.0)
+    let end = v.top_of(2)
+    assert end + 200.0 + v.gap_now() < v.height && v.moves() == false
+    v.held = false
+    let (now, frames): (u64, u64) = (1, 0)
+    while v.moves() {
+        let before = v.beyond.by
+        v.glide(now)
+        assert v.beyond.by >= 0.0 && v.beyond.by <= before
+        now += 16_000_000
+        frames += 1
+    }
+    assert frames > 10 && frames < 60 && v.top_of(2) + 200.0 + v.gap_now() == v.height
+    // a document lower than the window as well
+    v.pages = [(100.0, 50.0)]
+    v.go(0, 0.0)
+    for by in [30.0f64, -30.0] {
+        v.stop()
+        v.follow(0.0, by)
+        assert v.offset == 0.0 && std.f64.abs(v.beyond.by - stretched(by, v.height)) < 0.001
+    }
+}
+
+test "viewport: what goes on after the fingers bounces once at an end" {
+    let v = three_pages()
+    v.follow(0.0, 30.0)
+    assert v.coast(0.0, -20.0, 0.0, -2000.0) && v.offset == 10.0
+    assert !v.coast(0.0, -20.0, 0.0, -2000.0) && v.offset == 0.0 && v.moves()
+    let (now, furthest): (u64, f64) = (1, 0.0)
+    while v.moves() {
+        v.glide(now)
+        furthest = std.f64.max(furthest, v.top_of(0))
+        now += 8_000_000
+    }
+    assert furthest > 10.0 && furthest < 25.0 && v.top_of(0) == 0.0
+    // sideways only what is wider than the window
+    v.follow(30.0, 0.0)
+    assert v.left_of(0) == 0.0 && v.beside.is_still()
+    v.zoom_by(2.0)
+    v.follow(80.0, 0.0)
+    assert v.aside == 50.0 && v.left_of(0) < -100.0
+}
+
+test "viewport: a slide is whole and in the middle, whatever its shape, and fills a window of its own shape" {
+    let v = Viewport { pages: [(960.0, 540.0), (720.0, 540.0), (595.0, 842.0), (2000.0, 100.0)], width: 2560.0, height: 1440.0, fitted: true }
+    for (width, height) in [(2560.0f64, 1440.0f64), (1000.0, 3000.0), (3001.0, 701.0), (777.0, 777.0)] {
+        let _ = v.resize(width, height, 2.0, 1.0)
+        for page in 0..4u64 {
+            v.go(page, 70.0)
+            let size = v.size(page)
+            let (left, top) = (v.left_of(page), v.top_of(page))
+            // it touches two edges, and is as far from both of the others
+            assert left >= 0.0 && top >= 0.0 && std.f64.min(left, top) == 0.0 && std.f64.min(width - size.width, height - size.height) <= 1.0
+            assert std.f64.abs(width - size.width - left * 2.0) <= 1.0 && std.f64.abs(height - size.height - top * 2.0) <= 1.0
+            assert v.visible() == (page, page + 1) && v.offset == 0.0 && v.page_at(top + size.height * 0.5).0 == page && std.f64.abs(v.page_at(top + size.height * 0.5).1 - v.pages[page].1 * 0.5) < 0.01
+        }
+    }
+    let _ = v.resize(2560.0, 1440.0, 2.0, 1.0)
+    assert v.size(0).width == 2560.0 && v.size(0).height == 1440.0
+}
+
+test "viewport: the page that takes most of the window, and what a talk leaves as it was" {
+    let v = three_pages()
+    v.zoom_by(2.0)
+    v.pan(-30.0)
+    v.scroll(300.0)
+    assert v.page == 0 && v.main_page() == 0
+    v.scroll(100.0)
+    assert v.page == 0 && v.main_page() == 1
+    v.fitted = true
+    v.go(1, 0.0)
+    v.zoom_by(2.0)
+    v.pan(500.0)
+    v.scroll(900.0)
+    assert v.page == 1 && v.offset == 0.0
+    let _ = v.resize(200.0, 150.0, 1.0, v.zoom)
+    let _ = v.resize(100.0, 150.0, 1.0, v.zoom)
+    v.fitted = false
+    assert v.zoom == 2.0 && v.aside == -30.0 && v.left_of(1) == -20.0
+}

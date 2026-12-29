@@ -1,0 +1,300 @@
+/// The panel where one of many is chosen, over the pages or in the start page: the text field, and under it the rows that match.
+namespace reader
+
+const ROW_HEIGHT: f32 = 30.0
+/// So many that the panel ends well before the window does, and the eye finds a row at once.
+const MOST_ROWS: f32 = 12.0
+/// How far down the panel begins, as a part of the window, and at most. It goes by the window alone, so that the field stays where it
+/// is however many rows there are.
+const PANEL_DOWN: f32 = 0.12
+const MOST_DOWN: f32 = 120.0
+/// How far each level of a table of contents goes in, and how many levels do.
+const INDENT: f32 = 16.0
+const MOST_INDENTS: u64 = 8
+/// Of a row, what its text leaves at least to what is beside it, if that needs it.
+const ASIDE_PART: f32 = 0.35
+/// Between a text and what is beside it.
+const ASIDE_GAP: f32 = 10.0
+/// The sign of which part of the rows is seen, in the space between them and the edge of the panel.
+const THUMB_WIDTH: f32 = 2.0
+const LEAST_THUMB: f32 = 24.0
+/// Of the symbol where there are no documents.
+const EMPTY_SYMBOL: f32 = 36.0
+
+/// How the letters of a row look: those that a query has matched stand out by their weight.
+@derive(Copy)
+struct RowInk { words: ui.StyleId, found: ui.StyleId, quiet: ui.StyleId, number: ui.StyleId }
+
+@derive(Copy)
+struct Inks { clip: ui.StyleId, row: ui.StyleId, chosen: ui.StyleId, plain: RowInk, deep: RowInk, clear: RowInk, thumb: ui.StyleId }
+
+priv fn RowInk.of(ink: u32, quiet: u32, behind: u32, mut v: ui.View<Msg>) -> RowInk {
+    let (words, dim) = (colour(read_on(ink, behind)), colour(read_on(quiet, behind)))
+    RowInk {
+        words: v.style(ui.Style { color: words, font: list_font() })
+        found: v.style(ui.Style { color: words, font: found_font() })
+        quiet: v.style(ui.Style { color: dim, font: list_font() })
+        number: v.style(ui.Style { color: dim, font: number_font() })
+    }
+}
+
+priv fn Inks.of(t: Theme, mut v: ui.View<Msg>) -> Inks {
+    Inks {
+        // round where the panel ends
+        clip: v.style(ui.Style { clip_children: true, corners: .Squircle, radii: .Some(ui.CornerRadii { tl: 0.0, tr: 0.0, br: PANEL_RADIUS, bl: PANEL_RADIUS }) }),
+        row: v.style(ui.Style {}),
+        chosen: v.style(ui.Style { bg: colour(t.chosen), radius: FILL_RADIUS, corners: .Squircle }),
+        plain: RowInk.of(t.text, t.bar_dim, t.raised, mut v),
+        deep: RowInk.of(mixed(t.text, t.bar_dim, 0.6), t.bar_dim, t.raised, mut v),
+        clear: RowInk.of(t.chosen_text, t.bar_dim, t.chosen, mut v),
+        thumb: v.style(ui.Style { bg: colour(mixed(t.raised, t.bar_text, 0.3)), corners: .Capsule }),
+    }
+}
+
+priv fn list_font() -> ui.Font { ui.Font.sized(LIST_TEXT, ui.FACE_REGULAR) }
+priv fn found_font() -> ui.Font { ui.Font.sized(LIST_TEXT, ui.FACE_SEMIBOLD) }
+
+/// How far from the top of a window that is so high the panel begins.
+priv fn panel_top(window: f32) -> f32 { std.f32.floor(std.f32.clamp(window * PANEL_DOWN, PANEL_MARGIN, MOST_DOWN)) }
+
+/// The width of a panel in a window that is so wide.
+fn panel_width(window: f32) -> f32 { std.f32.max(std.f32.min(window - PANEL_MARGIN * 2.0, PANEL_WIDTH), 0.0) }
+
+/// How high the list is with so many rows, and the field over them.
+fn list_height(rows: f32) -> f32 { FIELD_HEIGHT + PANEL_PAD * 2.0 + ROW_HEIGHT * rows }
+
+fn rows_that_fit(window: f32) -> u64 { std.f32.clamp((window - panel_top(window) - PANEL_MARGIN - list_height(0.0)) / ROW_HEIGHT, 1.0, MOST_ROWS).to_u64() }
+
+fn draw_chooser(a: App, tab: Tab, mut v: ui.View<Msg>) {
+    let (window, height) = a.room()
+    let width = panel_width(window)
+    v.col("choosing", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.f32.floor((window - width) * 0.5), top: panel_top(height) } }) { v =>
+        v.col("panel", ui.Box { style: v.style(raised(a.theme)), w: .Fixed { pt: width } }) { v => draw_list(a, tab, mut v, width, std.num.max(tab.session.chooser.height(), 1)) }
+    }
+}
+
+/// The field and the rows of a panel, which has room for so many of them.
+fn draw_list(a: App, tab: Tab, mut v: ui.View<Msg>, width: f32, rows: u64) {
+    let c = tab.session.chooser
+    let has_keys = a.prompt.open is .Some(.Choice)
+    draw_field(mut v, a.theme, a.theme.raised, if has_keys { a.prompt.text } else { c.picker.query }, FieldWords { empty: c.asks(), end: c.tally() }, has_keys)
+    let inks = Inks.of(a.theme, mut v)
+    v.stack("list", ui.Box { w: .Fill, h: .Fixed { pt: list_height(rows.to_f32()) - FIELD_HEIGHT } }) { v =>
+        let gone = std.f64.round(std.f64.fract(c.shown_from) * ROW_HEIGHT.to_f64() * tab.session.view.scale) / tab.session.view.scale
+        let high = PANEL_PAD * 2.0 + ROW_HEIGHT * std.num.max(rows, c.shown.len()).to_f32()
+        let at = ui.ListAt { first: 0, end: 1, anchor: 0, top: 0.0 - gone.to_f32(), sticky: .None, count: 1 }
+        v.list("rows", ui.Box { style: inks.clip, w: .Fill, h: .Fill }, at) { v => v.col_ix(0, ui.Box { h: .Fixed { pt: high }, pad: ui.Insets.all(PANEL_PAD) }) { v =>
+            for shown in c.shown { draw_row(c.rows[shown.row], mut v, inks, shown, if c.picker.query.len > 0 { 0 } else { c.rows[shown.row].level }, width - PANEL_PAD * 2.0) }
+            if c.rows.len() == 0 && !c.is_looking() && rows > 2 { draw_no_documents(mut v, a.theme, c.status()) } else if c.shown.len() == 0 { v.row("status", ui.Box { h: .Fixed { pt: ROW_HEIGHT }, align: .Center, pad: ui.Insets { left: INSET - PANEL_PAD } }) { v => v.text("text", c.status(), inks.plain.quiet) } }
+        } }
+        // over the rows that go out under it
+        draw_hairline(mut v, a.theme, "hairline")
+        if c.shown.len() > 0 && c.height() < c.count() { draw_thumb(c, mut v, inks, width) }
+    }
+}
+
+/// In the middle of the room for the rows, when this Mac has no documents, or tells of none.
+priv fn draw_no_documents(mut v: ui.View<Msg>, t: Theme, status: str) {
+    let dim = read_on(t.bar_dim, t.raised)
+    let title = v.style(ui.Style { color: colour(read_on(t.text, t.raised)), font: ui.Font.sized(FIELD_TEXT, ui.FACE_MEDIUM) })
+    let help = v.style(ui.Style { color: colour(dim), font: ui.Font.sized(LIST_TEXT, ui.FACE_REGULAR) })
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: LINE_GAP }) { v =>
+        v.system_symbol("symbol", "doc.text.magnifyingglass", EMPTY_SYMBOL, 28.0, 0, ink_of(dim))
+        v.text("title", status, title)
+        v.text("help", "Press \u{2318}O to open a file", help)
+    }
+}
+
+/// Which part of the rows is seen, where not all of them are.
+priv fn draw_thumb(c: Chooser, mut v: ui.View<Msg>, inks: Inks, width: f32) {
+    let (seen, count) = (c.height().to_f32(), c.count().to_f32())
+    let track = ROW_HEIGHT * seen
+    let length = std.f32.max(std.f32.round(track * seen / count), LEAST_THUMB)
+    let top = PANEL_PAD + std.f32.round((track - length) * c.shown_from.to_f32() / (count - seen))
+    let left = width - (PANEL_PAD + THUMB_WIDTH) * 0.5
+    draw_box(mut v, "thumb", inks.thumb, [left, top, left + THUMB_WIDTH, top + length], 1.0)
+}
+
+/// The row of a list at a point of the window.
+fn App.row_under(a: App, w: ui.Scene<Msg>, x: f32, y: f32) -> Option<u64> {
+    if a.prompt.open is .Some(.Keys) { return .None }
+    let list = a.list_rows()
+    // some of them have gone out in part under the field
+    if !(w.rect_of(a.list_box()) ?? ui.Rect.zero()).contains(x, y) { return .None }
+    for shown in a.tabs[a.at].session.chooser.shown { if w.rect_of(list.index(shown.row)) is .Some(r) { if contains_point([r.x, r.y, r.x + r.w, r.y + r.h], x, y) { return .Some(shown.row) } } }
+    .None
+}
+
+/// What of the rows is seen, and what they are in.
+priv fn App.list_box(a: App) -> ui.Id { root().child(if a.tabs[a.at].is_empty() { "start" } else { "choosing" }).child("panel").child("list").child("rows") }
+fn App.list_rows(a: App) -> ui.Id { a.list_box().index(0) }
+
+/// `level` is none where the best rows stand first, and no longer under the chapters that they belong to.
+priv fn draw_row(row: Row, mut v: ui.View<Msg>, inks: Inks, shown: Shown, level: u64, width: f32) {
+    let side = INSET - PANEL_PAD
+    let left = side + INDENT * std.num.min(level, MOST_INDENTS).to_f32()
+    let page = std.f32.ceil(v.measure_text(row.page, number_font()))
+    let room = std.f32.max(width - left - side - (if page > 0.0 { page + INSET } else { 0.0 }), 0.0)
+    let ink = if shown.chosen { inks.clear } else if level > 0 { inks.deep } else { inks.plain }
+    let aside = if row.aside.len > 0 { std.f32.min(std.f32.ceil(v.measure_text(row.aside, list_font())) + ASIDE_GAP, room * ASIDE_PART) } else { 0.0 }
+    let quiet = RowInk { words: ink.quiet, ..ink }
+    v.row_ix(shown.row, ui.Box { style: if shown.chosen { inks.chosen } else { inks.row }, h: .Fixed { pt: ROW_HEIGHT }, align: .Center, pad: ui.Insets { left, right: side } }) { v =>
+        v.on_click(Msg.Chosen { row: shown.row })
+        let taken = draw_words(mut v, "text", row.text, shown.text, room - aside, if row.lead is .Nowhere { quiet } else { ink })
+        if aside > 0.0 {
+            v.rect("gap", ui.Box { w: .Fixed { pt: ASIDE_GAP }, h: .Fixed { pt: 1.0 } })
+            let _ = draw_words(mut v, "aside", row.aside, shown.aside, room - taken - ASIDE_GAP, quiet)
+        }
+        if page > 0.0 { v.row("page", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End }) { v => v.text("text", row.page, ink.number) } }
+    }
+}
+
+/// One line of text, no wider than `width`, with the signs that match in a stronger face. Gives how wide it is.
+priv fn draw_words(mut v: ui.View<Msg>, key: str, text: str, found: Vec<(u64, u64)>, width: f32, ink: RowInk) -> f32 {
+    // the stronger face is wider
+    let more: f32 = 0.0
+    for (first, end) in found {
+        let part = signs_of(text, first, end)
+        more += v.measure_text(part, found_font()) - v.measure_text(part, list_font())
+    }
+    let (line, _) = fitted(mut v, text, width - std.f32.ceil(more), list_font())
+    let count = std.text.char_count(line)
+    let taken: f32 = 0.0
+    let at: u64 = 0
+    v.row(key, ui.Box { w: .Hug, h: .Fill, align: .Center }) { v =>
+        for (first, end) in found {
+            if first >= count { break }
+            taken += draw_part(mut v, signs_of(line, at, first), at, ink.words, list_font())
+            taken += draw_part(mut v, signs_of(line, first, end), first, ink.found, found_font())
+            at = end
+        }
+        taken += draw_part(mut v, signs_of(line, at, count), at, ink.words, list_font())
+    }
+    taken
+}
+
+priv fn draw_part(mut v: ui.View<Msg>, text: str, at: u64, style: ui.StyleId, font: ui.Font) -> f32 {
+    if text.len == 0 { return 0.0 }
+    let width = v.measure_text(text, font)
+    v.text_box("part $at", text, .Fixed { pt: width }, .Hug, style)
+    width
+}
+
+/// The signs `first .. end` of a text, which is on one line already.
+priv fn signs_of(text: str, first: u64, end: u64) -> str {
+    let from = after_signs(text, 0, first)
+    text[from..after_signs(text, from, end.saturating_sub(first))].clone()
+}
+
+/// The byte that is so many signs after this one, or the end.
+priv fn after_signs(text: str, from: u64, signs: u64) -> u64 {
+    let at = from
+    for _ in 0..signs {
+        if at >= text.len { break }
+        at += std.text.decode_char(text, at).len
+    }
+    at
+}
+
+test "panel: a part of a text goes by its signs" {
+    let text = "a\u{e9}\u{2026}\u{1d11e}z"
+    for (first, end, part) in [(0u64, 2u64, "a\u{e9}"), (2, 4, "\u{2026}\u{1d11e}"), (4, 9, "z"), (5, 7, ""), (3, 3, "")] { assert signs_of(text, first, end) == part }
+}
+
+/// A window with a table of contents of 40 lines that is open.
+priv fn with_many_chapters() -> App {
+    let a = with_tabs(["/paper.pdf"])
+    a.tabs[0].session.labels = .Some([])
+    a.tabs[0].session.chapters = .Some([Chapter { title: "Chapter $n", level: n % 3, to: LinkGoal.Place { at: LinkPlace { page: std.num.min(n, 1), x: 0.0, y: 0.0 } } } for n in 0..40u64])
+    let _ = a.tabs[0].session.view.resize(1600.0, 1000.0, 2.0, 1.0)
+    for key in "gO".chars() { a.key(.Char { ch: key.to_u64().to_u32() }, ui.Mods {}) }
+    a
+}
+
+test "panel: a list is drawn, typed into, gone through with keys, and a click chooses" {
+    let a = with_many_chapters()
+    let w = ui.Scene.open<Msg>(64, 800.0, 500.0)
+    let sh = ui.FakeShell {}
+    assert a.prompt.open == .Some(PromptKind.Choice)
+    let _ = a.tabs[0].choose_on(a.tabs[0].rows_to_choose_from())
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let rows = a.list_rows()
+    assert w.rect_of(a.prompt_field(.Choice)) is .Some(_) && a.tabs[0].session.chooser.shown.len() == rows_that_fit(500.0)
+    let first = w.rect_of(rows.index(0)) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    let third = w.rect_of(rows.index(2)) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert first.h == ROW_HEIGHT && third.y == first.y + 2.0 * ROW_HEIGHT && first.w == PANEL_WIDTH - PANEL_PAD * 2.0
+    // the keys that move, and those of the field
+    assert a.prompt_key(arrow_of(.Char { ch: 'n' }, ui.Mods { ctrl: true })) && a.prompt_key(.Down) && a.prompt_key(arrow_of(.Char { ch: 'k' }, ui.Mods { ctrl: true }))
+    assert a.tabs[0].session.chooser.at == 1 && !a.prompt_key(arrow_of(.Char { ch: 'n' }, ui.Mods {}))
+    w.input_with(mut a, ui.Input.Focus { id: a.prompt_field(.Choice) }, draw, on)
+    w.input_with(mut a, ui.Input.Commit { text: "3" }, draw, on)
+    assert a.prompt.text == "3"
+    let _ = a.tabs[0].choose_on(a.tabs[0].rows_to_choose_from())
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let row = a.tabs[0].session.chooser.shown[1].row
+    let there = w.rect_of(rows.index(row)) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    w.input_with(mut a, ui.Input.Down { x: there.x + 30.0, y: there.y + 5.0 }, draw, on)
+    w.input_with(mut a, ui.Input.Up { x: there.x + 30.0, y: there.y + 5.0 }, draw, on)
+    assert a.prompt.open is .None && a.tabs[0].session.chooser.listing is .None && row > 0 && a.tabs[0].session.view.page == 1 && a.tabs[0].session.jumps.all.len() == 1
+}
+
+test "panel: Escape leaves everything as it was" {
+    let a = with_tabs(["/paper.pdf"])
+    a.tabs[0].session.labels = .Some([])
+    a.tabs[0].session.chapters = .Some([Chapter { title: "One", level: 0, to: LinkGoal.Place { at: LinkPlace { page: 1, x: 0.0, y: 0.0 } } }])
+    let _ = a.tabs[0].session.type_keys("wvw")
+    let (place, selected) = (a.tabs[0].session.here(), a.tabs[0].session.selected_on(0))
+    for key in "gO".chars() { a.key(.Char { ch: key.to_u64().to_u32() }, ui.Mods {}) }
+    assert a.prompt_key(.Down) && a.prompt_key(.Escape)
+    assert a.prompt.open is .None && a.tabs[0].session.here() == place && a.tabs[0].session.selected_on(0) == selected && a.tabs[0].session.jumps.all.len() == 0
+}
+
+/// Hands an event of the system to the window and makes the next frame, as `run` does. Gives the first row that is seen, and the chosen one.
+priv fn App.after(mut a: App, mut w: ui.Scene<Msg>, kind: u32, mods: u32, x: i32, y: i32) -> (u64, u64) needs { ui.WindowHost, Mac } {
+    let sh = ui.Window.headless(.Dark)
+    assert a.handle(ui.engine.HostEvent { kind, mods, a: x, b: y, t_ns: 1 }, mut sh, mut w)
+    // the frame of before has shown all that had changed
+    a.tabs[0].changed = false
+    let _ = a.tabs[0].choose_on(a.tabs[0].rows_to_choose_from())
+    if a.tabs[0].changed { w.invalidate() }
+    let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+    let c = a.tabs[0].session.chooser
+    for shown in c.shown { if shown.chosen { return (c.shown[0].row, shown.row) } }
+    (0, 0)
+}
+
+/// The same for a letter with Control.
+priv fn App.after_ctrl(mut a: App, mut w: ui.Scene<Msg>, letter: u32, again: bool) -> (u64, u64) needs { ui.WindowHost, Mac } { a.after(mut w, ui.engine.EV_KEY, 8 | if again { ui.engine.MOD_REPEAT } else { 0 }, letter.to_i32(), 0) }
+
+test "panel: what the keys choose is seen, and the list goes along with a key that is held" {
+    provide { ui.WindowHost, Mac } {
+        let a = with_many_chapters()
+        let w = ui.Scene.open<Msg>(64, 800.0, 500.0)
+        let keys: [(u32, u64); 4] = [('n', 1), ('j', 2), ('p', 1), ('k', 0)]
+        for (letter, row) in keys { assert a.after_ctrl(mut w, letter, false) == (0, row) }
+        let rows = a.tabs[0].rows_to_choose_from()
+        for n in 1..30u64 { assert a.after_ctrl(mut w, 'j', true) == ((n + 1).saturating_sub(rows), n) }
+    }
+}
+
+test "panel: a pointer that moves chooses the row under it, and one that rests does not, whatever the list does" {
+    provide { ui.WindowHost, Mac } {
+        let a = with_many_chapters()
+        let w = ui.Scene.open<Msg>(64, 800.0, 500.0)
+        let _ = a.after(mut w, ui.engine.EV_MOVE, 0, 0, 0)
+        let r = w.rect_of(a.list_rows().index(3)) ?? ui.Rect.zero()
+        let (x, y) = ((r.x * 16.0).to_i32() + 800, (r.y * 16.0).to_i32() + 80)
+        assert a.after(mut w, ui.engine.EV_MOVE, 0, x, y) == (0, 3)
+        assert a.after_ctrl(mut w, 'n', false) == (0, 4)
+        // the toolkit says before each turn of the wheel where the pointer is
+        assert a.after(mut w, ui.engine.EV_MOVE, 0, x, y) == (0, 4)
+        let page = a.tabs[0].session.view.offset
+        let by = 0 - (ROW_HEIGHT * 6.0 * 16.0).to_i32()
+        assert a.after(mut w, ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE | ui.engine.WHEEL_PHASE_BEGAN << ui.engine.WHEEL_PHASE_SHIFT, 0, by) == (6, 6)
+        assert a.tabs[0].session.view.offset == page && a.after(mut w, ui.engine.EV_MOVE, 0, x, y) == (6, 6)
+        assert a.after(mut w, ui.engine.EV_MOVE, 0, x + 16, y) == (6, 9)
+        // outside of the panel there is nothing to choose
+        assert a.after(mut w, ui.engine.EV_MOVE, 0, 16, 16) == (6, 9)
+    }
+}

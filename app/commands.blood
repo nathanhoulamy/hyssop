@@ -1,0 +1,361 @@
+/// Doing what the command line asks for. Everything is checked before anything is written, and the answer is the same in words
+/// and in JSON. What a line means is in `usage`. Themes and keys are files of the reader's, which are only read here.
+namespace reader
+
+/// What a command has to say. `good` is false when it has looked for faults and found some.
+struct Answer { text: str, json: str = "", good: bool = true }
+
+/// `fitting` are those of the values that are themes with colours for the appearance that the setting is for. `least` and `most` are
+/// for a number, which has no `values`.
+@derive(std.Json)
+struct SettingRow { key: str, value: str, default: str, values: Vec<str>, fitting: Vec<str>, least: Option<u64>, most: Option<u64>, about: str }
+
+@derive(std.Json)
+struct ActionRow { group: str, action: str, does: str, keys: Vec<str>, own: bool }
+
+/// `file` or `setting` says where it is. A line of 0 is none.
+@derive(std.Json)
+struct Fault { file: str = "", line: u64 = 0, setting: str = "", why: str }
+
+@derive(std.Json)
+struct Checked { ok: bool, faults: Vec<Fault>, notes: Vec<str> }
+
+fn obey_request(r: Request) -> Answer needs { std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock, Defaults } fails { Refused } {
+    match r.job {
+        .OpenFiles => open_files(r)?
+        .ShowSettings => show_settings()
+        .GetSetting => {
+            let row = row_of(setting_called(r.words[0])?, themes_now())
+            Answer { text: row.value.clone(), json: as_json(row) }
+        }
+        .SetSetting => {
+            let s = setting_called(r.words[0])?
+            change_settings([(s.clone(), value_meant(s, r.words[1])?)])?
+        }
+        .ResetSetting => {
+            if r.has("all") != (r.words.len() == 0) { fail misused("specify the KEY of one setting, or use --all") }
+            let which: Vec<Setting> = if r.has("all") { all_settings() } else { [setting_called(r.words[0])?] }
+            change_settings([(s.clone(), "") for s in which])?
+        }
+        .ShowKeys => if r.words.len() == 0 { list_keys() } else { describe_key(r.words[0])? }
+        .Check => check_all()
+        .Guide => Answer { text: if r.has("skill") { skill_file() } else { guide() } }
+        .InstallCli => install_command(r)?
+    }
+}
+
+priv fn as_json<T: std.Json>(x: T) -> str { std.json.format_pretty(std.json.encode(x)) ?? std.json.encode(x) }
+
+// Settings
+
+priv fn setting_called(key: str) -> Setting fails { Refused } {
+    let all = all_settings()
+    for s in all { if s.key == key { return s.clone() } }
+    fail unknown("setting", key, [s.key.clone() for s in all])
+}
+
+/// What is stored for a setting and holds. An icon that a newer copy of the application has no more is none.
+priv fn stored_for(s: Setting) -> str needs { Defaults, std.sys.Fs, std.sys.Process } {
+    let stored = read_stored(s.stored)
+    if !(s.takes is .Icon) { return stored }
+    let names = icon_names()
+    if names.len() == 0 || names.contains(stored) { stored } else { "" }
+}
+
+/// Whether the application looks as this name says, or stands alone and has no icon. macOS keeps a chosen one in that file.
+priv fn wears_icon(name: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let app = application() ?? return true
+    (std.sys.Fs.exists("$app/Icon\r") ?? false) == (name.len() > 0)
+}
+
+priv fn word_now(s: Setting) -> str needs { Defaults, std.sys.Fs, std.sys.Process } { s.word_for(stored_for(s)) ?? s.default_word() }
+
+/// What a setting can be, as words.
+priv fn words_of(s: Setting, themes: Themes) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    if s.takes is .Choices || s.takes is .Number { .. } { return s.words() }
+    let out: Vec<str> = [DEFAULT_WORD.clone()]
+    let others = if s.takes is .Icon { icon_names() } else { themes.names() }
+    for name in others { out.push(name.clone()) }
+    out
+}
+
+priv fn row_of(s: Setting, themes: Themes) -> SettingRow needs { Defaults, std.sys.Fs, std.sys.Process } {
+    let (least, most): (Option<u64>, Option<u64>) = if s.takes is .Number { least, most, .. } { (.Some(least), .Some(most)) } else { (.None, .None) }
+    SettingRow { key: s.key.clone(), value: word_now(s), default: s.default_word(), values: words_of(s, themes), fitting: if s.takes is .Theme { themes.names_for(s.key == DARK_THEME) } else { [] }, least, most, about: s.about.clone() }
+}
+
+priv fn show_settings() -> Answer needs { Defaults, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let themes = themes_now()
+    let rows = [row_of(s, themes) for s in all_settings()]
+    let out = ""
+    for s in all_settings() {
+        out.push("${s.key} = ${word_now(s)}\n    ${s.about}\n")
+        match s.takes {
+            .Choices => out.push(side_by_side([(c.word.clone(), "${c.does}${if c.word == s.default_word() { " (default)" } else { "" }}") for c in s.choices]))
+            .Icon => out.push("    One of: ${std.text.join(words_of(s, themes), ", ")}\n")
+            .Number { least, most, .. } => out.push("    A ${range_said(least, most)} (default: ${s.default_word()})\n")
+            .Theme => {
+                let dark = s.key == DARK_THEME
+                let fitting = themes.names_for(dark)
+                let others = [name.clone() for name in themes.names() if !fitting.contains(name)]
+                out.push("    One of: $DEFAULT_WORD, ${std.text.join(fitting, ", ")}\n")
+                if others.len() > 0 { out.push("    Themes with only ${if dark { "light" } else { "dark" }} colors: ${std.text.join(others, ", ")}\n") }
+            }
+        }
+        out.push("\n")
+    }
+    Answer { text: "${out}To change a setting: hyssop settings set KEY VALUE\n", json: as_json(rows) }
+}
+
+/// What to store for a word, or an empty text for a default that is not named otherwise.
+priv fn value_meant(s: Setting, said: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Refused } {
+    let low = std.text.ascii_lower_str(said)
+    if s.takes is .Choices {
+        let words = s.words()
+        // people say yes in many ways
+        let word = if !words.contains("yes") { low } else if low == "true" || low == "on" || low == "1" { "yes" } else if low == "false" || low == "off" || low == "0" { "no" } else { low }
+        for c in s.choices { if c.word == word { return c.stored.clone() } }
+        if low == DEFAULT_WORD { return "" }
+        fail misused("invalid value `$said` for ${s.key}${guess_at(said, words)} Allowed values: ${std.text.join(words, ", ")}")
+    }
+    if low == DEFAULT_WORD || said.len() == 0 { return "" }
+    if s.takes is .Number { least, most, .. } { return if number_in(said, least, most) is .Some(_) { said.clone() } else { fail misused("invalid value `$said` for ${s.key}. Use a ${range_said(least, most)}") } }
+    let themes = themes_now()
+    if s.takes is .Theme { return themes.meant(said)? }
+    let names = icon_names()
+    let name = low.replace(" ", "-")
+    if names.len() == 0 { fail Refused { why: "this copy of hyssop is not inside Hyssop.app, which contains the icons" } }
+    if names.contains(name) { return name }
+    fail unknown("icon", said, words_of(s, themes))
+}
+
+/// Stores what is wished, and looks whether it is there. The icon is more than what is stored.
+priv fn change_settings(wishes: Vec<(Setting, str)>) -> Answer needs { Defaults, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Refused } {
+    let out = ""
+    for (s, stored) in wishes {
+        let was = word_now(s)
+        if s.takes is .Icon { let _ = Defaults.wear_icon(std.bytes.of_str(stored)) } else { Defaults.write(std.bytes.of_str(s.stored), std.bytes.of_str(stored)) }
+        if !Defaults.settle() || read_stored(s.stored) != stored { fail Refused { why: "macOS could not store ${s.key}" } }
+        out.push(if was == word_now(s) { "${s.key} is already $was\n" } else { "${s.key}: $was -> ${word_now(s)}\n" })
+        if s.takes is .Icon && !wears_icon(stored) { out.push("The app can't be modified from here, so the icon only shows in the Dock while Hyssop is open.\n") }
+        if s.takes is .Theme && stored.len() > 0 { out.push(note_on_wearing(if s.key == DARK_THEME { "dark" } else { "light" })) }
+    }
+    let themes = themes_now()
+    Answer { text: out, json: as_json([row_of(s, themes) for (s, _) in wishes]) }
+}
+
+const DARK_THEME: str = "dark-theme"
+
+/// Says so if a theme that was chosen for the light or the dark is not always seen, as that is what surprises people.
+priv fn note_on_wearing(word: str) -> str needs { Defaults } {
+    let stored = read_stored("theme")
+    let now = if stored == "light" || stored == "dark" { stored } else { "system" }
+    if now == word { return "" }
+    // the store shows what holds for all of macOS as well
+    let mac = if read_stored("AppleInterfaceStyleSwitchesAutomatically") == "1" { "" } else { " macOS is set to ${if read_stored("AppleInterfaceStyle") == "Dark" { "dark" } else { "light" }}. To switch by time of day, choose Auto under Appearance in System Settings." }
+    if now == "system" { return "The $word theme is used when macOS is $word.$mac To always use it: hyssop settings set appearance $word\n" }
+    "The appearance is set to $now, so the $word theme is not used. To always use it: hyssop settings set appearance $word. To follow macOS: hyssop settings set appearance system.$mac\n"
+}
+
+priv fn themes_now() -> Themes needs { std.sys.Env, std.sys.Fs } {
+    let t = Themes {}
+    let _ = t.refresh(1, false)
+    t
+}
+
+priv fn Themes.names(t: Themes) -> Vec<str> {
+    let out = [name.clone() for (name, _, _) in t.all]
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Those with colours for one appearance.
+priv fn Themes.names_for(t: Themes, dark: bool) -> Vec<str> {
+    let out = [name.clone() for (name, for_dark, _) in t.all if for_dark == dark]
+    out.sort()
+    out
+}
+
+/// A name without accents and capitals, which are hard to type.
+priv fn loosely(name: str) -> str { folded(letters_of(name)).text }
+
+/// The name of a theme that can be worn, however it was typed.
+priv fn Themes.meant(t: Themes, said: str) -> str fails { Refused } {
+    if t.has(said) { return said.clone() }
+    for (file, why) in t.wrong { if loosely(file) == loosely(said) { fail Refused { why: "the theme $file cannot be used: ${all_told(why)}" } } }
+    let names = t.names()
+    for name in names { if loosely(name) == loosely(said) { return name.clone() } }
+    fail unknown("theme", said, names)
+}
+
+// Keys
+
+/// What the reader's own file says, and the lines that are wrong. The window tells more of a file that cannot be read.
+priv fn keys_text() -> str needs { std.sys.Env, std.sys.Fs } { std.sys.Fs.read_text(keys_path() ?? return "") ?? "" }
+
+/// Every action once, in its group, with its keys now.
+priv fn action_rows() -> Vec<ActionRow> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<ActionRow> = []
+    for g in help_of(read_bindings().0) { if g.title != START { for row in g.rows { for w in row.ways {
+        if w.action.len() > 0 { out.push(ActionRow { group: g.title.clone(), action: w.action.clone(), does: w.words.clone(), keys: w.keys.clone(), own: w.own }) }
+    } } } }
+    out
+}
+
+/// Two columns for each group.
+priv fn in_groups(rows: Vec<ActionRow>) -> str {
+    let titles: Vec<str> = []
+    for r in rows { if !titles.contains(r.group) { titles.push(r.group.clone()) } }
+    let out = ""
+    for title in titles { out.push("$title\n${side_by_side([(if r.keys.len() > 0 { std.text.join(r.keys, " ") } else { "none" }, "${r.does} (${r.action})${if r.own { ", customized" } else { "" }}") for r in rows if r.group == title])}\n") }
+    out
+}
+
+priv fn list_keys() -> Answer needs { std.sys.Env, std.sys.Fs } {
+    let rows = action_rows()
+    Answer { text: "${in_groups(rows)}Use the action names in parentheses in your keys file: ${keys_path() ?? ""}\nTo learn the format, run: hyssop guide\n", json: as_json(rows) }
+}
+
+/// A key as the file has it, for somebody who writes `space` or `ctrl-d`.
+priv fn as_in_file(said: str) -> str {
+    let name = std.text.ascii_lower_str(said).replace("ctrl-", "c-").replace("page-", "page")
+    if key_named(name) is .Some(code) { notation_of(code) } else { said.clone() }
+}
+
+/// What a key does, with the longer ones that begin with it, or the keys of an action.
+priv fn describe_key(said: str) -> Answer needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    let all = action_rows()
+    let key = as_in_file(said)
+    let found = [r.clone() for r in all if r.action == said || r.keys.find_index({ (one: str) -> bool => one.starts_with(key) }) is .Some(_)]
+    if found.len() > 0 { return Answer { text: in_groups(found), json: as_json(found) } }
+    if key.starts_with("<") || letters_in(key) < 3 { return Answer { text: "$key has no action. To learn how to assign one, run: hyssop guide", json: "[]" } }
+    fail misused("unknown key or action `$said`${guess_at(said, [r.action.clone() for r in all])} To list them all, run: hyssop keys")
+}
+
+// Check
+
+/// Looks for all that can be wrong. What is no fault, but good to know, is a note.
+priv fn check_all() -> Answer needs { Defaults, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let faults: Vec<Fault> = []
+    let themes = themes_now()
+    for (name, wrong) in themes.wrong { for w in wrong { faults.push(Fault { file: std.path.join(themes_path() ?? "", name), line: w.number, why: w.why.clone() }) } }
+    let keys = keys_path() ?? ""
+    let wrong = bindings_with(keys_text()).1
+    for w in wrong { faults.push(Fault { file: keys.clone(), line: w.number, why: w.why.clone() }) }
+    // one that cannot be read at all
+    if wrong.len() == 0 { if read_bindings().1 is .Some(why) { faults.push(Fault { file: keys, why }) } }
+    for s in all_settings() {
+        let stored = stored_for(s)
+        if s.word_for(stored) is .None { faults.push(Fault { setting: s.key.clone(), why: "invalid value `$stored`, so the default is used. To change it: hyssop settings set ${s.key} VALUE" }) }
+        // the faults of a theme that is there are told already
+        if s.takes is .Theme && stored.len() > 0 && !themes.has(stored) && themes.wrong.find_index({ (w: (str, Vec<WrongLine>)) -> bool => w.0 == stored }) is .None { faults.push(Fault { setting: s.key.clone(), why: "theme $stored not found, so the default is used. To change it: hyssop settings set ${s.key} NAME" }) }
+    }
+    let notes = notes_on_command()
+    let out = if faults.len() == 0 { "No mistakes found in your themes, keys and settings.\n" } else { "" }
+    for f in faults { out.push("${if f.setting.len() > 0 { f.setting } else { f.file }}${if f.line > 0 { ", line ${f.line}" } else { "" }}: ${f.why}\n") }
+    for note in notes { out.push("Note: $note\n") }
+    let good = faults.len() == 0
+    Answer { text: out, json: as_json(Checked { ok: good, faults, notes }), good }
+}
+
+/// Whether a terminal finds this program by its name, and links that lead nowhere since the application was moved.
+priv fn notes_on_command() -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    let me = std.sys.Process.self_path() ?? return out
+    let first: Option<str> = .None
+    for folder in path_folders() {
+        let at = std.path.join(folder, "hyssop")
+        if (try std.sys.Fs.lstat(at)) is .Err(_) { continue }
+        let leads = std.path.resolve(at) ?? ""
+        if !(std.sys.Fs.exists(leads) ?? false) { out.push("$at links to a copy of hyssop that no longer exists. To fix it: '$me' install-cli --folder '$folder'") } else if first is .None { first = .Some(leads) }
+    }
+    if first is .Some(found) { if found != me { out.push("the `hyssop` command runs another copy, $found. This copy is $me") } } else if out.len() == 0 { out.push("the `hyssop` command is not in your PATH. To install it: '$me' install-cli") }
+    out
+}
+
+// The application
+
+/// The folder of the application that this program is in, or none if it stands alone.
+priv fn application() -> Option<str> needs { std.sys.Process } { bundle_of(std.sys.Process.self_path() ?? return .None) }
+
+priv fn bundle_of(program: str) -> Option<str> {
+    let end = program.find(".app/Contents/MacOS/") ?? return .None
+    .Some(program[0..end + 4].clone())
+}
+
+/// The names of the pictures that can be the icon.
+priv fn icon_names() -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let app = application() ?? return []
+    let out = [e.name[0..e.name.len() - 4].clone() for e in std.sys.Fs.list("$app/Contents/Resources/icons") ?? [] if e.name.ends_with(".png")]
+    out.sort()
+    out
+}
+
+/// Runs a program of the system to its end. True if it went well.
+priv fn runs(line: Vec<str>) -> bool needs { std.sys.Process } {
+    let ended: Option<std.sys.Output> = try std.sys.Process.run(std.sys.argv_command(line))
+    ended is .Some(_)
+}
+
+priv fn open_files(r: Request) -> Answer needs { Defaults, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let files: Vec<str> = []
+    for said in r.words { files.push(file_at(said, home) ?? fail Refused { why: "file not found: $said" }) }
+    let page: Option<u64> = .None
+    if r.value_of("page") is .Some(said) {
+        let number = std.num.parse_u64(said) ?? 0
+        if number == 0 { fail misused("--page needs a number. The first page is 1") }
+        if files.len() > 1 { fail misused("--page works with only one file") }
+        page = .Some(number - 1)
+    }
+    let app = application() ?? fail Refused { why: "this copy of hyssop is not inside Hyssop.app, so it can only open one PDF: hyssop FILE" }
+    if page is .Some(number) { ask_for_page(files[0], number, std.sys.Clock.wall().ns.to_u64() / 1_000_000_000) }
+    let _ = Defaults.settle()
+    let line: Vec<str> = ["/usr/bin/open", "-a", app.clone()]
+    for file in files { line.push(file.clone()) }
+    if !runs(line) { fail Refused { why: "macOS could not open the files in $app" } }
+    Answer { text: "" }
+}
+
+/// Where a command of one's own is looked for by most shells, the better place first.
+const LINK_FOLDERS: [str; 2] = ["/usr/local/bin", "~/.local/bin"]
+
+/// The folders that a shell looks in, as far as they are known here.
+priv fn path_folders() -> Vec<str> needs { std.sys.Env } { [f.clone() for f in (std.sys.Env.var("PATH") ?? "").split(":") if f.len() > 0] }
+
+priv fn install_command(r: Request) -> Answer needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Refused } {
+    let program = std.sys.Process.self_path() ?? fail Refused { why: "could not find the location of this program" }
+    if program.contains("/AppTranslocation/") { fail Refused { why: "macOS is running Hyssop from a temporary location. Move Hyssop to the Applications folder first" } }
+    let home = std.sys.Env.var("HOME") ?? fail Refused { why: "HOME is not set" }
+    let folder = if r.value_of("folder") is .Some(said) { expanded(said, home) } else if runs(["/bin/test", "-w", LINK_FOLDERS[0].clone()]) { LINK_FOLDERS[0].clone() } else { expanded(LINK_FOLDERS[1], home) }
+    if !folder.starts_with("/") { folder = std.path.join(std.path.resolve(".") ?? "/", folder) }
+    let link = std.path.join(folder, "hyssop")
+    if !may_be_replaced(link) { fail Refused { why: "$link already exists and is not a link to hyssop. Remove it first, or choose another folder with --folder" } }
+    make_link(program, link, folder)?
+    let out = "Installed the hyssop command: $link\nTo get started, run: hyssop guide\n"
+    // the shells of macOS look in the first one in any case, though not every program does
+    if !path_folders().contains(folder) && folder != LINK_FOLDERS[0] {
+        let said = if folder.starts_with("$home/") { "$$HOME${folder[home.len()..]}" } else { folder.clone() }
+        out.push("$folder is not in the current PATH. If your terminal can't find hyssop, add this line to ~/.zprofile and open a new window: export PATH=\"$said:$$PATH\"\n")
+    }
+    Answer { text: out }
+}
+
+/// Whether nothing is there, or a link to a hyssop, also to one that is gone.
+priv fn may_be_replaced(link: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(link)) is .Err(_) { return true }
+    (std.sys.Fs.read_link(link) ?? "").ends_with("/hyssop")
+}
+
+priv fn make_link(program: str, link: str, folder: str) needs { std.sys.Fs } fails { Refused } {
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        // the new one takes the place of the old one in one step
+        let fresh = "$link.new"
+        // mostly nothing was left there, and if it stays, the next line tells
+        std.sys.Fs.remove(fresh) ?? ()
+        std.sys.Fs.symlink(program, fresh)?
+        std.sys.Fs.rename(fresh, link)?
+    } catch { std.sys.IoError { kind, .. } => fail Refused { why: "could not create $link ($kind)" } }
+}

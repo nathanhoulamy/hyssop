@@ -1,0 +1,186 @@
+/// The guide: how everything works, for an AI agent or a person who has never seen the application. The settings, the colours
+/// and the names of keys come from the tables, so that it says what this version can do.
+namespace reader
+
+const THEME_EXAMPLE: str = """
+[light]
+paper = #e8e9ec
+text = #33374c
+accent = #2d539e
+
+[dark]
+paper = #161821
+text = #c6c8d1
+accent = #84a0c6
+# the rest is optional
+surround = #0f1117
+selection = #84a0c6 30%
+"""
+
+const KEYS_EXAMPLE: str = """
+# Space and b turn pages, and s does nothing
+map <Space> page-down
+map b page-up
+unmap s
+"""
+
+const EMACS_KEYS: str = """
+map <C-n> down
+map <C-p> up
+map <C-f> right
+map <C-b> left
+map <C-a> start-of-line
+map <C-e> end-of-line
+map <C-v> page-down
+map <C-s> search-forward
+map <C-r> search-backward
+map <C-g> cancel
+# replace the old keys for redo and selecting a block
+map R redo
+map B select-block
+"""
+
+priv fn bundled_names(dark: bool) -> str { std.text.join([name.clone() for (name, for_dark, _) in bundled_themes() if for_dark == dark], ", ") }
+
+priv fn indented(text: str) -> str { std.text.join([if line.len() > 0 { "    $line" } else { "" } for line in text.trim_end().split("\n")], "\n") }
+
+fn guide() -> str {
+    let settings = ""
+    for s in all_settings() {
+        let values = match s.takes {
+            .Choices => std.text.join(["`${c.word}` (${c.does})" for c in s.choices], ", ")
+            .Theme | .Icon => "`$DEFAULT_WORD` or a name that `hyssop settings` lists"
+            .Number { least, most, .. } => "A ${range_said(least, most)}"
+        }
+        settings.push("- `${s.key}`: ${s.about}. $values. Default: `${s.default_word()}`\n")
+    }
+    let colours = side_by_side([(name.clone(), about.clone()) for (name, about) in COLOURS])
+    let names = std.text.join(["<$name>" for (name, _) in named_keys()], " ")
+    """
+# How Hyssop $VERSION works
+
+Hyssop is a keyboard-driven PDF reader for macOS, for papers and textbooks, with the keys of Vim. It saves highlights and notes in the PDF itself. This guide is for AI agents and for people who want to customize Hyssop.
+
+- Themes and keys are text files in `~/.config/hyssop`, or in `$$XDG_CONFIG_HOME/hyssop` if that variable is set. Edit them with any editor.
+- Everything else is a setting. Change it with `hyssop settings`. This includes which theme is used.
+- `hyssop check` finds mistakes in all of these, with file and line. Run it after every change.
+- `hyssop keys` lists all actions and their current keys.
+
+Hyssop doesn't have to be open for any of this. Open windows follow within a second. No command asks questions. Only `hyssop FILE.pdf` and `hyssop open FILE...` open a window. Documents open as tabs in one window, unless the setting `opening` says otherwise.
+
+Exit status: 0 for done, 1 if something failed or `check` found a mistake, 2 if the command was used wrongly.
+
+## Themes
+
+A theme is a file in `~/.config/hyssop/themes`. Its name is the file name, without an extension: `~/.config/hyssop/themes/Iceberg`. Create the folder if it doesn't exist. A theme has a part for the light appearance, one for the dark, or both. Each part needs three colors, and Hyssop mixes the others from them so that text stays readable:
+
+${indented(THEME_EXAMPLE)}
+
+- Each part needs `paper`, `text` and `accent`, in the part itself or above the first heading.
+- Colors above the first heading apply to both parts, unless a part sets its own.
+- A file without headings is one theme. It is light or dark depending on its paper.
+
+Write a color as `#` and six digits. A line that starts with `#` is a comment, and so is anything after a second `#` on a line with a color. These are all the colors:
+
+$colours
+The last four lie on top of the page and can have an opacity: `30%`. In each part, `text` needs a contrast of at least $LEAST_CONTRAST to `paper`. If a theme has a mistake, Hyssop doesn't use it, and the window and `hyssop check` say why. A theme with the name of a built-in one replaces it. A theme file can be up to ${MOST_THEME_FILE / 1024} KB.
+
+Built-in themes with light colors: ${bundled_names(false)}. With dark colors: ${bundled_names(true)}.
+
+`light-theme` is used while the appearance is light, and `dark-theme` while it is dark. To use both parts of a theme, set both to its name. If a theme lacks the part for an appearance, you can still choose it there, and Hyssop uses the part it has. The setting `appearance` decides between light and dark: `system` follows macOS. Without a theme, pages keep their own colors.
+
+## Keys
+
+The file is `~/.config/hyssop/keys`. It only needs what differs from the default keys, one per line. If two lines conflict, the later one wins:
+
+${indented(KEYS_EXAMPLE)}
+
+`hyssop keys` shows the names of the actions in parentheses. Write a key as the letter or sign you type, several of them as in `gt`, `<C-x>` for Ctrl and a letter, or one of these: $names. `<lt>` is the `<` key.
+
+- No shortcut can begin with another one; the new one replaces the old. After `map g undo`, all keys that start with g are gone, such as gg.
+- A number typed before a key repeats it, so digits other than 0 can't be the first key.
+- You can't change shortcuts with Cmd, or the keys in the search field, in lists, after `:` and while presenting.
+- The menus show the current keys next to items without a Cmd shortcut.
+- The file can be up to ${MOST_KEYS_FILE / 1024} KB.
+
+## Settings
+
+$settings
+The settings are stored in the macOS defaults. Change them only with `hyssop settings set`, which checks the value.
+
+## Recipes
+
+"Make it look like Nord", a built-in theme. The second line uses it even while macOS is light:
+
+    hyssop settings set dark-theme Nord
+    hyssop settings set appearance dark
+
+"Make it look like Iceberg", which isn't built in: write `~/.config/hyssop/themes/Iceberg` as above. Use its background as `paper`, its foreground as `text`, and its blue or main color as `accent`. If it only has dark colors, write only `[dark]` and set only `dark-theme`. Then:
+
+    hyssop check
+    hyssop settings set light-theme Iceberg
+    hyssop settings set dark-theme Iceberg
+
+"One theme by day and one by night". macOS has to switch too: System Settings > Appearance > Auto. For the light and dark part of one theme, use the same name in both lines.
+
+    hyssop settings set light-theme Flexoki
+    hyssop settings set dark-theme Gruvbox
+    hyssop settings set appearance system
+
+"I want to give a talk with this PDF": press `gp` to show one page at a time on black, and `Ctrl-Cmd-F` for full screen. The arrow keys, `h` and `l`, Space, a click or a clicker change the slide, `.` makes the screen black, and `Esc` stops. There is nothing to set up. You can only change the key that starts it:
+
+    map <C-p> present
+
+"Space pages down and b pages up": use the example under Keys, without its last line.
+
+"Keys like in Emacs", in the keys file:
+
+${indented(EMACS_KEYS)}
+
+"Never ask me when closing, just save". Hyssop still asks before the first save in a signed PDF:
+
+    hyssop settings set closing save
+
+"Reset everything". This keeps themes and keys, because the user wrote them. For the default keys, move `~/.config/hyssop/keys` away. Delete files in `~/.config/hyssop/themes` only if the user wants that.
+
+    hyssop settings reset --all
+
+"Set up my new Mac like this one": copy the folder `~/.config/hyssop`, and set there what `hyssop settings` shows here.
+
+## What Hyssop can't do
+
+- Change the content of a PDF, such as its text, fonts, font size or pictures. `+` and `-` zoom the whole page.
+- Fill in forms or sign.
+- Add, remove, rotate or reorder pages, or merge files.
+- Save in a format other than PDF. Preview can, including the highlights and notes.
+- Search, select or highlight in a scan that has no text.
+- Save highlights and notes in an encrypted or damaged PDF.
+- Take a PDF password from the command line, or remember it. The window asks each time.
+- Open anything but PDFs.
+- Show two pages side by side.
+"""
+}
+
+/// Only the way to the guide, so that a skill that was kept for a year is still right.
+fn skill_file() -> str {
+    """
+---
+name: hyssop
+description: Customizes Hyssop, the PDF reader for macOS: themes and colors, keys, settings, the app icon, and opening PDFs. Use when somebody wants to change how Hyssop looks or behaves, or to open a PDF in it.
+---
+
+Run `hyssop guide` and follow it. It describes the installed version. If the shell can't find `hyssop`, use `/Applications/Hyssop.app/Contents/MacOS/hyssop`.
+"""
+}
+
+test "manual: what the guide says to write and to type is right, and every setting is in it" {
+    let text = guide()
+    let wrong = ""
+    for line in text.lines() { wrong.push(wrong_example(line.trim())) }
+    for s in all_settings() { if !text.contains("- `${s.key}`") { wrong.push("${s.key} is missing; ") } }
+    for example in [KEYS_EXAMPLE, EMACS_KEYS] {
+        wrong.push(all_told(bindings_with(example).1))
+        assert text.contains(indented(example))
+    }
+    assert wrong == "" && themes_from(THEME_EXAMPLE)?[1].1.surround == 0x0f1117 && skill_file().starts_with("---\nname: hyssop\ndescription: ")
+}

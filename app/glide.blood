@@ -1,0 +1,41 @@
+/// A number that goes to where it is wanted within a moment, fast at first and slow at the end. All that moves in the strip of tabs
+/// is made of these, and all of it takes the same time by the same curve. The state itself never waits for them: only what is drawn
+/// follows.
+namespace reader
+
+/// Long enough for the eye to follow, and over before a hand has done the next thing. In time that whoever draws counts.
+const GLIDING_NS: u64 = 180_000_000
+
+@derive(Copy)
+struct Glide { from: f32 = 0.0, to: f32 = 0.0, since: u64 = 0 }
+
+fn Glide.moves(g: Glide, now: u64) -> bool { g.from != g.to && now < g.since + GLIDING_NS }
+
+fn Glide.at(g: Glide, now: u64) -> f32 {
+    if !g.moves(now) { return g.to }
+    let left = 1.0 - (now - g.since).to_f32() / GLIDING_NS.to_f32()
+    g.to + (g.from - g.to) * left * left * left
+}
+
+/// Goes somewhere else from where it is now. One that is on its way there already goes on as it did.
+fn Glide.go(mut g: Glide, to: f32, now: u64) { if to != g.to { g = Glide { from: g.at(now), to, since: now } } }
+
+test "glide: it is fast at first, goes on from where it is when it is sent elsewhere, and ends exactly there" {
+    let g = Glide { from: 10.0, to: 10.0 }
+    assert g.at(0) == 10.0 && !g.moves(0)
+    g.go(110.0, 1000)
+    assert g.at(1000) == 10.0 && g.moves(1000) && g.at(1000 + GLIDING_NS / 2) == 97.5
+    // the same goal once more changes nothing
+    g.go(110.0, 1000 + GLIDING_NS / 2)
+    assert g.at(1000 + GLIDING_NS / 2) == 97.5 && g.since == 1000
+    // back again from the middle, without a jump and never past an end
+    g.go(10.0, 1000 + GLIDING_NS / 2)
+    let last = g.at(1000 + GLIDING_NS / 2)
+    assert last == 97.5
+    for i in 1u64..=100 {
+        let next = g.at(1000 + GLIDING_NS / 2 + GLIDING_NS * i / 100)
+        assert next < last && next >= 10.0
+        last = next
+    }
+    assert last == 10.0 && !g.moves(1000 + GLIDING_NS / 2 + GLIDING_NS) && g.at(std.u64.MAX) == 10.0
+}

@@ -1,0 +1,268 @@
+/// Text objects inside a session: the word, the sentence or the paragraph where the cursor is, and what stands in parentheses,
+/// brackets or quotes. They can go on over pages whose text is not here yet: then the command waits, and begins again.
+namespace reader
+
+@derive(Copy)
+struct MissingText { page: u64 }
+
+/// From one letter to another, with both.
+@derive(Copy, Eq)
+struct Range { first: Cursor, last: Cursor }
+
+/// A word, a sentence or a paragraph, or the `blank` between two of them. Two may touch, without any blank.
+@derive(Copy)
+struct Piece { range: Range, blank: bool }
+
+/// So many objects. `around` takes the blank beside each too, or the signs that enclose it.
+@derive(Copy)
+struct Portion { object: TextObject, around: bool, times: u64 }
+
+/// Whether it begins at letter `i`.
+fn Text.begins_object(t: Text, object: TextObject, i: u64) -> bool {
+    match object {
+        .Word => t.starts_word(i)
+        .Sentence => t.starts_sentence(i)
+        .Paragraph | .Parentheses | .Brackets | .Quotes => {
+            let l = t.lines[t.line_of(i)]
+            l.fresh && l.a == i
+        }
+    }
+}
+
+fn Session.text_on(s: Session, page: u64) -> view Text fails { MissingText } { s.texts.get_view(page) ?? fail MissingText { page } }
+
+/// The letter after another, on a later page if need be. The end of a line is no letter.
+fn Session.next_letter(s: Session, c: Cursor) -> Option<Cursor> fails { MissingText } {
+    let at = c.at + 1
+    for page in c.page..std.num.min(s.view.pages.len(), c.page + MOST_EMPTY_PAGES) {
+        let text = s.text_on(page)?
+        while at < text.letters.len() {
+            if text.letters[at].u != 10 { return .Some(Cursor { page, at }) }
+            at += 1
+        }
+        at = 0
+    }
+    .None
+}
+
+fn Session.previous_letter(s: Session, c: Cursor) -> Option<Cursor> fails { MissingText } {
+    let page = c.page
+    let at = c.at
+    loop {
+        let text = s.text_on(page)?
+        while at > 0 {
+            at -= 1
+            if text.letters[at].u != 10 { return .Some(Cursor { page, at }) }
+        }
+        if page == 0 || c.page - page >= MOST_EMPTY_PAGES { return .None }
+        page -= 1
+        at = s.text_on(page)?.letters.len()
+    }
+}
+
+fn Session.letter(s: Session, c: Cursor) -> u32 fails { MissingText } { s.text_on(c.page)?.letters[c.at].u }
+fn Session.begins(s: Session, object: TextObject, c: Cursor) -> bool fails { MissingText } { s.text_on(c.page)?.begins_object(object, c.at) }
+
+/// Whether a letter is part of the blank between two objects, and not of one of them.
+fn Session.is_between(s: Session, object: TextObject, c: Cursor) -> bool fails { MissingText } {
+    if object is .Paragraph || kind(s.letter(c)?) != 0 { return false }
+    let next = c
+    while kind(s.letter(next)?) == 0 { next = s.next_letter(next)? ?? return object is .Word }
+    s.begins(object, next)?
+}
+
+fn Session.piece_at(s: Session, object: TextObject, c: Cursor) -> Piece fails { MissingText } {
+    let blank = s.is_between(object, c)?
+    let (first, last) = (c, c)
+    while blank || !s.begins(object, first)? {
+        let before = s.previous_letter(first)? ?? break
+        if blank && kind(s.letter(before)?) != 0 { break }
+        first = before
+    }
+    loop {
+        let after = s.next_letter(last)? ?? break
+        if s.is_between(object, after)? != blank || s.begins(object, after)? { break }
+        last = after
+    }
+    Piece { range: Range { first, last }, blank }
+}
+
+/// The one after a piece, or before it.
+fn Session.piece_beside(s: Session, object: TextObject, r: Range, forward: bool) -> Option<Piece> fails { MissingText } {
+    let c = (if forward { s.next_letter(r.last)? } else { s.previous_letter(r.first)? }) ?? return .None
+    .Some(s.piece_at(object, c)?)
+}
+
+/// The last of the pieces that a portion has, from the first one on. An object and the blank beside it count as one with `around`.
+fn Session.go_over_pieces(s: Session, p: Portion, start: Piece, forward: bool) -> Piece fails { MissingText } {
+    let now = start
+    for k in 1..(if p.around { p.times * 2 } else { p.times }) {
+        let next = s.piece_beside(p.object, now.range, forward)? ?? break
+        if p.around && k % 2 == 1 && next.blank == now.blank { continue }
+        now = next
+    }
+    now
+}
+
+/// Without a blank after it, the one before is taken, as in Vim.
+fn Session.pieces_around(s: Session, p: Portion, c: Cursor) -> Range fails { MissingText } {
+    let start = s.piece_at(p.object, c)?
+    let end = s.go_over_pieces(p, start, true)?
+    let first = start.range.first
+    if p.around && !start.blank && !end.blank { if s.piece_beside(p.object, start.range, false)? is .Some(before) { if before.blank { first = before.range.first } } }
+    Range { first, last: end.range.last }
+}
+
+fn TextObject.closer_of(object: TextObject, opener: u32) -> Option<u32> {
+    let all: Vec<(u32, u32)> = match object {
+        .Parentheses => [('(', ')')]
+        .Brackets => [('[', ']')]
+        .Quotes => [('"', '"'), (0x201c, 0x201d), (0xab, 0xbb)]
+        .Word | .Sentence | .Paragraph => []
+    }
+    for (a, b) in all { if a == opener { return .Some(b) } }
+    .None
+}
+
+/// The pairs in the paragraph of a letter, those inside before those around them. Papers have many a `)` that closes nothing, as
+/// in "a)", and with this it does no harm beyond its paragraph.
+fn Session.pairs_near(s: Session, object: TextObject, c: Cursor) -> Vec<Range> fails { MissingText } {
+    let paragraph = s.piece_at(.Paragraph, c)?.range
+    let out: Vec<Range> = []
+    let open: Vec<(Cursor, u32)> = []
+    let at = paragraph.first
+    loop {
+        let u = s.letter(at)?
+        let k = open.len()
+        while k > 0 && open[k - 1].1 != u { k -= 1 }
+        if k > 0 {
+            out.push(Range { first: open[k - 1].0, last: at })
+            open.truncate(k - 1)
+        } else if object.closer_of(u) is .Some(closer) { open.push((at, closer)) }
+        if at == paragraph.last { return out }
+        at = s.next_letter(at)? ?? return out
+    }
+}
+
+/// What is inside of a pair, if there is anything.
+fn Session.inside(s: Session, pair: Range) -> Option<Range> fails { MissingText } {
+    let first = s.next_letter(pair.first)? ?? return .None
+    let last = s.previous_letter(pair.last)? ?? return .None
+    if first == pair.last { .None } else { .Some(Range { first, last }) }
+}
+
+/// The pair around the cursor, or the one so many times further out. In a selection it is one that takes more than is selected.
+fn Session.pair_around(s: Session, p: Portion, chosen: Range) -> Option<Range> fails { MissingText } {
+    let selecting = chosen.first != chosen.last
+    let left = p.times
+    let pairs = s.pairs_near(p.object, chosen.first)?
+    for pair in pairs {
+        if chosen.first.before(pair.first) || pair.last.before(chosen.last) { continue }
+        let range = if p.around { pair } else { s.inside(pair)? ?? return .None }
+        if selecting && (range == chosen || chosen.first.before(range.first) || range.last.before(chosen.last)) { continue }
+        left -= 1
+        if left == 0 { return .Some(range) }
+    }
+    if selecting || !(p.object is .Quotes) { return .None }
+    // as in Vim, quotes may also begin later in the line
+    let text = s.text_on(chosen.first.page)?
+    let line = text.lines[text.line_of(chosen.first.at)]
+    for pair in pairs { if pair.first.page == chosen.first.page && pair.first.at > chosen.first.at && pair.first.at < line.b { return if p.around { .Some(pair) } else { s.inside(pair)? } } }
+    .None
+}
+
+/// Where the selection has to begin, and where the cursor has to go, for it to take an object from the cursor on. A selection of
+/// more than a letter goes on, to the side where the cursor is.
+fn Session.find_object(s: Session, p: Portion, c: Cursor) -> Option<(Cursor, Cursor)> fails { MissingText } {
+    let anchor = if s.selection is .Some(selection) { selection.anchor } else { c }
+    let (first, last) = in_order(anchor, c)
+    if p.object is .Parentheses | .Brackets | .Quotes {
+        let range = s.pair_around(p, Range { first, last })? ?? return .None
+        return .Some((range.first, range.last))
+    }
+    if anchor == c {
+        let range = s.pieces_around(p, c)?
+        return .Some((range.first, range.last))
+    }
+    let forward = anchor.before(c)
+    let start = s.piece_beside(p.object, Range { first, last }, forward)? ?? return .None
+    let end = s.go_over_pieces(p, start, forward)?.range
+    .Some((anchor, if forward { end.last } else { end.first }))
+}
+
+/// Does something to an object, or selects it. All of them are taken as letters, whose copy flows, but for paragraphs in a
+/// selection of lines.
+fn Session.take_object(mut s: Session, p: Portion, operator: Option<Operator>) {
+    let origin = s.cursor ?? return
+    let found = try { s.find_object(p, origin)? } catch {
+        MissingText { page } => {
+            let _ = s.has_text(page, Pending.Object { portion: p, operator })
+            return
+        }
+    }
+    let .Some((anchor, end)) = found else {
+        s.message = .Some("Nothing to select here")
+        return
+    }
+    let lines = p.object is .Paragraph && s.selection is .Some(Selection { shape: .Lines, .. })
+    s.selection = .Some(Selection { shape: if lines { .Lines } else { .Letters }, anchor })
+    s.cursor = .Some(end)
+    if operator is .Some(o) { s.operate(o, origin) } else { s.settle_cursor(.Left) }
+}
+
+test "objects: a word and its space, a second time, and backwards" {
+    let s = reading()
+    assert s.type_keys("wyiw") == "One"
+    assert s.type_keys("yaw") == "One"
+    assert s.type_keys("viwd") == "" && s.selection is .Some(_)
+    assert s.type_keys("iwiwy") == "One is"
+    assert s.type_keys("y3iw") == "One is"
+    assert s.type_keys("2y2iw") == "One is"
+    assert s.type_keys("y2aw") == "One is"
+    // the full stop touches the word, so the space before it is taken
+    assert s.type_keys("2wyaw") == " here"
+    assert s.type_keys("lviwoiwiwy") == "is here"
+}
+
+test "objects: sentences go on over lines and pages, and wait for their text" {
+    let s = reading()
+    assert s.type_keys("wyis") == "One is here."
+    assert s.type_keys("2wyis") == "One is here." && s.cursor == .Some(Cursor { page: 0, at: 0 })
+    assert s.type_keys("visisisy") == "One is here. Two goes on to the end."
+    assert s.type_keys("visy") == "One is here."
+    assert s.type_keys("2yasy") == "One is here. Two goes on to the end."
+    let second = s.texts.get_cloned(1) ?? Text {}
+    let _ = s.texts.remove(1)
+    assert s.type_keys("2)yis") == "" && s.wanted == Need.Text { page: 1 }
+    s.take_text(1, move second)
+    s.resume()
+    assert (s.copied.clone() ?? "") == "Three begins here." && s.cursor == .Some(Cursor { page: 0, at: 37 })
+    assert s.type_keys("6wyis") == "Four is the last."
+    assert s.type_keys("9yis") == "Four is the last."
+}
+
+test "objects: paragraphs are copied as text that flows, and by lines in a selection of lines" {
+    let full = "Xxxx xxxx xxxx xxxx xxxx xxxx xxxx xxxx."
+    let s = Session { view: Viewport { pages: [(200.0, 200.0)], width: 200.0, height: 200.0, scale: 1.0 } }
+    s.take_text(0, said([("One and", 0.0, 0.0), ("its end.", 0.0, 12.0), (full.clone(), 0.0, 40.0), ("so.", 0.0, 52.0)]))
+    assert s.type_keys("wjyip") == "One and its end."
+    assert s.type_keys("jyap") == "One and its end."
+    assert s.type_keys("vipipy") == "One and its end.\n$full so."
+    assert s.type_keys("Vipy") == "One and\nits end."
+    assert s.type_keys("jj2yip") == "$full so."
+}
+
+test "objects: parentheses, brackets and quotes, one in the other, but not beyond their paragraph" {
+    let s = Session { view: Viewport { pages: [(200.0, 200.0)], width: 200.0, height: 200.0, scale: 1.0 } }
+    s.take_text(0, said([("a) So (by (2, [3", 0.0, 0.0), ("4]) and) \u{201c}he said", 0.0, 12.0), ("\"no\" twice\u{201d} f()", 0.0, 24.0)]))
+    assert s.type_keys("wyi(") == "" && (s.message.clone() ?? "") == "Nothing to select here"
+    assert s.type_keys("3wyib") == "by (2, [3 4]) and"
+    assert s.type_keys("wyab") == "(2, [3 4])"
+    assert s.type_keys("y2i)") == "by (2, [3 4]) and"
+    assert s.type_keys("5wyi[") == "3 4"
+    assert s.type_keys("vi(i(i(y") == "by (2, [3 4]) and"
+    // from before them, in the same line
+    assert s.type_keys("jyi\"") == "he said \"no\" twice"
+    assert s.type_keys("j0ya\"") == "\"no\""
+    assert s.type_keys("$$yi(") == "" && s.type_keys("ya(") == "()"
+}

@@ -1,0 +1,304 @@
+/// The colours of the reader, by what they are for: a theme with all of them, how it is made of three, and those without any.
+namespace reader
+
+/// A translucent colour laid on the paper of a page, under its text.
+@derive(Copy, Eq)
+struct Tint { rgb: u32, alpha: f32 }
+
+/// Colours are 0xRRGGBB.
+@derive(Eq)
+struct Theme {
+    /// Whether pages take its paper and its text. Without a theme of the reader's own they stay as they are.
+    colours_pages: bool
+    /// The paper of a page, and its text: what white and black become.
+    page: u32
+    text: u32
+    /// Behind the pages.
+    surround: u32
+    bar: u32
+    bar_text: u32
+    /// What floats over a page: lists, the text of a note, and the buttons for the mouse.
+    raised: u32
+    /// What stands beside the text that matters.
+    bar_dim: u32
+    /// The row of a list that is chosen.
+    chosen: u32
+    chosen_text: u32
+    selection: Tint
+    cursor: Tint
+    /// What a search found, and the one of them where we are.
+    found: Tint
+    found_here: Tint
+    /// The keys that follow a reference, and what is behind them.
+    hint: u32
+    hint_text: u32
+}
+
+/// Without a theme: the greys of the system around pages that stay as they are.
+const PLAIN_LIGHT: Theme = Theme {
+    colours_pages: false
+    page: 0xffffff
+    text: 0x1d1d1f
+    surround: 0xe9e9eb
+    bar: 0xededf0
+    bar_text: 0x3a3a3c
+    raised: 0xffffff
+    bar_dim: 0x636366
+    chosen: 0xe4e4e9
+    chosen_text: 0x000000
+    selection: Tint { rgb: 0x0a64d6, alpha: 0.25 }
+    cursor: Tint { rgb: 0x0a64d6, alpha: 0.45 }
+    found: Tint { rgb: 0xf0b400, alpha: 0.45 }
+    found_here: Tint { rgb: 0xff7a00, alpha: 0.6 }
+    hint: 0xffd60a
+    hint_text: 0x000000
+}
+
+const PLAIN_DARK: Theme = Theme {
+    colours_pages: false
+    page: 0x1e1e1e
+    text: 0xf2f2f7
+    surround: 0x1e1e1e
+    bar: 0x2c2c2e
+    bar_text: 0xdcdce0
+    raised: 0x2c2c2e
+    bar_dim: 0xa1a1a6
+    chosen: 0x424247
+    chosen_text: 0xffffff
+    selection: Tint { rgb: 0x4a9eff, alpha: 0.2 }
+    cursor: Tint { rgb: 0x4a9eff, alpha: 0.35 }
+    found: Tint { rgb: 0xffd60a, alpha: 0.12 }
+    found_here: Tint { rgb: 0xff9f0a, alpha: 0.25 }
+    hint: 0xffd60a
+    hint_text: 0x000000
+}
+
+/// Of what is found, on light paper and on dark. The hues of a marker, which no theme has to give.
+const FOUND: (u32, u32) = (0xd0a215, 0xfabd2f)
+const FOUND_HERE: (u32, u32) = (0xda702c, 0xfe8019)
+
+/// How much the chosen row of a list stands out from the others, on light paper and on dark, where less of it is seen: as calm as
+/// the tab that is seen among the others.
+const CHOSEN_SEEN: (f64, f64) = (1.25, 1.35)
+
+/// Contrast that a text needs at least to be read with ease, by WCAG 2.
+const READ: f64 = 4.5
+
+/// A theme from three colours. The others are mixed of them, as strong as it takes to be seen and to be read.
+fn Theme.of(paper: u32, text: u32, accent: u32) -> Theme {
+    let dark = luminance(paper) < luminance(text)
+    let raised = if dark { mixed(paper, text, 0.06) } else { paper }
+    let chosen = mixed_away(raised, text, if dark { CHOSEN_SEEN.1 } else { CHOSEN_SEEN.0 })
+    let (found, here) = if dark { (FOUND.1, FOUND_HERE.1) } else { (FOUND.0, FOUND_HERE.0) }
+    Theme {
+        colours_pages: true
+        page: paper
+        text
+        surround: mixed(paper, text, 0.05)
+        bar: mixed(paper, text, 0.08)
+        bar_text: mixed_until(text, paper, 0.2, mixed(paper, text, 0.08), 7.0)
+        raised
+        bar_dim: mixed_until(text, paper, 0.4, raised, 4.5)
+        chosen
+        chosen_text: read_on(text, chosen)
+        selection: Tint.seen(accent, paper, 1.3)
+        cursor: Tint.seen(accent, paper, 1.7)
+        found: Tint.seen(found, paper, 1.3)
+        found_here: Tint.seen(here, paper, 1.7)
+        hint: found
+        hint_text: 0x100f0f
+    }
+}
+
+/// Between two colours: `part` of the second.
+fn mixed(a: u32, b: u32, part: f32) -> u32 {
+    let (x, y) = (channels(a), channels(b))
+    let out: [f32; 3] = [0.0; 3]
+    for i in 0..3 { out[i] = x[i] + (y[i] - x[i]) * part }
+    packed(out)
+}
+
+/// `ink` made weaker with the paper by `part`, or by less if it could not be read on what is `behind` it otherwise.
+fn mixed_until(ink: u32, paper: u32, part: f32, behind: u32, least: f64) -> u32 {
+    let left = part
+    while left > 0.0 && contrast(mixed(ink, paper, left), behind) < least { left -= 0.05 }
+    mixed(ink, paper, std.f32.max(left, 0.0))
+}
+
+/// An ink that can be read on what is `behind` it: itself, or as much nearer to black or white as it takes.
+fn read_on(ink: u32, behind: u32) -> u32 {
+    // as most are, and this is asked some twenty times in a frame
+    if contrast(ink, behind) >= READ { return ink }
+    let end: u32 = if contrast(0, behind) > contrast(0xffffff, behind) { 0 } else { 0xffffff }
+    let part: f32 = 0.0
+    while part < 1.0 && contrast(mixed(ink, end, part), behind) < READ { part += 0.04 }
+    mixed(ink, end, std.f32.min(part, 1.0))
+}
+
+/// `from` moved towards another colour until the two can be told apart.
+fn mixed_away(from: u32, to: u32, least: f64) -> u32 {
+    let part: f32 = 0.05
+    while part < 1.0 && contrast(mixed(from, to, part), from) < least { part += 0.02 }
+    mixed(from, to, part)
+}
+
+/// As thin as it can be to be seen on a page. A colour that is close to the paper is laid on at most this thick.
+fn Tint.seen(rgb: u32, paper: u32, least: f64) -> Tint {
+    let t = Tint { rgb, alpha: 0.05 }
+    while t.alpha < 0.6 && contrast(t.over(paper), paper) < least { t = Tint { rgb, alpha: t.alpha + 0.02 } }
+    t
+}
+
+/// The yellow of our highlights and notes. In the file it darkens what is under it, so it is a light one.
+const INK: Rgb = Rgb { red: 0.925, green: 0.796, blue: 0.376 }
+
+/// The colours to choose from: yellow, green, blue, purple and magenta 200 of Flexoki.
+const INKS: [Rgb; 5] = [
+    INK
+    Rgb { red: 0.745, green: 0.788, blue: 0.494 }
+    Rgb { red: 0.573, green: 0.749, blue: 0.859 }
+    Rgb { red: 0.769, green: 0.725, blue: 0.878 }
+    Rgb { red: 0.957, green: 0.643, blue: 0.761 }
+]
+
+/// Whether two colours are the same but for what is lost in a file.
+fn Rgb.is_like(a: Rgb, b: Rgb) -> bool { std.f32.abs(a.red - b.red) + std.f32.abs(a.green - b.green) + std.f32.abs(a.blue - b.blue) < 0.02 }
+
+/// The colours that a page is drawn in, 0xRRGGBB: what white and black become. `kept` if it stays as it is. `boxes` if links have
+/// the borders that the file gives them.
+@derive(Copy, Eq, Hash)
+struct Look { kept: bool = true, paper: u32 = 0xffffff, text: u32 = 0, boxes: bool = true }
+
+const ORIGINAL: Look = Look {}
+
+fn Theme.look(t: Theme) -> Look { if t.colours_pages { Look { kept: false, paper: t.page, text: t.text } } else { ORIGINAL } }
+
+/// What is behind pages of this look: the ground of the theme, or if they are to have no edges, their own paper.
+fn Theme.ground(t: Theme, look: Look, seamless: bool) -> u32 { if seamless { look.paper } else { t.surround } }
+
+fn Look.is_dark(l: Look) -> bool { luminance(l.paper) < luminance(l.text) }
+
+/// How much a highlight changes a dark page.
+const DARK_HIGHLIGHT: f32 = 0.3
+
+/// Of the highlight that the commands are about.
+const STRONG: f32 = 1.35
+
+/// What paper becomes under a highlight of some colour: darker by it, as ink does, or on a dark page lighter. `strength` is 1,
+/// or more to make it stand out.
+fn Look.highlight(l: Look, ink: Rgb, strength: f32) -> u32 {
+    let paper = l.paper
+    let from = [ink.red, ink.green, ink.blue]
+    let out: [f32; 3] = [0.0; 3]
+    for i in 0..3 {
+        let p = ((paper >> (16 - i * 8).to_u32()) & 255).to_f32() / 255.0
+        // the ink is pale, for light paper: squared it is a full colour
+        out[i] = std.f32.clamp(if l.is_dark() { p + (from[i] * from[i] - p) * DARK_HIGHLIGHT * strength } else { p * (1.0 - (1.0 - from[i]) * strength) }, 0.0, 1.0)
+    }
+    packed(out)
+}
+
+fn packed(c: [f32; 3]) -> u32 {
+    let out: u32 = 0
+    for v in c { out = out << 8 | (v * 255.0 + 0.5).to_u32() }
+    out
+}
+
+/// How a look crosses the pipe, as two numbers. Bits over the paper say that the page takes the colours, and that links have no borders.
+const COLOURED: u32 = 0x1000000
+const UNBOXED: u32 = 0x2000000
+
+fn Look.codes(l: Look) -> [u32; 2] { [l.paper | (if l.kept { 0 } else { COLOURED }) | (if l.boxes { 0 } else { UNBOXED }), l.text] }
+
+fn Look.from_codes(paper: u32, text: u32) -> Look { Look { kept: paper & COLOURED == 0, paper: paper & 0xffffff, text: text & 0xffffff, boxes: paper & UNBOXED == 0 } }
+
+/// Relative luminance, as WCAG 2 defines it.
+fn luminance(rgb: u32) -> f64 {
+    let sum = 0.0
+    for (shift, weight) in [(16u32, 0.2126f64), (8u32, 0.7152f64), (0u32, 0.0722f64)] {
+        let v = ((rgb >> shift) & 255).to_f64() / 255.0
+        sum += weight * (if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) })
+    }
+    sum
+}
+
+/// From 1 to 21.
+fn contrast(a: u32, b: u32) -> f64 {
+    let (x, y) = (luminance(a), luminance(b))
+    (std.f64.max(x, y) + 0.05) / (std.f64.min(x, y) + 0.05)
+}
+
+/// What is seen of a colour under a tint. The graphics card mixes them in linear light.
+fn Tint.over(t: Tint, rgb: u32) -> u32 {
+    let (below, above) = (linear_of(channels(rgb)), linear_of(channels(t.rgb)))
+    let out: [f32; 3] = [0.0; 3]
+    for i in 0..3 { out[i] = from_linear(below[i] + (above[i] - below[i]) * t.alpha) }
+    packed(out)
+}
+
+/// `least` is what a text needs over the tints: a theme can have less than others between its own two colours.
+priv fn is_readable(t: Theme, least: f64) -> bool {
+    let read = contrast(t.bar_text, t.bar) >= least && contrast(t.hint_text, t.hint) >= 7.0 && contrast(t.bar_text, t.raised) >= least && contrast(t.bar_dim, t.raised) >= 3.5
+    // the chosen row of a list
+    let rows = contrast(t.chosen_text, t.chosen) >= READ && contrast(t.chosen, t.raised) >= 1.18
+    for tint in [t.selection, t.cursor, t.found, t.found_here] { if contrast(t.text, tint.over(t.page)) < 2.4 || contrast(tint.over(t.page), t.page) < 1.2 { return false } }
+    read && rows && contrast(t.found.over(t.page), t.found_here.over(t.page)) >= 1.1
+}
+
+test "theme: text can be read on everything that lies under it, and what lies over a page can be seen" {
+    for t in [PLAIN_LIGHT, PLAIN_DARK] { assert is_readable(t, 7.0) }
+    // by name, so that a failure tells which
+    let bad: Vec<str> = []
+    for (name, dark, t) in bundled_themes() {
+        let part = "$name ${HEADINGS[if dark { 1 } else { 0 }]}"
+        if !is_readable(t, 4.0) { bad.push(part.clone()) }
+        // the inks of highlights, on its paper and under its text
+        for ink in INKS { for strength in [1.0f32, STRONG] {
+            let paper = t.look().highlight(ink, strength)
+            if contrast(t.text, paper) < 2.2 || contrast(paper, t.page) < 1.05 { bad.push("$part, highlighted") }
+        } }
+    }
+    assert std.text.join(bad, "; ") == ""
+}
+
+test "theme: three colours are enough, light or dark, strong or faint" {
+    let light = Theme.of(0xffffff, 0x000000, 0x0000ff)
+    assert light.colours_pages && !light.look().is_dark() && is_readable(light, 7.0)
+    assert Theme.of(0x000000, 0xffffff, 0xff00ff).look().is_dark()
+    // an accent that is the paper itself ends somewhere
+    assert Theme.of(0xffffff, 0x000000, 0xffffff).selection.alpha < 0.65
+}
+
+test "theme: text can be read on highlights of the usual colours, and they can be seen" {
+    for (look, text) in [(ORIGINAL, 0u32), (theme_named("Flexoki", false).look(), theme_named("Flexoki", false).text), (theme_named("Gruvbox", true).look(), theme_named("Gruvbox", true).text)] {
+        for ink in [INK, INKS[1], INKS[2], INKS[3], INKS[4], Rgb { red: 1.0, green: 1.0, blue: 0.0 }, Rgb { red: 1.0, green: 0.6, blue: 0.6 }, Rgb { red: 0.5, green: 0.9, blue: 0.5 }, Rgb { red: 0.5, green: 0.7, blue: 1.0 }] {
+            for strength in [1.0f32, STRONG] {
+                let paper = look.highlight(ink, strength)
+                assert contrast(text, paper) >= 3.0
+                assert contrast(paper, look.paper) >= 1.05
+            }
+        }
+    }
+}
+
+test "theme: pages without edges lie on their own paper, which is white if no theme colours them, and all others on the ground" {
+    for t in [PLAIN_LIGHT, PLAIN_DARK, theme_named("Flexoki", false), theme_named("Gruvbox", true)] {
+        assert t.ground(t.look(), true) == if t.colours_pages { t.page } else { 0xffffff }
+        assert t.ground(ORIGINAL, true) == 0xffffff && t.ground(t.look(), false) == t.surround && t.ground(ORIGINAL, false) == t.surround
+    }
+}
+
+test "theme: a look comes out of the pipe as it went in" {
+    for l in [ORIGINAL, PLAIN_DARK.look(), Look { boxes: false }, Look { kept: false }, Look { kept: false, paper: 0x1d2021, text: 0xebdbb2, boxes: false }] {
+        assert Look.from_codes(l.codes()[0], l.codes()[1]) == l
+    }
+}
+
+test "theme: what is written on the surfaces can be read in all themes, and stays as it is where it already can" {
+    let all: Vec<Theme> = [PLAIN_LIGHT, PLAIN_DARK]
+    for (_, _, t) in bundled_themes() { all.push(t.clone()) }
+    for t in all { for behind in [t.raised, t.chosen, t.bar, t.surround] { for ink in [t.text, t.bar_text, t.bar_dim, t.chosen_text] {
+        assert contrast(read_on(ink, behind), behind) >= READ
+        assert contrast(ink, behind) < READ || read_on(ink, behind) == ink
+    } } }
+}

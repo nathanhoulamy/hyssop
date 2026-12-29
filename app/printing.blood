@@ -1,0 +1,39 @@
+/// Printing: where a copy waits for it, the panel of the system, and what came of it. The pages are put on paper by a process of
+/// its own from this same program, `--on-paper`, which is confined like the engine and is the only other one that reads the PDF.
+/// Nothing in the window does.
+namespace reader
+
+shareable extern service Printing {
+    fn place(mut out: [u8]) -> u64 = "shell_place_to_print";
+    fn print(path: [u8], document: [u8], pages: u64, password: [u8]) = "shell_print";
+    fn take_word(mut out: [u8]) -> u64 = "shell_take_word_of_print";
+    fn put_on_paper(path: [u8], first: u64, last: u64, width: f64, height: f64) -> bool = "shell_put_on_paper";
+}
+
+/// Bytes of a path, and of what there is to say.
+const MOST_WORD: u64 = 2000
+
+priv fn text_in(bytes: [u8]) -> Option<str> { if bytes.len() == 0 { .None } else { (try std.text.from_utf8_slice(bytes)).ok() } }
+
+/// A place of its own for each copy that is to be printed, where only the user can read it.
+fn place_to_print() -> Option<str> needs { Printing } {
+    let bytes: Vec<u8> = Vec.filled<u8>(MOST_WORD, 0)
+    let length = Printing.place(mut bytes)
+    text_in(bytes.view_of()[0..length])
+}
+
+/// What came of a print, once.
+fn word_of_print() -> Option<str> needs { Printing } {
+    let bytes: Vec<u8> = Vec.filled<u8>(MOST_WORD, 0)
+    let length = Printing.take_word(mut bytes)
+    text_in(bytes.view_of()[0..length])
+}
+
+/// `--on-paper FILE FIRST LAST WIDTH HEIGHT` writes these pages as they are printed on paper of this size, in points. If the file needs
+/// a password, it is read from the standard input.
+fn put_on_paper(args: [str]) -> u8 needs { Printing } {
+    let (first, last) = (std.num.parse_u64(args[1]) ?? return 2, std.num.parse_u64(args[2]) ?? return 2)
+    let (width, height) = (std.num.parse_f64(args[3]) ?? return 2, std.num.parse_f64(args[4]) ?? return 2)
+    if first == 0 || last < first || !(width > 0.0) || !(height > 0.0) { return 2 }
+    if Printing.put_on_paper(std.bytes.of_str(args[0]), first, last, width, height) { 0 } else { 1 }
+}

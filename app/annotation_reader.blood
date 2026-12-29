@@ -1,0 +1,220 @@
+/// Reads the annotations of a page from the document. It runs in the engine process.
+namespace reader.engine
+
+/// Annotations of one page that are read, and bytes of text and quads that they may have together.
+pub const MOST_ANNOTATIONS: u64 = 100_000
+const MOST_TEXT: u64 = 50_000_000
+
+/// Bits of /F.
+const HIDDEN: i64 = 2
+const NO_ROTATE: i64 = 16
+const NO_VIEW: i64 = 32
+
+/// How the user space of a page, where the file has its coordinates, and the page as it is displayed relate.
+struct PageSpace {
+    to_page: sg.Mat
+    to_user: sg.Mat
+    /// Points of the page for each unit of user space.
+    unit: f64
+}
+
+fn PageSpace.of(mut d: sg.Doc, p: sg.Page) -> Option<PageSpace> {
+    let (box, turn, unit) = d.page_box(p)
+    let (w, h) = sg.turned(box, turn, unit)
+    let to_page = sg.facing(box, turn, w, h)
+    let to_user = to_page.inverse() ?? return .None
+    .Some(PageSpace { to_page, to_user, unit })
+}
+
+fn point_by(m: sg.Mat, x: f64, y: f64) -> reader.PagePoint { reader.PagePoint { x: m.x(x, y).to_f32(), y: m.y(x, y).to_f32() } }
+
+/// Where an annotation is displayed. One that does not rotate hangs upright from the upper left corner that it has in user space.
+fn PageSpace.area(s: PageSpace, rect: sg.Box4, flags: i64) -> reader.Area {
+    if flags & NO_ROTATE != 0 {
+        let at = point_by(s.to_page, rect.x0, rect.y1)
+        return reader.Area { left: at.x, top: at.y, right: at.x + ((rect.x1 - rect.x0) * s.unit).to_f32(), bottom: at.y + ((rect.y1 - rect.y0) * s.unit).to_f32() }
+    }
+    let b = s.to_page.box(rect)
+    reader.Area { left: b.x0.to_f32(), top: b.y0.to_f32(), right: b.x1.to_f32(), bottom: b.y1.to_f32() }
+}
+
+/// The items of the list of annotations of a page, as they are written there.
+fn annotation_items(mut d: sg.Doc, p: sg.Page) -> Vec<sg.Obj> {
+    let list = d.get(p.dict, "Annots")
+    [d.st.raw_at(list, i) for i in 0..if list.k == sg.ARR { list.a.to_u64() } else { 0 }]
+}
+
+fn kind_named(name: [u8]) -> Option<reader.AnnotationKind> {
+    if name.eq("Highlight") { .Some(.Highlight) }
+    else if name.eq("Underline") { .Some(.Underline) }
+    else if name.eq("StrikeOut") { .Some(.StrikeOut) }
+    else if name.eq("Squiggly") { .Some(.Squiggly) }
+    else if name.eq("Text") { .Some(.Note) }
+    else if name.eq("FreeText") { .Some(.FreeText) }
+    else { .None }
+}
+
+/// The colour under /C, which may be a grey, red green and blue, or four inks.
+fn color_of(mut d: sg.Doc, dict: sg.Obj) -> Option<reader.Rgb> {
+    let v = [std.f64.clamp(x, 0.0, 1.0).to_f32() for x in d.numbers(dict, "C")]
+    if v.len() == 1 { .Some(reader.Rgb { red: v[0], green: v[0], blue: v[0] }) }
+    else if v.len() == 3 { .Some(reader.Rgb { red: v[0], green: v[1], blue: v[2] }) }
+    else if v.len() == 4 { .Some(reader.Rgb { red: (1.0 - v[0]) * (1.0 - v[3]), green: (1.0 - v[1]) * (1.0 - v[3]), blue: (1.0 - v[2]) * (1.0 - v[3]) }) }
+    else { .None }
+}
+
+/// With one line feed at the end of each line, however the file ends them.
+fn plain_lines(text: str) -> str { text.replace("\r\n", "\n").replace("\r", "\n") }
+
+fn text_of(mut d: sg.Doc, dict: sg.Obj, key: str) -> str {
+    let value = d.get(dict, key)
+    let out = ""
+    for u in d.words(value) { std.text.push_char(mut out, std.text.Char.check(u) ?? std.text.Char(0xfffd)) }
+    plain_lines(out)
+}
+
+/// Two digits of a date from `at` on, or `missing` where it ends.
+fn two_digits(s: [u8], at: u64, missing: u64) -> Option<u64> {
+    if at >= s.len() { return .Some(missing) }
+    if at + 2 > s.len() || !sg.is_digit(s[at]) || !sg.is_digit(s[at + 1]) { return .None }
+    .Some((s[at] - '0').to_u64() * 10 + (s[at + 1] - '0').to_u64())
+}
+
+/// Seconds since 1970 of a date like `D:20261227101112+01'00'`, where all after the year may be missing.
+fn seconds_of(date: [u8]) -> Option<i64> {
+    let s = if date.starts_with(b"D:") { date[2..] } else { date }
+    let zone = s.len()
+    for i in 0..s.len() {
+        if !sg.is_digit(s[i]) {
+            zone = i
+            break
+        }
+    }
+    let digits = s[..zone]
+    if digits.len() < 4 { return .None }
+    let year = two_digits(digits, 0, 0)? * 100 + two_digits(digits, 2, 0)?
+    let month = std.time.Month.check(two_digits(digits, 4, 1)?.to_u8())?
+    let day = std.time.Day.check(two_digits(digits, 6, 1)?.to_u8())?
+    let days = std.time.days_from_civil(std.time.date(year.to_i32(), month, day) ?? return .None)
+    let local = days * 86400 + (two_digits(digits, 8, 0)? * 3600 + two_digits(digits, 10, 0)? * 60 + two_digits(digits, 12, 0)?).to_i64()
+    if zone == s.len() || s[zone] != '+' && s[zone] != '-' { return .Some(local) }
+    let minutes = if zone + 3 < s.len() && s[zone + 3] == 39 { zone + 4 } else { zone + 3 }
+    let ahead = (two_digits(s, zone + 1, 0)? * 3600 + (two_digits(s, minutes, 0) ?? 0) * 60).to_i64()
+    .Some(if s[zone] == '+' { local - ahead } else { local + ahead })
+}
+
+fn date_of(mut d: sg.Doc, dict: sg.Obj, key: str) -> Option<i64> {
+    let value = d.get(dict, key)
+    seconds_of(d.st.bytes(value))
+}
+
+/// The annotation at a place of the list of its page, or none if it is of a kind that is not for the reader, is hidden, or has
+/// no place on the page.
+fn read_annotation(mut d: sg.Doc, item: sg.Obj, place: u32, space: PageSpace) -> Option<reader.Annotation> {
+    let dict = d.resolve(item)
+    if dict.k != sg.DICT { return .None }
+    let subtype = d.get(dict, "Subtype")
+    let kind = kind_named(d.st.bytes(subtype))?
+    let flags = d.get(dict, "F").int()
+    let layer = d.st.raw(dict, "OC")
+    if flags & (HIDDEN | NO_VIEW) != 0 || d.hidden(layer) { return .None }
+    let corners = d.get(dict, "Rect")
+    let rect = d.rect_of(corners)?
+    let quads: Vec<reader.Quad> = []
+    if kind.marks_text() {
+        for q in d.quads(dict, rect) {
+            quads.push(reader.Quad { bottom_left: point_by(space.to_page, q[0], q[1]), bottom_right: point_by(space.to_page, q[2], q[3]), top_left: point_by(space.to_page, q[4], q[5]), top_right: point_by(space.to_page, q[6], q[7]) })
+        }
+    }
+    let parent = d.st.raw(dict, "IRT")
+    let a = reader.Annotation {
+        id: if item.k == sg.REF { .Saved { number: item.a, generation: item.b.to_u32() } } else { .Inline { place } }
+        kind
+        box: space.area(rect, flags)
+        quads
+        color: color_of(mut d, dict)
+        contents: text_of(mut d, dict, "Contents")
+        author: text_of(mut d, dict, "T")
+        created: date_of(mut d, dict, "CreationDate")
+        modified: date_of(mut d, dict, "M")
+        answers: if parent.k == sg.REF { .Some(.Saved { number: parent.a, generation: parent.b.to_u32() }) } else { .None }
+    }
+    if a.sound() { .Some(a) } else { .None }
+}
+
+/// The annotations of a page, in the order in which they are drawn. The popups are not among them: they only say where a
+/// reader opens the text of their parent, which has it.
+fn read_annotations(mut d: sg.Doc, page: u64) -> Vec<reader.Annotation> {
+    let out: Vec<reader.Annotation> = []
+    let p = d.page(page) ?? return out
+    let space = PageSpace.of(mut d, p) ?? return out
+    let seen: Set<u32> = Set.new()
+    let left = MOST_TEXT
+    let place: u32 = 0
+    for item in annotation_items(mut d, p) {
+        let here = place
+        place += 1
+        if item.k == sg.REF && !seen.insert(item.a) { continue }
+        let a = read_annotation(mut d, item, here, space) ?? continue
+        let size = a.contents.len() + a.author.len() + a.quads.len() * 300
+        if size > left || out.len() == MOST_ANNOTATIONS { break }
+        left -= size
+        out.push(a)
+    }
+    out
+}
+
+/// The pages that have annotations for the reader.
+fn noted_pages(mut d: sg.Doc) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for page in 0..d.page_count() {
+        let p = d.page(page) ?? continue
+        for item in annotation_items(mut d, p) {
+            let dict = d.resolve(item)
+            let subtype = d.get(dict, "Subtype")
+            if kind_named(d.st.bytes(subtype)) is .None { continue }
+            out.push(page)
+            break
+        }
+    }
+    out
+}
+
+/// A document of one page that is turned, cropped and twice as large, with these annotations: it is displayed as 320 by 160.
+priv fn turned_page(annotations: str) -> Vec<u8> {
+    std.bytes.of_str("%PDF-1.6\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 200]/CropBox[10 20 90 180]/Rotate 90/UserUnit 2/Annots[$annotations]>>endobj\n4 0 obj<</Subtype/Text/Rect[10 20 30 30]/Contents(4)/C[0.5]>>endobj\ntrailer<</Root 1 0 R>>\n")
+}
+
+test "annotation reader: coordinates are those of the page as it is displayed" {
+    let d = sg.Doc.open(turned_page("<</Subtype/Highlight/Rect[10 20 30 30]/QuadPoints[10 20 10 30 30 20 30 30]>> <</Subtype/Text/F 24/Rect[10 20 30 30]>>"))
+    let all = read_annotations(mut d, 0)
+    assert all.len() == 2
+    // to the right on the screen is up in the file, and down is to the right
+    assert all[0].box == reader.Area { left: 0.0, top: 0.0, right: 20.0, bottom: 40.0 }
+    let q = all[0].quads[0]
+    assert q.top_left == reader.PagePoint { x: 0.0, y: 0.0 } && q.top_right == reader.PagePoint { x: 20.0, y: 0.0 } && q.bottom_left == reader.PagePoint { x: 0.0, y: 40.0 }
+    // this one stays upright, and hangs from what is its upper left corner in the file
+    assert all[1].box == reader.Area { left: 20.0, top: 0.0, right: 60.0, bottom: 20.0 }
+    assert noted_pages(mut d) == [0]
+    let bare = sg.Doc.open(turned_page("<</Subtype/Link/Rect[0 0 9 9]>>"))
+    assert noted_pages(mut bare).len() == 0
+}
+
+test "annotation reader: what each annotation says" {
+    let d = sg.Doc.open(turned_page("4 0 R <</Subtype/Popup/Parent 4 0 R/Rect[0 0 9 9]>> <</Subtype/Link/Rect[0 0 9 9]>> <</Subtype/Text/F 2/Rect[0 0 9 9]>> 4 0 R <</Subtype/FreeText/Rect[10 20 30 30]/IRT 4 0 R/T<FEFF00E9D83DDE00D800>/Contents(a\\r\\nb\\rc)/C[0 1 0 0.5]/M(D:20240229120000+01'30')/CreationDate(D:1999)>> <</Subtype/Squiggly>>"))
+    let all = read_annotations(mut d, 0)
+    let four = reader.AnnotationId.Saved { number: 4, generation: 0 }
+    assert all.len() == 2
+    assert all[0].id == four && all[0].kind is .Note && all[0].contents == "4" && all[0].color == .Some(reader.Rgb { red: 0.5, green: 0.5, blue: 0.5 })
+    let b = all[1]
+    assert b.id == reader.AnnotationId.Inline { place: 5 } && b.kind is .FreeText && b.answers == .Some(four)
+    assert b.author == "\u{e9}\u{1f600}\u{fffd}" && b.contents == "a\nb\nc" && b.color == .Some(reader.Rgb { red: 0.5, green: 0.0, blue: 0.5 })
+    assert b.modified == .Some(1709202600) && b.created == .Some(915148800)
+}
+
+test "annotation reader: dates that are cut short or wrong" {
+    assert seconds_of(b"D:20240229120000Z") == .Some(1709208000)
+    assert seconds_of(b"D:20240229120000-0100") == .Some(1709211600)
+    assert seconds_of(b"202402291200") == .Some(1709208000)
+    for bad in ["", "D:", "D:20", "D:20230229", "D:20241301", "D:2024022", "yesterday"] { assert seconds_of(std.bytes.of_str(bad)) is .None }
+}

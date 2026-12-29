@@ -1,0 +1,80 @@
+/// The picture in a preview: a part of a page, drawn at the size that the page has in the window.
+namespace reader
+
+/// `ask` is the drawing that it was cut from.
+struct Figure { ask: Ask, shows: Landing, width: u64, height: u64, image: ui.ImageId }
+
+/// Points around what is shown: more to the sides, as the lines above and below are near.
+const BESIDE_PART: f32 = 6.0
+const ABOVE_PART: f32 = 1.0
+
+/// The drawing that the preview needs, if it does not have its picture yet.
+fn Tab.figure_wanted(tab: Tab) -> Option<Ask> {
+    let p = tab.session.guide.preview ?? return .None
+    let ask = Ask { what: reader.engine.DRAW, page: p.shows.page, side: tab.session.view.size(p.shows.page).side, look: tab.sheets.look }
+    if tab.lost.contains(ask) || tab.figure is .Some(f) && f.ask == ask && f.shows == p.shows { return .None }
+    .Some(ask)
+}
+
+/// Cuts the picture out of a drawn page, if it is the one that the preview waits for.
+fn Tab.take_figure(mut tab: Tab, mut sh: ui.Window, ask: Ask, picture: Picture) needs { ui.WindowHost } {
+    let wanted = tab.figure_wanted() ?? return
+    let p = tab.session.guide.preview ?? return
+    if wanted != ask { return }
+    let (left, top, across, down) = part_of(p.shows.box, tab.session.view.page_scale(ask.page), picture.width, picture.height)
+    let first = top / BAND_ROWS
+    let above = first * BAND_ROWS
+    let rows = picture.unpack(first, bands_in(top + down) - first, false) ?? return
+    let pixels = rows.pixels.view_of()
+    let (x, y, width, height) = without_margin(pixels, picture.width, (left, top - above, across, down))
+    let part = std.bytes.Bytes.new()
+    for row in y..y + height { part.push_bytes(pixels[(row * picture.width + x) * 4..(row * picture.width + x + width) * 4]) }
+    tab.drop_figure(mut sh)
+    tab.changed = true
+    tab.figure = .Some(Figure { ask, shows: p.shows, width, height, image: sh.upload_image(part.view_of(), width, height) })
+}
+
+fn Tab.drop_figure(mut tab: Tab, mut sh: ui.Window) needs { ui.WindowHost } {
+    if tab.figure is .Some(f) { sh.release_image(f.image) }
+    tab.figure = .None
+}
+
+/// Left, top, width and height in pixels of a box in points with a little around it, inside a picture of `columns` by `rows`.
+/// It is never empty.
+fn part_of(box: [f32; 4], scale: f64, columns: u64, rows: u64) -> (u64, u64, u64, u64) {
+    let (x, y) = (pixel_at(box[0] - BESIDE_PART, scale, columns - 1), pixel_at(box[1] - ABOVE_PART, scale, rows - 1))
+    let (right, bottom) = (pixel_at(box[2] + BESIDE_PART, scale, columns), pixel_at(box[3] + ABOVE_PART, scale, rows))
+    (x, y, std.num.max(right, x + 1) - x, std.num.max(bottom, y + 1) - y)
+}
+
+/// Leaves out the rows above and below where there is no ink. Of a figure, only the text around it says where it may begin.
+fn without_margin(pixels: [u8], columns: u64, part: (u64, u64, u64, u64)) -> (u64, u64, u64, u64) {
+    let (x, y, width, height) = part
+    while height > 1 && is_clear(pixels, y * columns + x, width) {
+        y += 1
+        height -= 1
+    }
+    while height > 1 && is_clear(pixels, (y + height - 1) * columns + x, width) { height -= 1 }
+    (x, y, width, height)
+}
+
+fn is_clear(pixels: [u8], from: u64, count: u64) -> bool {
+    for i in from..from + count { if pixels[i * 4 + 3] != 0 { return false } }
+    true
+}
+
+fn pixel_at(point: f32, scale: f64, most: u64) -> u64 { std.f64.clamp(point.to_f64() * scale, 0.0, most.to_f64()).to_u64() }
+
+test "figure: a part of a page is inside it and never empty" {
+    assert part_of([10.0, 20.0, 30.0, 40.0], 2.0, 100, 200) == (8, 38, 64, 44)
+    assert part_of([-50.0, -50.0, 900.0, 900.0], 2.0, 100, 200) == (0, 0, 100, 200)
+    assert part_of([900.0, 900.0, -3.0, -3.0], 2.0, 100, 200) == (99, 199, 1, 1)
+}
+
+test "figure: rows without ink are left out" {
+    let pixels: Vec<u8> = Vec.filled<u8>(4 * 6 * 4, 0)
+    pixels[(2 * 4 + 1) * 4 + 3] = 9
+    pixels[(3 * 4 + 2) * 4 + 3] = 9
+    assert without_margin(pixels, 4, (0, 0, 4, 6)) == (0, 2, 4, 2)
+    assert without_margin(pixels, 4, (3, 0, 1, 6)) == (3, 5, 1, 1)
+}

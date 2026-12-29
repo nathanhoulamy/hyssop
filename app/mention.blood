@@ -1,0 +1,560 @@
+/// What the text of a page refers to: "Fig. 3a", "(12)", "Theorem 2.1", "[3, 7-9]", "Smith et al. (2019)". Whether there is
+/// such a thing, and where, is for `References` to say.
+namespace reader
+
+/// What can be referred to. A statement is a theorem, a lemma, a definition...
+@derive(Copy, Eq, Show)
+enum Kind { Figure, Table, Algorithm, Equation, Section, Statement, Citation }
+
+struct Mention {
+    kind: Kind
+    /// As its target is called: `3a`, `II`, `A.1`, `lemma 2.1`, `HZRS16`, or a year like `2019a` if there are authors.
+    name: str
+    /// Its letters in the page, `a..b`.
+    a: u64
+    b: u64
+    /// Last names, in small letters, of a citation by author and year.
+    authors: Vec<str> = []
+    /// "et al." follows them.
+    more: bool = false
+    /// A small number above the line: a citation in some documents, a note in others.
+    raised: bool = false
+    /// What a section is called where it is mentioned: "section", "chapter" or "appendix".
+    word: str = ""
+}
+
+/// Letters made simple to look for words in: one blank for each space or end of line, words cut by a hyphen made whole, one
+/// kind of dash and of apostrophe, no ligatures, no loose accents and no small numbers above the line.
+struct Stream {
+    u: Vec<u32> = []
+    /// The place of each one in the letters of the page.
+    at: Vec<u64> = []
+}
+
+fn Stream.push(mut s: Stream, u: u32, at: u64) {
+    s.u.push(u)
+    s.at.push(at)
+}
+
+fn is_raised(b: [f32; 4], l: Line) -> bool { height(b) < l.em * 0.85 && b[3] < l.base - l.em * 0.12 }
+fn accent(u: u32) -> bool { u == 0x60 || u == 0xa8 || u == 0xb4 || u == 0xb8 || u >= 0x2c6 && u <= 0x2dd || u >= 0x300 && u < 0x370 }
+
+fn Text.stream(t: Text, a: u64, b: u64) -> Stream {
+    let s = Stream {}
+    let k = t.line_of(a)
+    let noted = false
+    for i in a..b {
+        let u = t.letters[i].u
+        if i >= t.lines[k].b && k + 1 < t.lines.len() && i >= t.lines[k + 1].a { k += 1 }
+        // "3.15.7 Much" is figure 3.15 and note 7; but all of "[12]" may be above the line
+        noted = digit(u) && is_raised(t.letters[i].box, t.lines[k]) && (noted || i == t.lines[k].a || !is_raised(t.letters[i - 1].box, t.lines[k]))
+        if noted { continue }
+        if u <= 32 || u == 0xa0 {
+            let n = s.u.len()
+            if n == 0 || s.u[n - 1] == 32 { continue }
+            if u == 10 && s.u[n - 1] == '-' && n > 1 && s.u[n - 2] != 32 {
+                if t.cut(i - 1) {
+                    s.u.truncate(n - 1)
+                    s.at.truncate(n - 1)
+                }
+                continue
+            }
+            s.push(32, i)
+        } else if u >= 0xfb00 && u <= 0xfb04 {
+            for c in letters_of(ligature(u)) { s.push(c, i) }
+        } else if u >= 0x2010 && u <= 0x2015 || u == 0x2212 || u == 0xad { s.push('-', i) }
+        else if u == 0x2019 { s.push(39, i) }
+        else if !accent(u) { s.push(u, i) }
+    }
+    s
+}
+
+fn Stream.len(s: Stream) -> u64 { s.u.len() }
+/// The letter at `i`, or 0 outside.
+fn Stream.look(s: Stream, i: u64) -> u32 { if i < s.u.len() { s.u[i] } else { 0 } }
+fn Stream.skip_blank(s: Stream, i: u64) -> u64 { if s.look(i) == 32 { i + 1 } else { i } }
+
+fn letter(u: u32) -> bool { kind(u) == 2 && !digit(u) && u != 95 }
+fn small(u: u32) -> u32 { if u >= 65 && u <= 90 || u >= 0xc0 && u <= 0xde && u != 0xd7 { u + 32 } else { u } }
+fn capital(u: u32) -> bool { upper(u) || u > 0x17f && letter(u) && !lower(u) || u >= 0x100 && u <= 0x17f && u & 1 == 0 }
+
+fn Stream.part(s: Stream, a: u64, b: u64) -> str { string_of(s.u.view_of()[a..b]) }
+
+fn Stream.small_part(s: Stream, a: u64, b: u64) -> str {
+    let out = ""
+    for i in a..b { std.text.push_char(mut out, std.text.Char(small(s.u[i]))) }
+    out
+}
+
+fn Stream.has(s: Stream, i: u64, what: str) -> bool {
+    if i + what.len() > s.len() { return false }
+    for k in 0..what.len() { if s.u[i + k] != what.byte(k).to_u32() { return false } }
+    true
+}
+
+/// Where the word at `i` ends.
+fn Stream.word_end(s: Stream, i: u64) -> u64 {
+    let j = i
+    while letter(s.look(j)) { j += 1 }
+    j
+}
+
+/// Something read, and where it ends.
+struct Read { name: str, end: u64 }
+
+fn roman(u: u32) -> bool { u == 'I' || u == 'V' || u == 'X' || u == 'L' || u == 'C' }
+
+/// Where the digits at `i` end, if there are any and at most four.
+fn Stream.digits_end(s: Stream, i: u64) -> Option<u64> {
+    let j = i
+    while digit(s.look(j)) { j += 1 }
+    if j > i && j - i <= 4 { .Some(j) } else { .None }
+}
+
+/// The number of a thing: `3`, `3a`, `4.2`, `A`, `A.1`, `S2`, `IV`.
+fn Stream.number(s: Stream, i: u64) -> Option<Read> {
+    let j = i
+    if s.look(j) >= 65 && s.look(j) <= 90 {
+        while roman(s.look(j)) { j += 1 }
+        if j == i + 1 && s.look(j) == '.' && digit(s.look(j + 1)) { j = i }
+        if j > i && kind(s.look(j)) != 2 { return .Some(Read { name: s.part(i, j), end: j }) }
+        j = i + 1
+        if s.look(j) == '.' && digit(s.look(j + 1)) { j += 1 }
+        else if kind(s.look(j)) != 2 { return .Some(Read { name: s.part(i, j), end: j }) }
+    }
+    j = s.digits_end(j) ?? return .None
+    while s.look(j) == '.' && digit(s.look(j + 1)) { j = s.digits_end(j + 1) ?? return .None }
+    if lower(s.look(j)) && kind(s.look(j + 1)) != 2 { j += 1 }
+    if s.look(j) == 39 { j += 1 }
+    if kind(s.look(j)) == 2 { return .None }
+    .Some(Read { name: s.part(i, j), end: j })
+}
+
+/// The same, in brackets or not.
+fn Stream.entry(s: Stream, i: u64) -> Option<Read> {
+    if s.look(i) != '(' { return s.number(i) }
+    let r = s.number(i + 1) ?? return .None
+    if s.look(r.end) != ')' { return .None }
+    .Some(Read { name: r.name, end: r.end + 1 })
+}
+
+/// A word that things are called with.
+struct Family {
+    kind: Kind
+    /// The whole word, for one of them.
+    word: str
+    /// The word used was for many.
+    many: bool
+    /// It was cut short, and a full stop may follow.
+    short: bool = false
+}
+
+fn family(word: str) -> Option<Family> {
+    let all: [(Kind, str, str, str, str); 23] = [
+        (.Figure, "figure", "figures", "fig", "figs"),
+        (.Table, "table", "tables", "tab", "tabs"),
+        (.Algorithm, "algorithm", "algorithms", "alg", "algs"),
+        (.Equation, "equation", "equations", "eq", "eqs"),
+        (.Equation, "equation", "equations", "eqn", "eqns"),
+        (.Section, "section", "sections", "sec", "secs"),
+        (.Section, "subsection", "subsections", "sect", "sects"),
+        (.Section, "chapter", "chapters", "chap", "ch"),
+        (.Section, "appendix", "appendices", "app", "apps"),
+        (.Statement, "theorem", "theorems", "thm", "thms"),
+        (.Statement, "lemma", "lemmas", "lem", "lemmata"),
+        (.Statement, "proposition", "propositions", "prop", "props"),
+        (.Statement, "corollary", "corollaries", "cor", "cors"),
+        (.Statement, "definition", "definitions", "def", "defs"),
+        (.Statement, "remark", "remarks", "rem", "rems"),
+        (.Statement, "example", "examples", "", ""),
+        (.Statement, "claim", "claims", "", ""),
+        (.Statement, "conjecture", "conjectures", "conj", ""),
+        (.Statement, "assumption", "assumptions", "", ""),
+        (.Statement, "exercise", "exercises", "", ""),
+        (.Statement, "problem", "problems", "prob", "probs"),
+        (.Statement, "fact", "facts", "", ""),
+        (.Statement, "observation", "observations", "obs", ""),
+    ]
+    for (kind, one, many, short, shorts) in all {
+        if word == one || word == short { return .Some(Family { kind, word: one.clone(), many: false, short: word == short }) }
+        if word == many || word == shorts { return .Some(Family { kind, word: one.clone(), many: true, short: word == shorts }) }
+    }
+    .None
+}
+
+fn Family.name_of(f: Family, number: str) -> str { if f.kind is .Statement { "${f.word} $number" } else { number.clone() } }
+
+/// The family word at `i`, with its full stop and blank, and where what follows begins.
+fn Stream.family_at(s: Stream, i: u64) -> Option<(Family, u64)> {
+    let (f, end): (Family, u64) = if s.look(i) == 0xa7 {
+        (Family { kind: .Section, word: "section", many: true }, if s.look(i + 1) == 0xa7 { i + 2 } else { i + 1 })
+    } else {
+        let e = s.word_end(i)
+        if e < i + 2 || e > i + 12 { return .None }
+        (family(s.small_part(i, e)) ?? return .None, e)
+    }
+    let j = if s.look(end) == '.' && f.short { end + 1 } else { end }
+    .Some((f, s.skip_blank(j)))
+}
+
+/// After what ends at `i`, where the next one of a list may begin: "2 and 3", "2, 3", "2-5". A comma alone is only for many.
+fn Stream.next_in_list(s: Stream, i: u64, many: bool) -> Option<u64> {
+    let j = i
+    let some = false
+    if s.look(j) == ',' {
+        j += 1
+        some = many
+    }
+    j = s.skip_blank(j)
+    for word in ["and ", "or ", "& ", "to ", "through ", "-"] {
+        if s.has(j, word) {
+            j += word.len()
+            some = true
+            break
+        }
+    }
+    if some { .Some(s.skip_blank(j)) } else { .None }
+}
+
+/// Whether what ends at `i` belongs to another document: "Theorem 3 of [12]".
+fn Stream.of_another(s: Stream, i: u64) -> bool {
+    let j = s.skip_blank(i)
+    for word in ["of ", "in ", "from "] { if s.has(j, word) { return s.look(j + word.len()) == '[' } }
+    false
+}
+
+/// Reads "Figs. 2 and 3" at `i`, and says where to go on.
+fn Stream.read_labelled(s: Stream, i: u64, mut out: Vec<Mention>) -> u64 {
+    let e = std.num.max(s.word_end(i), i + 1)
+    let (f, first) = s.family_at(i) ?? return e
+    let got: Vec<Mention> = []
+    let from = i
+    let j = first
+    let end = e
+    loop {
+        let r = s.entry(j) ?? break
+        // "Lemma 5.3 and (6.1)" are a lemma and an equation
+        if got.len() > 0 && (s.look(j) == '(') != (s.look(first) == '(') { break }
+        // "Table 1 and I", "Lemma 2 or A" are no lists
+        if got.len() > 0 && digit(r.name.byte(0).to_u32()) != digit(got[0].name.byte(got[0].name.len() - 1).to_u32()) { break }
+        end = r.end
+        // the part of a figure
+        if s.look(end) == '(' && lower(s.look(end + 1)) && s.look(end + 2) == ')' { end += 3 }
+        // "claim (7.4)" is what equation 7.4 claims
+        let equation = f.kind is .Statement && s.look(first) == '('
+        got.push(Mention { kind: if equation { .Equation } else { f.kind }, name: if equation { r.name.clone() } else { f.name_of(r.name) }, a: s.at[from], b: s.at[end - 1] + 1, word: f.word.clone() })
+        j = s.next_in_list(end, f.many) ?? break
+        from = j
+    }
+    if !s.of_another(end) { for m in move got { out.push(move m) } }
+    end
+}
+
+fn year(name: str) -> bool { name.len() >= 4 && (name.starts_with("18") || name.starts_with("19") || name.starts_with("20")) && !name.contains(".") }
+
+/// Whether what goes before the bracket `i` makes it an interval or an index: `x ∈ [1, 2]`, `a[3]`.
+fn Stream.is_maths_before(s: Stream, i: u64) -> bool {
+    if i == 0 { return false }
+    let u = s.look(i - 1)
+    if digit(u) || u == 95 || letter(u) && (i < 2 || !letter(s.look(i - 2))) { return true }
+    let v = if u == 32 && i > 1 { s.look(i - 2) } else { u }
+    v == '=' || v == '<' || v == '>' || v == '+' || v == 0xd7 || v >= 0x2190 && v < 0x2300
+}
+
+/// A label as in `[HZRS16]`, `[B-Em]` or `[H 4]`: `a..b` of the stream.
+fn Stream.is_label(s: Stream, a: u64, b: u64) -> bool {
+    if a >= b || b - a > 24 || !letter(s.look(a)) { return false }
+    // without a capital it is a word of prose
+    let named = false
+    for i in a..b {
+        let u = s.look(i)
+        if kind(u) != 2 && u != '+' && u != '-' && u != 32 && u != 39 && u != '*' && u != '&' { return false }
+        named = named || capital(u)
+    }
+    named
+}
+
+/// Reads "[3, 7-9]", "[HZRS16]", "[H 4, §2]" at `i`. Says where it ends if it cites something.
+fn Stream.read_bracket(s: Stream, i: u64, mut out: Vec<Mention>) -> Option<u64> {
+    let close = i + 1
+    while close < s.len() && close < i + 200 && s.look(close) != ']' && s.look(close) != '[' { close += 1 }
+    if s.look(close) != ']' || digit(s.look(s.skip_blank(i + 1))) && s.is_maths_before(i) { return .None }
+    let got: Vec<Mention> = []
+    let a = i + 1
+    // what a label has before its number, for "[H 7,8]"
+    let stem = ""
+    while a < close {
+        a = s.skip_blank(a)
+        let b = a
+        while b < close && s.look(b) != ',' && s.look(b) != ';' { b += 1 }
+        let next = b + 1
+        while b > a && s.look(b - 1) == 32 { b -= 1 }
+        let name = s.part(a, b)
+        if s.digits_end(a) is .Some(e) {
+            let range = e < b && s.look(s.skip_blank(e)) == '-'
+            if s.look(a) == '0' || e < b && !range && !(e + 1 == b && lower(s.look(e))) { break }
+            // "[Smith, 2019]" is for authors and years, and "[KL, 3]" says a page or a theorem
+            if got.len() > 0 && stem.len() == 0 && !digit(got[0].name.byte(0).to_u32()) {
+                if year(name) { return .None }
+                break
+            }
+            let to = if range { e } else { b }
+            got.push(Mention { kind: .Citation, name: "$stem${s.part(a, to)}", a: s.at[a], b: s.at[to - 1] + 1 })
+            if range {
+                let c = s.skip_blank(s.skip_blank(e) + 1)
+                let d = s.digits_end(c) ?? return .None
+                if d != b { return .None }
+                got.push(Mention { kind: .Citation, name: "$stem${s.part(c, d)}", a: s.at[c], b: s.at[d - 1] + 1 })
+            }
+        } else {
+            if !s.is_label(a, b) || family(s.small_part(a, s.word_end(a))) is .Some(_) { break }
+            let blank = b
+            while blank > a && digit(s.look(blank - 1)) { blank -= 1 }
+            stem = if blank < b && blank > a && s.look(blank - 1) == 32 { s.part(a, blank) } else { "" }
+            got.push(Mention { kind: .Citation, name, a: s.at[a], b: s.at[b - 1] + 1 })
+        }
+        a = next
+    }
+    if got.len() == 0 { return .None }
+    // "cell[1, t(n)]" and "cell[1, 1]" are places in a table
+    if i > 0 && letter(s.look(i - 1)) && got.len() == 1 && a <= close { return .None }
+    for k in 1..got.len() { if got[k].name == got[k - 1].name { return .None } }
+    for m in move got { out.push(move m) }
+    .Some(close + 1)
+}
+
+/// Whether the word before `i` is one that a bare "(12)" follows only when it is an equation.
+fn Stream.calls_equation(s: Stream, i: u64) -> bool {
+    if s.look(i - 1) != 32 { return false }
+    let a = i - 1
+    while a > 0 && letter(s.look(a - 1)) { a -= 1 }
+    let word = s.small_part(a, i - 1)
+    is_among(word, ["by", "in", "from", "of", "with", "using", "to", "see", "into", "via", "satisfies", "satisfying", "solves", "solving", "combining", "substituting", "both", "between", "under", "on", "that", "applying", "minimizes", "minimizing"])
+}
+
+/// Reads a bare "(3.4)", or "(12)" where only an equation can be meant.
+fn Stream.read_bare(s: Stream, i: u64, mut out: Vec<Mention>) -> u64 {
+    let r = s.entry(i) ?? return i + 1
+    let before = if i == 0 { 32u32 } else { s.look(i - 1) }
+    if before != 32 && before != '(' && before != ',' && before != '-' || r.name.starts_with("0") || year(r.name) { return i + 1 }
+    let value = i > 1 && before == 32 && digit(s.look(i - 2))
+    let n = out.len()
+    let listed = n > 0 && out[n - 1].kind is .Equation && s.at[i] - out[n - 1].b <= 6 && s.look(i - 2) != '.'
+    let dotted = r.name.contains(".") && !value
+    if !dotted && !listed && !(i > 0 && digit(r.name.byte(0).to_u32()) && s.calls_equation(i)) || s.of_another(r.end) { return i + 1 }
+    out.push(Mention { kind: .Equation, name: r.name, a: s.at[i], b: s.at[r.end - 1] + 1 })
+    r.end
+}
+
+/// Where the name that ends at `b` begins: letters, hyphens and apostrophes, with a capital.
+fn Stream.name_start(s: Stream, b: u64) -> Option<u64> {
+    let a = b
+    while a > 0 && (letter(s.look(a - 1)) || s.look(a - 1) == '-' || s.look(a - 1) == 39) { a -= 1 }
+    if b < a + 2 || digit(s.look(b - 1)) { return .None }
+    for i in a..b { if capital(s.look(i)) { return if i < a + 3 { .Some(a) } else { .None } } }
+    .None
+}
+
+/// The authors that end at `b`: "Smith", "Smith and Jones", "Smith, Jones, and Doe", "Smith et al.". None if there are none.
+fn Stream.authors_before(s: Stream, b: u64) -> Option<Mention> {
+    let m = Mention { kind: .Citation, name: "", a: 0, b: 0 }
+    let end = b
+    for also in [" et al.", " et al", " and others"] {
+        if end > also.len() && s.has(end - also.len(), also) {
+            m.more = true
+            end -= also.len()
+            if s.look(end - 1) == ',' { end -= 1 }
+            break
+        }
+    }
+    let a = s.name_start(end) ?? return .None
+    let back: Vec<str> = [s.small_part(a, end)]
+    let paired = false
+    while back.len() < 8 {
+        let before = a
+        let joint = false
+        for also in [", and ", " and ", ", & ", " & ", ", "] {
+            if a > also.len() && s.has(a - also.len(), also) {
+                before = a - also.len()
+                joint = also != ", "
+                break
+            }
+        }
+        // a comma is part of the list only before an "and"
+        if before == a || !joint && !paired || joint && paired { break }
+        let c = s.name_start(before) ?? break
+        back.push(s.small_part(c, before))
+        paired = true
+        a = c
+    }
+    m.a = s.at[a]
+    while back.try_pop() is .Some(w) { m.authors.push(w) }
+    .Some(m)
+}
+
+/// Whether what stands before a year is part of a date, or "copyright".
+fn is_no_author(word: str) -> bool {
+    for w in ["copyright", "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"] {
+        if word == w || word.len() == 3 && w.starts_with(word) { return true }
+    }
+    false
+}
+
+/// Reads the year at `i` with the authors before it: "Smith et al. (2019)", "(Jones and Doe, 2018a,b; ...)".
+fn Stream.read_year(s: Stream, i: u64, mut out: Vec<Mention>) -> u64 {
+    let e = s.digits_end(i) ?? {
+        let j = i
+        while digit(s.look(j)) { j += 1 }
+        return j
+    }
+    let end = if lower(s.look(e)) && kind(s.look(e + 1)) != 2 { e + 1 } else { e }
+    if e != i + 4 || !year(s.part(i, e)) || kind(s.look(end)) == 2 || i < 3 { return end }
+    let j = i
+    let u = s.look(j - 1)
+    if u == '(' || u == '[' { j -= 1 }
+    if j > 0 && s.look(j - 1) == 32 { j -= 1 }
+    if j > 0 && s.look(j - 1) == ',' { j -= 1 }
+    if j == i || j == 0 { return end }
+    let n = out.len()
+    // "2018, 2019" by the same authors
+    let m = if n > 0 && out[n - 1].authors.len() > 0 && s.at[j - 1] + 1 == out[n - 1].b && s.look(j) == ',' {
+        Mention { a: s.at[i], ..out[n - 1].clone() }
+    } else { s.authors_before(j) ?? return end }
+    if is_no_author(m.authors[0]) { return end }
+    m.b = s.at[end - 1] + 1
+    m.name = s.part(i, end)
+    let again = m.clone()
+    out.push(move m)
+    // "2018a,b"
+    let k = end
+    while end > e && s.look(k) == ',' {
+        let c = s.skip_blank(k + 1)
+        if !lower(s.look(c)) || kind(s.look(c + 1)) == 2 { break }
+        out.push(Mention { name: "${s.part(i, e)}${s.part(c, c + 1)}", a: s.at[c], b: s.at[c] + 1, ..again.clone() })
+        k = c + 1
+    }
+    k
+}
+
+/// Reads small numbers above the line, at the end of a word or after a stop: "shown before.3,5-7".
+fn Text.read_raised(t: Text, l: Line, mut out: Vec<Mention>) {
+    let i = l.a + 3
+    while i < l.b {
+        let u = t.letters[i - 1].u
+        // after a letter or two it is an exponent or a unit
+        let word = lower(u) && letter(t.letters[i - 2].u) && letter(t.letters[i - 3].u)
+        let after = !is_raised(t.letters[i - 1].box, l) && (word || u == '.' || u == ',' || closer(u))
+        if !after || !digit(t.letters[i].u) || !is_raised(t.letters[i].box, l) {
+            i += 1
+            continue
+        }
+        let end = i
+        while end < l.b && is_raised(t.letters[end].box, l) { end += 1 }
+        // the space after it is as high as it
+        while t.letters[end - 1].u == 32 { end -= 1 }
+        let s = Stream {}
+        for j in i..end { s.push(if t.letters[j].u >= 0x2010 && t.letters[j].u <= 0x2015 { '-' } else { t.letters[j].u }, j) }
+        let j: u64 = 0
+        let got: Vec<Mention> = []
+        while s.digits_end(j) is .Some(e) {
+            if e > j + 3 || s.look(j) == '0' { break }
+            got.push(Mention { kind: .Citation, name: s.part(j, e), a: s.at[j], b: s.at[e - 1] + 1, raised: true })
+            j = if s.look(e) == ',' || s.look(e) == '-' { s.skip_blank(e + 1) } else { e }
+            if j == e { break }
+        }
+        // it has to be all numbers
+        if j == s.len() { for m in move got { out.push(move m) } }
+        i = end
+    }
+}
+
+/// What the page refers to, in the order of its text. `labels` are the letters where a caption, a heading and
+/// so on say their own name, in order: they refer to nothing, and neither does what is inside a bibliography.
+fn Text.mentions(t: Text, labels: [(u64, u64)]) -> Vec<Mention> {
+    let s = t.stream(0, t.letters.len())
+    let out: Vec<Mention> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let u = s.look(i)
+        let start = i == 0 || kind(s.look(i - 1)) != 2
+        if u == '[' {
+            i = s.read_bracket(i, mut out) ?? i + 1
+        } else if u == '(' {
+            i = s.read_bare(i, mut out)
+        } else if start && digit(u) {
+            i = s.read_year(i, mut out)
+        } else if start && letter(u) || u == 0xa7 {
+            i = s.read_labelled(i, mut out)
+        } else { i += 1 }
+    }
+    for l in t.lines { t.read_raised(l, mut out) }
+    let title = t.running_title()
+    out.retain { m => t.letters[m.a].box[3] > title }
+    out.sort_by { (m: Mention, n: Mention) -> Ordering => if m.a < n.a { .Less } else if m.a > n.a { .Greater } else { .Equal } }
+    let kept: Vec<Mention> = []
+    let k: u64 = 0
+    for m in move out {
+        while k < labels.len() && labels[k].1 <= m.a { k += 1 }
+        if k < labels.len() && labels[k].0 < m.b { continue }
+        // "Table 2 of Smith et al. (2019)" is in their paper
+        let n = kept.len()
+        if n > 0 && m.authors.len() > 0 && !(kept[n - 1].kind is .Citation) && t.joins_of(kept[n - 1].b, m.a) { let _ = kept.try_pop() }
+        kept.push(move m)
+    }
+    kept
+}
+
+/// Whether there is only an "of" or an "in" between two places.
+fn Text.joins_of(t: Text, a: u64, b: u64) -> bool {
+    if b < a + 4 || b > a + 6 { return false }
+    let s = t.stream(a, b)
+    s.has(0, "of ") || s.has(0, " of ") || s.has(0, "in ") || s.has(0, " in ") || s.has(0, "from ")
+}
+
+priv fn Text.mentioned(t: Text) -> str {
+    let out = ""
+    for m in t.mentions([]) {
+        let who = std.text.join(m.authors, "+")
+        out.push("${if who.len() > 0 { "$who${if m.more { "+" } else { "" }} " } else { "" }}${m.name}|")
+    }
+    out
+}
+
+test "mention: labels, lists and parts" {
+    assert said([("As Figs. 2 and 3a, Fig. 4(b), Table IV or Section 4.2.1 and Appendix B say; Figure", 0.0, 100.0), ("5 too.", 0.0, 112.0)]).mentioned() == "2|3a|4|IV|4.2.1|B|5|"
+    assert said([("By Theorem 2.1, Lemmas 3, 4 and 5-7 and Defini-", 0.0, 100.0), ("tion A.1. In §2,3. See Algorithm 1.", 0.0, 112.0)]).mentioned() == "theorem 2.1|lemma 3|lemma 4|lemma 5|lemma 7|definition A.1|2|3|1|"
+    // these say nothing
+    assert said([("figure out, 3D, Table 3 of [12], Section 10k5, [12, Theorem 3]. Tables 1 and I", 0.0, 100.0)]).mentioned() == "12|12|1|"
+}
+
+test "mention: citations by number and by label" {
+    assert said([("a [12], b [3, 7-9], c [HZRS16, ADG+16], d [H 7,8], e [H 4,§26], f [B-Em].", 0.0, 100.0)]).mentioned() == "12|3|7|9|HZRS16|ADG+16|H 7|H 8|H 4|B-Em|"
+    // intervals and indices
+    assert said([("x = [1, 2], y in [0, 1], a[3], [0.5, 1], [see 4], [x, y], cell[1, 1], cell[1, t(n)]", 0.0, 100.0)]).mentioned() == ""
+}
+
+test "mention: an equation in brackets, only where it is one" {
+    assert said([("By Eq. (12), (3.4) and Eqs. (3), (4) and (5). From (15) and (17).", 0.0, 100.0)]).mentioned() == "12|3.4|3|4|5|15|17|"
+    assert said([("(1) One, (2) two, f(3.1), 28.4 (3.2), in (2019), (a) or (0.5)", 0.0, 100.0)]).mentioned() == ""
+}
+
+test "mention: authors and years" {
+    assert said([("Smith and Jones (2019a) and (see Al-Rfou et al., 2019; Li, Wu, and Ma, 2018a,b, 2020)", 0.0, 100.0)]).mentioned() == "smith+jones 2019a|al-rfou+ 2019|li+wu+ma 2018a|li+wu+ma 2018b|li+wu+ma 2020|"
+    assert said([("Table 2 of Smith et al. (2019), since 2019, 12019 (2019)", 0.0, 100.0)]).mentioned() == "smith+ 2019|"
+}
+
+/// Makes the letters `a..b` small and high.
+priv fn Text.raise(mut t: Text, a: u64, b: u64) {
+    for i in a..b {
+        let x = t.letters[i].box
+        t.letters[i].box = [x[0], x[1], x[2], x[1] + 6.0]
+    }
+}
+
+test "mention: small numbers above the line, but not exponents" {
+    let t = said([("as shown.3,5-7 It is x2", 0.0, 100.0)])
+    // with the space after it
+    t.raise(9, 15)
+    t.raise(22, 23)
+    assert t.mentioned() == "3|5|7|"
+}

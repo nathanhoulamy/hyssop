@@ -1,0 +1,434 @@
+/// What is open in one tab: a document with its session, its drawn pages and what the mouse does there, and the talk with its
+/// engine, which runs apart. What the tabs share is in `window`.
+namespace reader
+
+/// How long a turn of the loop searches. With the answers that it takes, it fits in a frame.
+const SEARCHING_NS: u64 = 2_000_000
+/// Texts and notes asked for at once beside what is seen. The engine takes some 0.3 ms for each, so a page to be drawn does not
+/// wait long.
+const ASKED_AT_ONCE: u64 = 16
+/// The same while notes are listed: nobody turns pages then, and the engine has enough to do between two frames.
+const NOTES_AT_ONCE: u64 = 64
+/// How long a turn looks for the rows that match.
+const CHOOSING_NS: u64 = 4_000_000
+/// Points of the wheel with Cmd that make the pages some 2.7 times as large. A line of the wheel is 40.
+const POINTS_TO_ZOOM: f64 = 400.0
+
+/// Pages of which a tab that is not seen keeps something. More are seen at once only far zoomed out.
+const MOST_KEPT: u64 = 4
+
+struct Tab {
+    /// Never used again by another one.
+    id: u64 = 0
+    /// The real one, without links in it. A tab without a document has none, and is the start page.
+    path: str = ""
+    /// What it is called, and the folder if others are called the same.
+    name: str = ""
+    folder: str = ""
+    /// The engine has been asked for the pages.
+    begun: bool = false
+    lock: Lock = .Open
+    /// Later than those that have been seen before it.
+    shown: u64 = 0
+    session: Session = Session {}
+    sheets: Sheets = Sheets {}
+    /// What the engine could not draw.
+    lost: Set<Ask> = Set.new()
+    asked: Option<Ask> = .None
+    /// How long the last small picture of a page took to draw, and the last sharp one.
+    small_took: u64 = 0
+    sharp_took: u64 = 0
+    /// What has been asked for beside that: for a search, for the list of notes, or to read ahead.
+    asked_beside: Vec<Need> = []
+    /// The part of a page that the preview shows, once it is drawn.
+    figure: Option<Figure> = .None
+    mouse: Mouse = Mouse {}
+    /// The height of the text of a note while it is written in its card.
+    writing: Option<f32> = .None
+    /// Where to go once the pages are known.
+    bookmark: Option<Bookmark> = .None
+    /// Something that is seen has changed.
+    changed: bool = true
+    /// The changes are to be handed over to be saved.
+    to_save: bool = false
+    /// A copy of the document with its changes that is to be made, and where. One is made at a time.
+    to_copy: Option<(str, CopyKind)> = .None
+    copying: bool = false
+    /// The reader wants it closed. It goes once nothing is lost by it, and then the document `next` takes its place, if there
+    /// is one. `given_up` when its changes can be lost.
+    leaving: bool = false
+    next: str = ""
+    given_up: bool = false
+    /// The changes that a copy got instead of the document, when it was to close: with no others it can go.
+    copied: Option<Changes> = .None
+}
+
+/// The start page, which has the documents of this Mac looked for.
+fn Tab.blank() -> Tab {
+    let tab = Tab {}
+    tab.session.choose_from(.Documents)
+    tab
+}
+
+fn Tab.is_empty(tab: Tab) -> bool { tab.path.len == 0 }
+fn Tab.file_name(tab: Tab) -> str { std.path.file_name(tab.path) ?? tab.path.clone() }
+
+/// Has something done by the engine of this tab, or beside it.
+fn Tab.send(tab: Tab, work: std.sync.Channel<Work>, move errand: Errand) { let _ = work.try_send(Work.Errand { tab: tab.id, path: tab.path.clone(), errand: move errand }) }
+
+/// The drawing of a page, unless the engine has failed at it.
+fn Tab.drawing(tab: Tab, page: u64, size: PageSize) -> Option<Ask> {
+    let ask = Ask { what: reader.engine.DRAW, page, side: size.side, look: tab.sheets.look }
+    if tab.lost.contains(ask) { .None } else { .Some(ask) }
+}
+
+/// Of a page of which nothing is there: a small picture, if that is much quicker here. Where the content of the pages takes most of
+/// the time it is not, and would only keep the reader waiting for the text. Nor is it of use for a slide.
+fn Tab.first_drawing(tab: Tab, page: u64) -> Option<Ask> {
+    let view = tab.session.view
+    let sharp = tab.drawing(page, view.size(page))
+    let small = tab.drawing(page, view.preview_size(page))
+    if view.fitted || small is .None || tab.sharp_took > 0 && tab.small_took * 2 > tab.sharp_took { sharp } else { small }
+}
+
+/// What the engine should do next: what a command waits for, something of what is seen, all of that once it is sharp, something of
+/// what zooming out would show, what is seen in the size of now, its text and notes, and then what is around.
+fn Tab.next_request(tab: Tab) -> Option<Ask> {
+    let view = tab.session.view
+    if view.pages.len() == 0 || view.width < SMALLEST_SIDE { return .None }
+    if tab.session.pending is .Some(_) && !tab.session.has(tab.session.wanted) { return .Some(ask_for(tab.session.wanted)) }
+    if tab.figure_wanted() is .Some(draw) { return .Some(draw) }
+    let (first, end) = view.visible()
+    // nothing at all is worse than a page that is not sharp yet
+    for n in first..end { if !tab.sheets.has_any(n) { if tab.first_drawing(n) is .Some(draw) { return .Some(draw) } } }
+    for n in first..end { if !tab.sheets.has_large(n) && !tab.sheets.is_sharp(n, view.size(n)) { if tab.drawing(n, view.size(n)) is .Some(draw) { return .Some(draw) } } }
+    for n in pages_in_reach(view) { if !tab.sheets.has_any(n) { if tab.drawing(n, view.preview_size(n)) is .Some(draw) { return .Some(draw) } } }
+    let pages = pages_to_prepare(view)
+    for i in 0..pages.len() {
+        let size = view.size(pages[i])
+        if !tab.sheets.is_sharp(pages[i], size) { if tab.drawing(pages[i], size) is .Some(draw) { return .Some(draw) } }
+        // the pictures of all that is seen come before any text
+        let seen_is_drawn = i + 1 >= end - first
+        if seen_is_drawn {
+            for n in pages.view_of()[0..i + 1] { for need in [Need.Text { page: n }, Need.Notes { page: n }, Need.Links { page: n }] { if !tab.session.has(need) { return .Some(ask_for(need)) } } }
+            for n in pages_in_reach(view) { if !tab.sheets.has_small(n) { if tab.drawing(n, view.preview_size(n)) is .Some(draw) { return .Some(draw) } } }
+        }
+    }
+    .None
+}
+
+fn ask_for(need: Need) -> Ask {
+    match need {
+        .Text { page } | .Read { page } => Ask { what: reader.engine.TEXT, page }
+        .Links { page } => Ask { what: reader.engine.LINKS, page }
+        .Notes { page } => Ask { what: reader.engine.ANNOTATIONS, page }
+        .NotedPages => Ask { what: reader.engine.NOTED }
+        .Chapters => Ask { what: reader.engine.CHAPTERS }
+        .Labels => Ask { what: reader.engine.LABELS }
+    }
+}
+
+fn Tab.ask(mut tab: Tab, work: std.sync.Channel<Work>, ask: Ask) {
+    tab.asked = .Some(ask)
+    tab.send(work, Errand.Question { ask })
+}
+
+/// What a search and the list of notes need is asked for many at a time, beside the rest.
+fn Tab.ask_beside(mut tab: Tab, work: std.sync.Channel<Work>) {
+    let most = if tab.session.chooser.filling { NOTES_AT_ONCE } else { ASKED_AT_ONCE }
+    if tab.asked_beside.len() * 2 > most { return }
+    let texts: Vec<u64> = []
+    for need in tab.asked_beside { if need is .Text { page } { texts.push(page) } }
+    let needs = [Need.Text { page } for page in tab.session.finder.search.wanted_beside(texts, most - tab.asked_beside.len())]
+    if needs.len() == 0 { needs = tab.session.wanted_for_notes(tab.asked_beside, most - tab.asked_beside.len()) }
+    // when there is nothing better to do, the others are read ahead
+    if needs.len() == 0 && tab.asked is .None { needs = [Need.Text { page } for page in tab.session.guide.unread_beside(texts, most - tab.asked_beside.len())] }
+    for need in needs {
+        tab.asked_beside.push(need)
+        tab.send(work, Errand.Question { ask: ask_for(need) })
+    }
+}
+
+/// Has the changes saved, also in a tab that is not seen.
+fn Tab.send_changes(mut tab: Tab, work: std.sync.Channel<Work>) {
+    if !tab.to_save { return }
+    tab.to_save = false
+    tab.send(work, Errand.Save { changes: tab.session.notebook.changes.clone() })
+}
+
+/// Has a copy made. A save comes first: what it writes is no change any more.
+fn Tab.send_copy(mut tab: Tab, work: std.sync.Channel<Work>, home: str) needs { Printing } {
+    if tab.copying || tab.session.notebook.saving { return }
+    let (said, kind) = tab.to_copy.clone() ?? return
+    tab.to_copy = .None
+    let to = if kind == .Print { place_to_print() ?? {
+        tab.session.message = .Some("Not printed: the temporary folder is not available")
+        return
+    } } else { expanded(said, home) }
+    tab.copying = true
+    tab.send(work, Errand.Copy { changes: tab.session.notebook.changes.clone(), to, kind })
+}
+
+/// Whether a copy is being made, or is to be.
+fn Tab.copies(tab: Tab) -> bool { tab.copying || tab.to_copy is .Some(_) }
+
+/// Hands over what has to be done elsewhere for the tab that is seen. The first errand starts its engine.
+fn Tab.send_errands(mut tab: Tab, work: std.sync.Channel<Work>, lookups: std.sync.Channel<u64>) {
+    if tab.session.chooser.to_find {
+        tab.session.chooser.to_find = false
+        let _ = lookups.try_send(tab.id)
+    }
+    if tab.is_empty() { return }
+    if !tab.begun {
+        tab.begun = true
+        // unless there is something of it already
+        if tab.asked is .None && tab.session.view.pages.len() == 0 { tab.ask(work, Ask { what: reader.engine.PAGES }) }
+    }
+    if tab.asked is .None { if tab.next_request() is .Some(ask) { tab.ask(work, ask) } }
+    tab.ask_beside(work)
+}
+
+fn Tab.take_answer(mut tab: Tab, mut sh: ui.Window, move got: Got) needs { ui.WindowHost } {
+    let page = got.ask.page
+    let expected = tab.asked is .Some(ask) && ask == got.ask
+    if expected { tab.asked = .None }
+    tab.asked_beside.retain { (n: Need) -> bool => ask_for(n) != got.ask }
+    if got.ask.what == reader.engine.UNLOCK {
+        tab.take_lock(mut sh, got)
+        return
+    }
+    // what was asked for before the file became another one
+    if tab.lock != .Open { return }
+    if got.ask.what == reader.engine.TEXT {
+        tab.take_text(got, expected)
+        return
+    }
+    if got.ask.what != reader.engine.DRAW { tab.changed = true }
+    if got.ask.what == reader.engine.PAGES {
+        if got.b == reader.engine.LOCKED {
+            tab.lock = .Asks { wrong: false }
+            return
+        }
+        if !got.lost {
+            tab.session.open(page_sizes(got))
+            tab.session.notebook.refusal = Refusal.of(got.b % SEAL_STEP)
+            tab.session.notebook.seal = Seal.of(got.b)
+        }
+        if tab.session.view.pages.len() == 0 { tab.session.message = .Some(if Refusal.of(got.b % SEAL_STEP) == .Some(.Encrypted) { "Hyssop can't open this PDF because its encryption is not supported" } else { "This file could not be opened. It may be damaged or not a PDF" }) }
+    } else if got.ask.what == reader.engine.ANNOTATIONS {
+        tab.session.notebook.take(page, if got.lost { [] } else { annotations_of(got) ?? [] })
+        tab.session.resume()
+    } else if got.ask.what == reader.engine.NOTED {
+        tab.session.notebook.noted = .Some(if got.lost { [] } else { [p for p in noted_of(got) if p < tab.session.view.pages.len()] })
+        tab.session.resume()
+    } else if got.ask.what == reader.engine.LINKS {
+        tab.session.guide.links.insert(page, if got.lost { [] } else { links_of(got, tab.session.view.pages.len()) })
+        tab.session.resume()
+    } else if got.ask.what == reader.engine.CHAPTERS {
+        tab.session.chapters = .Some(chapters_of(got, tab.session.view.pages.len()))
+        tab.session.resume()
+    } else if got.ask.what == reader.engine.LABELS {
+        tab.session.labels = .Some(labels_of(got))
+        tab.session.resume()
+    } else if got.lost || got.a == 0 || got.b == 0 {
+        let _ = tab.lost.insert(got.ask)
+    } else {
+        let picture = Picture.of(got.a, got.b, HEAD, move got.bytes) ?? {
+            let _ = tab.lost.insert(got.ask)
+            return
+        }
+        tab.take_figure(mut sh, got.ask, picture)
+        let small = got.ask.side == tab.session.view.preview_size(page).side
+        if small { tab.small_took = got.took } else { tab.sharp_took = got.took }
+        // a page that is only in the preview is far from here
+        if !is_kept(tab.session.view, page, small) { return }
+        tab.sheets.add(mut sh, tab.session.view, Sheet { page, small, look: got.ask.look, picture: move picture })
+        let (first, end) = tab.session.view.visible()
+        tab.changed = tab.changed || page >= first && page < end
+    }
+}
+
+/// A text that was asked for beside the rest is not kept.
+fn Tab.take_text(mut tab: Tab, got: Got, keep: bool) {
+    let page = got.ask.page
+    let text = if got.lost { Text {} } else { text_of(got, tab.session.reordered.contains(page)) }
+    tab.session.finder.search.add(page, text)
+    tab.session.guide.read(page, text)
+    tab.session.list_notes_with(page, text)
+    if !keep { return }
+    tab.session.take_text(page, move text)
+    tab.session.resume()
+    tab.changed = true
+}
+
+fn Tab.finish_save(mut tab: Tab) {
+    for page in tab.session.notebook.pages_to_redraw() { tab.sheets.outdate(page) }
+    tab.session.notebook.forget_changes()
+    tab.session.message = .Some("Saved")
+    tab.changed = true
+}
+
+/// The save itself is an errand, which `run` sends.
+fn Tab.save(mut tab: Tab) {
+    // the one that goes on has all changes, as none can be made meanwhile
+    if tab.session.notebook.saving { return }
+    if !tab.session.notebook.unsaved() {
+        tab.session.message = .Some("No changes to save")
+    } else {
+        tab.session.notebook.saving = true
+        tab.to_save = true
+    }
+}
+
+/// Saves whatever that takes from the document, and nobody is asked about it again while it is open.
+fn Tab.save_anyway(mut tab: Tab) {
+    if tab.session.notebook.unsaved() { tab.session.notebook.seal = .None }
+    tab.save()
+}
+
+/// Has the document copied to another file, or for the printer, which needs no place. `run` sends the errand.
+fn Tab.copy_to(mut tab: Tab, move to: str, kind: CopyKind) {
+    if tab.is_empty() || kind == .Print && tab.session.view.pages.len() == 0 { tab.session.message = .Some(if kind == .Print { "No document to print" } else { "No document to save" }) } else { tab.to_copy = .Some((to, kind)) }
+}
+
+/// Goes on with a search for a moment. True if there is more to do at once.
+fn Tab.search_on(mut tab: Tab) -> bool {
+    let sought = tab.session.finder.goal is .Some(_)
+    let telling = sought || tab.session.finder.counting || tab.session.finder.origin is .Some(_)
+    let before = if telling { tab.session.finder.search.known().1 } else { 0 }
+    let more = tab.session.search_on(std.perf.now_ns() + SEARCHING_NS)
+    // only what is new: with a phrase in the field or its number in the bar this comes by in every turn of the loop
+    let arrived = sought && tab.session.finder.goal is .None
+    if arrived || telling && tab.session.finder.search.known().1 != before { tab.changed = true }
+    more
+}
+
+/// Goes on with the list to choose from for a moment, and works out what is seen of it, which is so many `rows`. True if there is more to do at once.
+fn Tab.choose_on(mut tab: Tab, rows: u64) -> bool {
+    if tab.session.chooser.listing is .None { return false }
+    tab.session.list_notes()
+    let (more, moved) = tab.session.chooser.advance(std.perf.now_ns() + CHOOSING_NS)
+    // the rows of before stay until all are looked at: it takes less than a frame, and would flicker
+    if more { return true }
+    // whoever has moved the choice, a key, the wheel or the pointer, need not say so
+    let rearranged = tab.session.chooser.arrange(rows)
+    tab.changed = tab.changed || moved || rearranged
+    false
+}
+
+/// Goes on where the reader stopped, once there are pages in a window.
+fn Tab.go_to_bookmark(mut tab: Tab) {
+    let bookmark = tab.bookmark ?? return
+    if tab.session.view.pages.len() == 0 || tab.session.view.width < SMALLEST_SIDE { return }
+    tab.bookmark = .None
+    let _ = tab.session.view.go_to(bookmark)
+    tab.changed = true
+}
+
+/// Where the reader is in it, or is to go if nothing of it was seen.
+fn Tab.place(tab: Tab) -> Option<Bookmark> {
+    if tab.session.view.pages.len() == 0 || tab.bookmark is .Some(_) { return tab.bookmark }
+    .Some(Bookmark { page: tab.session.view.page, y: tab.session.top_in_points().to_f64(), at: 0 })
+}
+
+/// Keeps where the reader is when the document is closed, unless nothing of it was seen.
+fn Tab.leave_bookmark(tab: Tab) needs { Defaults, std.sys.Clock } {
+    if tab.session.view.pages.len() == 0 || tab.bookmark is .Some(_) { return }
+    if tab.place() is .Some(place) { keep_bookmark(tab.path, Bookmark { at: std.sys.Clock.wall().ns.to_u64() / 1_000_000_000, ..place }) }
+}
+
+/// Lets go of what can be drawn again, but for what is to be there when this tab comes back.
+fn Tab.rest(mut tab: Tab, mut sh: ui.Window, kept: Kept) needs { ui.WindowHost } {
+    tab.drop_figure(mut sh)
+    let (first, end) = if kept == .Nothing { (0u64, 0u64) } else { tab.in_view() }
+    tab.sheets.rest(mut sh, first, std.num.min(end, first + MOST_KEPT), kept == .All)
+}
+
+/// Pages that can be seen, `first..end`, or none if they are not known yet.
+fn Tab.in_view(tab: Tab) -> (u64, u64) { if tab.session.view.pages.len() > 0 { tab.session.view.visible() } else { (0, 0) } }
+
+/// Whether its engine is drawing a page that is seen.
+fn Tab.awaits_what_is_seen(tab: Tab) -> bool {
+    let (first, end) = tab.in_view()
+    tab.asked is .Some(ask) && ask.what == reader.engine.DRAW && ask.page >= first && ask.page < end
+}
+
+/// Whether there is something of all that is to be seen, or there will never be. A small picture is nothing for a slide, as a whole
+/// room would see it get sharp.
+fn Tab.is_there(tab: Tab) -> bool {
+    let view = tab.session.view
+    // a window has to be drawn once to know how large it is
+    if tab.is_empty() || view.width < SMALLEST_SIDE { return true }
+    if view.pages.len() == 0 { return tab.session.message is .Some(_) || tab.lock != .Open }
+    let (first, end) = view.visible()
+    for n in first..end { if !(tab.sheets.is_there(n) && (!view.fitted || tab.sheets.has_large(n))) && tab.first_drawing(n) is .Some(_) { return false } }
+    true
+}
+
+/// Gives the pages their room and the gap between them, and says how many points further down they are by the room than they would
+/// have stayed.
+fn Tab.fit(mut tab: Tab, sh: ui.Window, area: ui.Rect, gap: f64) -> f32 needs { ui.WindowHost } {
+    if gap != tab.session.view.gap {
+        tab.session.view.part(gap)
+        tab.changed = true
+    }
+    let scale = if sh.window_display() is .Some(display) { display.scale.to_f64() } else { 2.0 }
+    let width = std.f64.floor(area.w.to_f64() * scale)
+    let height = std.f64.floor(area.h.to_f64() * scale)
+    let view = tab.session.view
+    if width == view.width && height == view.height && scale == view.scale { return 0.0 }
+    tab.changed = true
+    (tab.session.view.resize(width, height, scale, tab.session.view.zoom) / scale).to_f32()
+}
+
+/// Moves what is seen of it by so many points, as fingers or a wheel do.
+fn Tab.move_by(mut tab: Tab, way: Travel, precise: bool, mut wheel: Wheel) {
+    if wheel.zooms {
+        tab.pinch(std.f64.exp(0.0 - (way.across + way.down) / POINTS_TO_ZOOM) - 1.0)
+        return
+    }
+    let by = way.times(tab.session.view.scale)
+    let speed = wheel.speed.times(tab.session.view.scale)
+    match wheel.stage {
+        .Fingers => tab.session.view.follow(by.across, by.down)
+        .Fading => { wheel.spent = !tab.session.view.coast(by.across, by.down, speed.across, speed.down) }
+        .Still => {
+            tab.session.view.pan(by.across)
+            // the notches of a wheel are far apart, and add up to one movement
+            if !precise { tab.session.view.left += by.down } else if by.down != 0.0 { tab.session.view.scroll(by.down) }
+        }
+    }
+}
+
+test "tab: a page is drawn small first, unless that takes nearly as long, and then sharp before the pages around it" {
+    let tab = Tab { session: reading() }
+    let view = tab.session.view
+    let (small, sharp) = (tab.drawing(0, view.preview_size(0)), tab.drawing(0, view.size(0)))
+    assert small != sharp && tab.next_request() == small
+    tab.sheets.all.push(Sheet { small: true, ..blank_sheet(0, 1) })
+    assert tab.next_request() == sharp
+    tab.sheets.all = []
+    tab.small_took = 30
+    tab.sharp_took = 35
+    assert tab.next_request() == sharp
+    // the engine has failed at the small one
+    tab.sharp_took = 100
+    if small is .Some(ask) { let _ = tab.lost.insert(ask) }
+    assert tab.next_request() == sharp
+}
+
+test "tab: a search asks for a picture when it has something new to tell, and not without end" {
+    let tab = Tab { session: reading() }
+    tab.session.open(tab.session.view.pages.clone())
+    tab.session.finder.search.add(0, tab.session.texts.get_view(0) ?? Text {})
+    tab.session.begin_search(true)
+    tab.session.type_search("is")
+    // the first match, and then the number of them with each page that is read
+    for page in 0..2 {
+        if page > 0 { tab.session.finder.search.add(page, tab.session.texts.get_view(page) ?? Text {}) }
+        while tab.search_on() {}
+        assert tab.changed && tab.session.finder.goal is .None && tab.session.finder.search.known().1 == page + 1
+        tab.changed = false
+        assert !tab.search_on() && !tab.changed
+    }
+}

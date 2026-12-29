@@ -1,0 +1,258 @@
+/// The reader's own file of keys: where it is, whether it has changed, so that open windows follow it, and what its lines say,
+/// in the notation of Vim.
+namespace reader
+
+/// The system tells when the file changes, so that open windows follow it. One on a disk of another machine may tell nothing, and is looked
+/// at so often.
+const KEYS_LOOKED_AT_NS: u64 = 10_000_000_000
+
+/// Bytes of the file of the reader's own keys: some twenty times the default bindings.
+const MOST_KEYS_FILE: u64 = 32768
+
+fn keys_path() -> Option<str> needs { std.sys.Env } {
+    // one that is not absolute counts as none, by the rules of XDG
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(folder) { if folder.starts_with("/") { return .Some(std.path.join(folder, "hyssop/keys")) } }
+    let home = std.sys.Env.var("HOME") ?? return .None
+    .Some(std.path.join(home, ".config/hyssop/keys"))
+}
+
+/// What a new file of keys says.
+const FIRST_KEYS: str = """
+# Your own keys for Hyssop, one per line. Changes apply when you save this file.
+#     map <Space> page-down
+#     unmap s
+# To list all keys and actions, run: hyssop keys
+# To find mistakes in this file, run: hyssop check
+
+"""
+
+/// The reader's own file of keys, which is made if there is none.
+fn keys_file() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let path = keys_path() ?? fail NotFound {}
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.Fs.write(path, std.bytes.of_str(FIRST_KEYS))?
+    }
+    path
+}
+
+/// The bindings with those of the reader's own file, and what is wrong with it.
+fn read_bindings() -> (Vec<Binding>, Option<str>) needs { std.sys.Env, std.sys.Fs } {
+    let path = keys_path() ?? return (default_bindings(), .None)
+    let file = try { std.sys.Fs.read_regular_bounded(path, MOST_KEYS_FILE)?.to_str()? } catch {
+        std.sys.IoError { kind, .. } => return (default_bindings(), if kind is .NotFound { .None } else { .Some("$path could not be read. It must be a text file of up to ${MOST_KEYS_FILE / 1024} KB") })
+        std.Malformed { .. } => return (default_bindings(), .Some("$path is not a UTF-8 text file"))
+    }
+    let (bindings, wrong) = bindings_with(file)
+    if wrong.len() == 0 { return (bindings, .None) }
+    let others = if wrong.len() > 1 { " (and ${wrong.len() - 1} more)" } else { "" }
+    (bindings, .Some("$path, line ${wrong[0].number}: ${wrong[0].why}$others"))
+}
+
+/// How a file is now: another text if it was written, or is another file. A link counts as what it leads to.
+fn state_of(path: str) -> str needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(std.path.resolve(path) ?? return "") ?? return ""
+    "${stat.len} ${stat.modified} ${stat.inode}"
+}
+
+/// What the file was like when it was last looked at.
+struct KeysWatch { seen: str = "", looked: u64 = 0 }
+
+/// True if the file has changed since the last time it was looked at, which is now if the system has `told` of something. What it is like at first is known to the window already.
+fn KeysWatch.has_changed(mut k: KeysWatch, now: u64, told: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !told && k.looked > 0 && now - k.looked < KEYS_LOOKED_AT_NS { return false }
+    let first = k.looked == 0
+    k.looked = now
+    let seen = state_of(keys_path() ?? return false)
+    if seen == k.seen { return false }
+    k.seen = seen
+    !first
+}
+
+/// Bytes. A line that says something is far shorter.
+const MOST_LINE: u64 = 200
+
+struct WrongLine { number: u64, why: str }
+
+/// Why a line cannot be obeyed.
+struct BadLine { why: str }
+
+/// Keys that have a name instead of a letter, or whose letter means something else in the file.
+fn named_keys() -> Vec<(str, u32)> {
+    let all: Vec<(str, u32)> = [("Esc", ESCAPE), ("Tab", '\t'), ("Space", ' '), ("lt", '<'), ("Up", UP_KEY), ("Down", DOWN_KEY), ("Left", LEFT_KEY), ("Right", RIGHT_KEY), ("PageUp", PAGE_UP_KEY), ("PageDown", PAGE_DOWN_KEY)]
+    for n in 1..=12 { all.push(("F$n", FUNCTION_KEYS + n.to_u32())) }
+    all
+}
+
+/// The code of what stands between `<` and `>`, in small letters or not.
+fn key_named(name: str) -> Option<u32> {
+    let small = std.text.ascii_lower_str(name)
+    for (known, code) in named_keys() { if std.text.ascii_lower_str(known) == small { return .Some(code) } }
+    if small.len() != 3 || !small.starts_with("c-") || small.byte(2) <= '@' { return .None }
+    let code = control(small.byte(2).to_u32())
+    if code == 0 { .None } else { .Some(code) }
+}
+
+fn keys_of(said: str) -> Vec<u32> fails { BadLine } {
+    let keys: Vec<u32> = []
+    let at: u64 = 0
+    while at < said.len() {
+        if said.byte(at) != '<' {
+            let c = std.text.decode_char(said, at)
+            keys.push(c.c.to_u64().to_u32())
+            at += c.len
+            continue
+        }
+        let end = said.find_from(">", at) ?? fail BadLine { why: "`<` without `>`. For the < key, write <lt>" }
+        let name = said[at + 1..end].clone()
+        keys.push(key_named(name) ?? fail BadLine { why: "unknown key <$name>" })
+        at = end + 1
+    }
+    keys
+}
+
+/// How the file writes one key.
+fn notation_of(code: u32) -> str {
+    for (known, named) in named_keys() { if named == code { return "<$known>" } }
+    let letter = string_of([if code < ' ' { code + '@' } else { code }])
+    if code < ' ' { "<C-${std.text.ascii_lower_str(letter)}>" } else { letter }
+}
+
+/// Whether two bindings cannot be there together: when the keys of one begin those of the other, the longer one would never be
+/// reached. Objects have their own places, so there it matters only if the keys are the same.
+fn Binding.excludes(a: Binding, b: Binding) -> bool {
+    if a.keys == b.keys { return true }
+    (a.action is .Object { .. }) == (b.action is .Object { .. }) && (starts_with(a.keys.view_of(), b.keys.view_of()) || starts_with(b.keys.view_of(), a.keys.view_of()))
+}
+
+/// Changes the bindings as a line says. A new one takes the place of those that it cannot be there with.
+fn obey_line(mut bindings: Vec<Binding>, line: str) fails { BadLine } {
+    if line.len() > MOST_LINE { fail BadLine { why: "longer than $MOST_LINE bytes" } }
+    let words = std.text.split_whitespace(line)
+    // the second word is a key, which can be `#`
+    for k in 0..words.len() {
+        if k != 1 && words[k].starts_with("#") {
+            words.truncate(k)
+            break
+        }
+    }
+    if words.len() == 0 { return }
+    if words[0] == "map" && words.len() == 3 {
+        let keys = keys_of(words[1])?
+        if digit(keys[0]) && keys[0] != '0' { fail BadLine { why: "a shortcut can't start with a digit other than 0, because numbers repeat a key" } }
+        let new = Binding { keys, action: action_named(words[2]) ?? fail BadLine { why: "unknown action ${words[2]}${if nearest(words[2], action_names()) is .Some(meant) { ". Did you mean $meant?" } else { "" }}" } }
+        bindings.retain { (old: Binding) -> bool => !old.excludes(new) }
+        bindings.push(new)
+    } else if words[0] == "unmap" && words.len() == 2 {
+        let keys = keys_of(words[1])?
+        let before = bindings.len()
+        bindings.retain { (old: Binding) -> bool => old.keys != keys }
+        if bindings.len() == before { fail BadLine { why: "${words[1]} has no action to remove" } }
+    } else { fail BadLine { why: "expected `map KEYS ACTION` or `unmap KEYS`" } }
+}
+
+/// The default bindings with the changes of the file, and the lines that were left out.
+fn bindings_with(file: str) -> (Vec<Binding>, Vec<WrongLine>) {
+    let bindings = default_bindings()
+    let wrong: Vec<WrongLine> = []
+    let number: u64 = 0
+    for line in file.lines() {
+        number += 1
+        try { obey_line(mut bindings, line)? } catch { BadLine { why } => wrong.push(WrongLine { number, why }) }
+    }
+    (bindings, wrong)
+}
+
+/// Bindings as lines of the file.
+fn lines_of(bindings: Vec<Binding>) -> str {
+    let out = ""
+    for b in bindings { out.push("map ${std.text.join([notation_of(code) for code in b.keys], "")} ${b.action.name()}\n") }
+    out.push("# Actions with only a Cmd shortcut: ${std.text.join([action.name() for action in actions_without_keys()], " ")}\n")
+    out
+}
+
+/// What a file makes of some keys, as the names of the actions.
+priv fn done_with(file: str, keys: [u32]) -> str {
+    let m = Keymap { bindings: bindings_with(file).0 }
+    let done: Vec<str> = []
+    for key in keys { if m.press(key, false) is .Some(command) { done.push(command.action.name()) } }
+    std.text.join(done, " ")
+}
+
+test "keyfile: every binding has a name of its own, and what is printed can be read again" {
+    let all = default_bindings()
+    for a in all {
+        assert a.action.name().len() > 0
+        for b in all { assert (a.action == b.action) == (a.action.name() == b.action.name()) }
+    }
+    // each of them can be reached
+    for i in 0..all.len() { for k in 0..i { assert !all[i].excludes(all[k]) } }
+    let (again, wrong) = bindings_with(lines_of(all))
+    assert wrong.len() == 0 && lines_of(again) == lines_of(all)
+}
+
+test "keyfile: a key of the file takes the place of the default ones, and `unmap` leaves none" {
+    let file = "# mine\n\n  map <C-F> half-page-down # as I am used to\nmap gt next-match\nunmap s\nmap # undo\nmap <F8> redo\r\nmap <lt><Space> cancel"
+    assert done_with(file, [6, 'g', 't', 'g', 'g', 's', '#', FUNCTION_KEYS + 8, '<', ' ']) == "half-page-down next-match first-page undo redo cancel"
+    assert bindings_with(file).1.len() == 0
+    // what begins like another takes its place, whichever is longer
+    assert done_with("map g undo", ['g', 'g']) == "undo undo"
+    assert done_with("map ux redo", ['u', 'x', 'u', 'u']) == "redo"
+    // an object with the first letter `i` stays when `i` moves, but `i` comes first
+    assert done_with("map i up", ['i', 'y', 'i', 'w']) == "up up next-word"
+    assert done_with("map x copy", ['x', 'i', 'w', 'x', 'x']) == "inside-word copy-lines"
+    // `a` is free for the objects once the note has another key
+    let m = Keymap { bindings: bindings_with("unmap a\nmap A add-note").0 }
+    assert m.press('a', true) is .None && m.press('s', true) is .Some(command) && command.action.name() == "around-sentence"
+}
+
+test "keyfile: a wrong line is left out, and it is told why" {
+    let (bindings, wrong) = bindings_with("map gt next-mach\nmap <C-f half-page-down\nmap <Foo> undo\nmap 2 undo\nmap x\nunmap Z\nbind x undo\n#${"x".repeat(300)}\nmap x undo")
+    assert [w.number for w in wrong] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert wrong[0].why == "unknown action next-mach. Did you mean next-match?" && wrong[2].why == "unknown key <Foo>"
+    assert bindings.len() == default_bindings().len() + 1
+}
+
+test "keyfile: a file that changes, comes or goes is seen once" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/mine")])?) } {
+        let k = KeysWatch {}
+        assert !k.has_changed(1, false) && !k.has_changed(KEYS_LOOKED_AT_NS * 2, false)
+        std.sys.Fs.make_dir_all("/mine/hyssop")?
+        std.sys.Fs.write("/mine/hyssop/keys", std.bytes.of_str("map x undo"))?
+        assert !k.has_changed(KEYS_LOOKED_AT_NS * 2 + 1, false) && k.has_changed(KEYS_LOOKED_AT_NS * 2 + 2, true) && !k.has_changed(KEYS_LOOKED_AT_NS * 6, false)
+        std.sys.Fs.remove("/mine/hyssop/keys")?
+        assert k.has_changed(KEYS_LOOKED_AT_NS * 8, false)
+    }
+}
+
+/// Whether Space selects by the reader's own file, and what is told about it.
+priv fn told_about(file: [u8]) -> (str, str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/mine/hyssop")?
+    std.sys.Fs.write("/mine/hyssop/keys", file.to_vec())?
+    let (bindings, complaint) = read_bindings()
+    let map = Keymap { bindings }
+    let selects = map.press(' ', false) is .Some(command) && command.action is .Select { .. }
+    (if selects { "selects" } else { "" }, complaint ?? "")
+}
+
+test "keyfile: the reader's own keys are read, and a wrong file stops nothing" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/mine"), ("HOME", "/home")])?) } {
+        assert read_bindings().1 is .None
+        assert told_about(b"map <Space> select-letters")? == ("selects", "")
+        assert told_about(b"map x y\nmap <Space> select-letters\nmap")? == ("selects", "/mine/hyssop/keys, line 1: unknown action y (and 1 more)")
+        assert told_about(b"map <Space> select-letters \xff")? == ("", "/mine/hyssop/keys is not a UTF-8 text file")
+        let large: Vec<u8> = Vec.filled<u8>(MOST_KEYS_FILE + 1, 10)
+        assert told_about(large.view_of())?.1 == "/mine/hyssop/keys could not be read. It must be a text file of up to 32 KB"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_CONFIG_HOME", "mine"), ("HOME", "/home")])?) } { assert keys_path() == .Some("/home/.config/hyssop/keys") }
+}
+
+test "keyfile: a file of keys is made once, says nothing by itself, and is never written over" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/mine")])?) } {
+        assert keys_file()? == "/mine/hyssop/keys"
+        let (bindings, complaint) = read_bindings()
+        assert complaint is .None && lines_of(bindings) == lines_of(default_bindings())
+        std.sys.Fs.write("/mine/hyssop/keys", std.bytes.of_str("map x undo"))?
+        assert keys_file()? == "/mine/hyssop/keys" && std.sys.Fs.read_text("/mine/hyssop/keys")? == "map x undo"
+    }
+}

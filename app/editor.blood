@@ -1,0 +1,59 @@
+/// Writing a note in its card. The text view is one of the system; it follows the draft of the session, and the draft its text. The field
+/// for a password comes from there too, and is used by `password`.
+namespace reader
+
+shareable extern service Editor {
+    fn begin(text: [u8], rgb: u32, dark: bool, width: f64) = "shell_note_begin";
+    fn height() -> f64 = "shell_note_height";
+    fn place(x: f64, y: f64, width: f64, height: f64) = "shell_note_place";
+    fn changed() -> bool = "shell_note_changed";
+    fn text(mut out: [u8]) -> u64 = "shell_note_text";
+    fn finished() -> bool = "shell_note_finished";
+    fn end() = "shell_note_end";
+    fn ask_password(said: [u8]) = "shell_password_begin";
+    fn place_password(x: f64, y: f64, width: f64, height: f64, rgb: u32, dim: u32, dark: bool) = "shell_password_place";
+    fn password_key() -> u32 = "shell_password_key";
+    fn password(mut out: [u8]) -> u64 = "shell_password_take";
+    fn end_password() = "shell_password_end";
+}
+
+/// Points of the text while it is written: from two lines to where it begins to scroll.
+const LEAST_WRITING: f32 = 34.0
+const MOST_WRITING: f32 = 240.0
+
+fn text_written() -> str needs { Editor } {
+    let out: Vec<u8> = []
+    out = Vec.filled<u8>(Editor.text(mut out), 0)
+    let _ = Editor.text(mut out)
+    (try out.view_of().to_str()).ok() ?? ""
+}
+
+/// Opens and closes the text view with the draft, and takes what has been written.
+fn Tab.take_writing(mut tab: Tab, ink: u32, dark: bool) needs { Editor } {
+    if tab.session.notebook.draft is .Some(d) {
+        if tab.writing is .None {
+            Editor.begin(std.bytes.of_str(d.annotation.contents), ink, dark, (CARD_WIDTH - INSET * 2.0).to_f64())
+        } else if Editor.changed() {
+            tab.session.write_note(text_written())
+            tab.changed = true
+        }
+        let height = std.f32.clamp(std.f32.ceil(Editor.height().to_f32()), LEAST_WRITING, MOST_WRITING)
+        if tab.writing != .Some(height) {
+            tab.writing = .Some(height)
+            tab.changed = true
+        }
+        if Editor.finished() { tab.session.accept_note() }
+    }
+    if tab.session.notebook.draft is .None && tab.writing is .Some(_) {
+        Editor.end()
+        tab.writing = .None
+        tab.changed = true
+    }
+}
+
+/// Over the place that the card has for it now.
+fn Tab.place_writing(tab: Tab, w: ui.Scene<Msg>) needs { Editor } {
+    if tab.writing is .None { return }
+    let r = w.rect_of(root().child("reading").child("panel").child("writing")) ?? return
+    Editor.place(r.x.to_f64(), r.y.to_f64(), r.w.to_f64(), r.h.to_f64())
+}

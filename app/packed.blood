@@ -1,0 +1,304 @@
+/// The pixels of a drawn page in fewer bytes, as most of a page is paper: of that only its length is said, and what is not paper takes
+/// one byte for each pixel where there are few colours. The engine packs, in bands of so many rows as it draws, and the window
+/// unpacks what it shows. Whatever is wrong in there comes out as paper.
+///
+/// A band is its length and that of its table of colours as u32, the table, and its rows. The first colour is that of the paper. Each row
+/// is parts until it is full: how much paper as u16, how many pixels as u16, and these, each as its place in the table or, if that has only
+/// the paper, as it is.
+namespace reader
+
+/// Rows of a band.
+const BAND_ROWS: u64 = sg.BAND
+/// How many bands so many rows take.
+fn bands_in(rows: u64) -> u64 { (rows + BAND_ROWS - 1) / BAND_ROWS }
+
+/// Before the first band: 1 if the page is covered.
+const PACKED_HEAD: u64 = 4
+const MOST_COLOURS: u64 = 256
+/// Less paper than this between two pixels is not worth a part of its own.
+const SHORTEST_PAPER: u64 = 8
+
+/// Bytes that a page may take: each pixel as it is, with parts as short as they get and a table for each band.
+fn most_packed(width: u64, height: u64) -> u64 { PACKED_HEAD + width * height * 5 + height * 4 + (height / BAND_ROWS + 1) * (8 + MOST_COLOURS * 4) }
+
+/// Pixels from one that is looked at to the next.
+const SAMPLED: u64 = 997
+
+/// Whether most of a page is a picture, as in a scanned book. It hides what lies under it.
+fn is_covered(bands: Vec<Vec<u32>>) -> bool {
+    let (solid, all): (u64, u64) = (0, 0)
+    for band in bands {
+        let at: u64 = 0
+        while at < band.len() {
+            all += 1
+            if band[at] >> 24 == 255 { solid += 1 }
+            at += SAMPLED
+        }
+    }
+    solid * 2 > all
+}
+
+/// A drawn page as it comes from the engine: the bands one after the other, and where each begins.
+struct Picture { width: u64 = 0, height: u64 = 0, covered: bool = false, bytes: std.bytes.Bytes = std.bytes.Bytes.new(), bands: Vec<u64> = [] }
+
+/// The picture that begins at `at` in these bytes and ends with them. None if it has not as many bands as it is high, or if the length
+/// of one or of its table is wrong. What is in the rows is looked at when they are unpacked.
+fn Picture.of(width: u64, height: u64, at: u64, move bytes: std.bytes.Bytes) -> Option<Picture> {
+    let all = bytes.view_of()
+    let bands: Vec<u64> = []
+    if at + PACKED_HEAD > all.len { return .None }
+    let covered = std.bytes.load_u32_le(all, at) == 1
+    let next = at + PACKED_HEAD
+    for _i in 0..bands_in(height) {
+        if next + 8 > all.len { return .None }
+        let end = next + 4 + std.bytes.load_u32_le(all, next).to_u64()
+        let colours = std.bytes.load_u32_le(all, next + 4).to_u64()
+        if end > all.len || colours == 0 || colours > MOST_COLOURS || next + 8 + colours * 4 > end { return .None }
+        bands.push(next)
+        next = end
+    }
+    if next != all.len { return .None }
+    .Some(Picture { width, height, covered, bytes: move bytes, bands })
+}
+
+/// Columns of some rows of a picture, from `left` on.
+struct Cutout { left: u64, width: u64, height: u64, pixels: std.bytes.Bytes }
+
+/// The rows of `count` bands. If `cropped`, only the columns that have more than clear paper, and none if there are none.
+fn Picture.unpack(p: Picture, first: u64, count: u64, cropped: bool) -> Option<Cutout> {
+    let rows = std.num.min((first + count) * BAND_ROWS, p.height) - first * BAND_ROWS
+    let (left, right): (u64, u64) = if cropped { (p.width, 0) } else { (0, p.width) }
+    if cropped { for i in first..first + count {
+        let (from, to) = p.columns(i)
+        left = std.num.min(left, from)
+        right = std.num.max(right, to)
+    } }
+    if left >= right { return .None }
+    let width = right - left
+    let out = std.bytes.Bytes.zeroed(width * rows * 4)
+    for i in 0..count { p.unpack_band(first + i, left, width, i * BAND_ROWS * width * 4, mut out) }
+    .Some(Cutout { left, width, height: rows, pixels: move out })
+}
+
+/// Where a band lies in the bytes: its table, its rows, and their end.
+priv fn Picture.band(p: Picture, i: u64) -> (u64, u64, u64) {
+    let all = p.bytes.view_of()
+    let at = p.bands[i]
+    (at + 8, at + 8 + std.bytes.load_u32_le(all, at + 4).to_u64() * 4, at + 4 + std.bytes.load_u32_le(all, at).to_u64())
+}
+
+priv fn load_u16(bytes: [u8], at: u64) -> u64 { bytes[at].to_u64() | bytes[at + 1].to_u64() << 8 }
+
+/// The columns of a band that have more than clear paper, with one beside them on each side, as the pixels of a stretched picture run
+/// into each other.
+priv fn Picture.columns(p: Picture, i: u64) -> (u64, u64) {
+    let all = p.bytes.view_of()
+    let (table, at, end) = p.band(i)
+    if std.bytes.load_u32_le(all, table) >> 24 != 0 { return (0, p.width) }
+    let size: u64 = if at - table > 4 { 1 } else { 4 }
+    let (left, right, x): (u64, u64, u64) = (p.width, 0, 0)
+    while at + 4 <= end {
+        let (paper, count) = (load_u16(all, at), load_u16(all, at + 2))
+        x += paper
+        if count > 0 {
+            left = std.num.min(left, x)
+            right = std.num.max(right, x + count)
+        }
+        x += count
+        if x >= p.width { x = 0 }
+        at += 4 + count * size
+    }
+    (left.saturating_sub(1), std.num.min(right + 1, p.width))
+}
+
+/// Writes `width` columns of a band from `left` on to `top` in `out`, which is all clear there.
+priv fn Picture.unpack_band(p: Picture, i: u64, left: u64, width: u64, top: u64, mut out: std.bytes.Bytes) {
+    let all = p.bytes.view_of()
+    let (table, at, end) = p.band(i)
+    let tabled = at - table > 4
+    let paper = std.bytes.load_u32_le(all, table)
+    let colours: [u32; 256] = [paper; 256]
+    for k in 0..(at - table) / 4 { colours[k] = std.bytes.load_u32_le(all, table + k * 4) }
+    let bottom = std.num.min(top + BAND_ROWS * width * 4, out.len())
+    if paper != 0 {
+        // twice as much each time
+        out.put_u32_le(top, paper)
+        let done: u64 = 4
+        while top + done < bottom {
+            let more = std.num.min(done, bottom - top - done)
+            out.copy_within(top + done, top, more)
+            done += more
+        }
+    }
+    let (row, x): (u64, u64) = (top, 0)
+    while at + 4 <= end && row < bottom {
+        x += load_u16(all, at)
+        let count = load_u16(all, at + 2)
+        at += 4
+        if x + count > p.width || at + count * (if tabled { 1 } else { 4 }) > end { return }
+        if count > 0 && x >= left && x + count <= left + width {
+            let to = row + (x - left) * 4
+            if tabled { for k in 0..count { out.put_u32_le(to + k * 4, colours[all[at + k].to_u64()]) } } else { out.copy_from_slice(to, all, at, count * 4) }
+        }
+        at += count * (if tabled { 1 } else { 4 })
+        x += count
+        if x == p.width {
+            x = 0
+            row += width * 4
+        }
+    }
+}
+
+/// The colours of a band so far. `slots` finds the place of one, less one.
+struct Table { colours: Vec<u32> = [], slots: [u16; 1024] = [0; 1024] }
+
+/// The place of a colour, which is added if it is new. None if there is no room.
+@overflow(wrap)
+fn Table.place(mut t: Table, colour: u32) -> Option<u8> {
+    let slot = ((colour * 2654435769) >> 22).to_u64()
+    while t.slots[slot] > 0 {
+        let at = (t.slots[slot] - 1).to_u64()
+        if t.colours[at] == colour { return .Some(at.to_u8()) }
+        slot = (slot + 1) % 1024
+    }
+    if t.colours.len() == MOST_COLOURS { return .None }
+    t.colours.push(colour)
+    t.slots[slot] = t.colours.len().to_u16()
+    .Some((t.colours.len() - 1).to_u8())
+}
+
+/// Where the paper that begins at `at` ends.
+priv fn end_of_paper(row: [u32], at: u64, paper: u32) -> u64 {
+    let lane = std.simd.u32x8.splat(paper)
+    let i = at
+    while i + 8 <= row.len && (std.simd.u32x8.load_slice(row, i) == lane).bitmask() == 255 { i += 8 }
+    while i < row.len && row[i] == paper { i += 1 }
+    i
+}
+
+/// The parts of a row. False if it has too many colours for the table, if there is one.
+priv fn pack_row(row: [u32], paper: u32, tabled: bool, mut table: Table, mut out: std.bytes.Bytes) -> bool {
+    let at: u64 = 0
+    // most pixels are as the one before
+    let (last, place) = (paper, 0u8)
+    while at < row.len {
+        let from = end_of_paper(row, at, paper)
+        let head = out.len()
+        out.push_u16_le((from - at).to_u16())
+        out.push_u16_le(0)
+        at = from
+        // up to the next paper that is long enough, which is taken back
+        let blank: u64 = 0
+        while at < row.len && blank < SHORTEST_PAPER {
+            let c = row[at]
+            blank = if c == paper { blank + 1 } else { 0 }
+            if tabled {
+                if c != last {
+                    place = table.place(c) ?? return false
+                    last = c
+                }
+                out.push_byte(place)
+            } else { out.push_u32_le(c) }
+            at += 1
+        }
+        at -= blank
+        out.truncate(out.len() - blank * (if tabled { 1 } else { 4 }))
+        out.put_u16_le(head + 2, (at - from).to_u16())
+    }
+    true
+}
+
+/// A band of rows of this width.
+fn pack_band(px: [u32], width: u64) -> std.bytes.Bytes {
+    let paper = px[0]
+    let table = Table {}
+    let _ = table.place(paper)
+    let rows = std.bytes.Bytes.with_capacity(px.len / 2)
+    let tabled = pack_rows(px, width, true, mut table, mut rows)
+    if !tabled {
+        table.colours.truncate(1)
+        rows.clear()
+        let _ = pack_rows(px, width, false, mut table, mut rows)
+    }
+    let out = std.bytes.Bytes.with_capacity(8 + table.colours.len() * 4 + rows.len())
+    out.push_u32_le((4 + table.colours.len() * 4 + rows.len()).to_u32())
+    out.push_u32_le(table.colours.len().to_u32())
+    for c in table.colours { out.push_u32_le(c) }
+    out.push_bytes(rows.view_of())
+    out
+}
+
+priv fn pack_rows(px: [u32], width: u64, tabled: bool, mut table: Table, mut out: std.bytes.Bytes) -> bool {
+    for y in 0..px.len / width { if !pack_row(px[y * width..(y + 1) * width], table.colours[0], tabled, mut table, mut out) { return false } }
+    true
+}
+
+/// A drawn page, packed.
+fn pack_page(px: Vec<Vec<u32>>, width: u64) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    let bands = std.tasks.par_map(px) { band => pack_band(band, width) }
+    let size: u64 = PACKED_HEAD
+    for band in bands { size += band.len() }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_u32_le(if is_covered(px) { 1 } else { 0 })
+    for band in bands { out.push_bytes(band.view_of()) }
+    out
+}
+
+/// A picture of these pixels.
+priv fn picture_of(px: [u32], width: u64) -> Picture needs { std.tasks.Tasks } {
+    let bands: Vec<Vec<u32>> = []
+    let at: u64 = 0
+    while at < px.len {
+        let end = std.num.min(at + BAND_ROWS * width, px.len)
+        bands.push(px[at..end].to_vec())
+        at = end
+    }
+    Picture.of(width, px.len / width, 0, pack_page(bands, width)) ?? Picture {}
+}
+
+priv fn pixel_of(bytes: std.bytes.Bytes, i: u64) -> u32 { std.bytes.load_u32_le(bytes.view_of(), i * 4) }
+
+test "packed: a page comes out as it went in, with few colours, with many, and with a paper of its own" {
+    provide { std.tasks.PoolTasks } {
+        let (width, height): (u64, u64) = (90, 70)
+        for kind in 0..4u64 {
+            let px: Vec<u32> = Vec.filled(width * height, if kind == 3 { 0xff336699 } else { 0 })
+            for y in 0..height { for x in 0..width {
+                let n = (y * 7919 + x * 104729) % 1009
+                if kind > 0 && (x > 20 && x < 70 && n % 3 == 0 || kind == 2) { px[y * width + x] = ((if kind == 1 { n % 200 } else { n }) * 65793 + 0x77000001).to_u32() }
+            } }
+            let p = picture_of(px, width)
+            assert p.height == height && p.bands.len() == 3 && p.covered == (kind == 3)
+            let all = p.unpack(0, 3, false) ?? Cutout { left: 1, width: 0, height: 0, pixels: std.bytes.Bytes.new() }
+            assert (all.left, all.width, all.height) == (0, width, height)
+            for i in 0..px.len() { assert pixel_of(all.pixels, i) == px[i] }
+            // of the last two bands, only what has something on it
+            if p.unpack(1, 2, true) is .Some(part) {
+                assert kind > 0 && part.height == height - BAND_ROWS && (kind != 1 || part.left == 20 && part.width == 51)
+                for y in 0..part.height { for x in 0..part.width { assert pixel_of(part.pixels, y * part.width + x) == px[(y + BAND_ROWS) * width + part.left + x] } }
+            } else { assert kind == 0 }
+        }
+    }
+}
+
+test "packed: whatever the engine says, it is refused or comes out as paper" {
+    provide { std.tasks.PoolTasks } {
+        let px: Vec<u32> = [((i % 13) / 9 * (i % 50) * 0x01010101).to_u32() for i in 0..40u64 * 40]
+        let good = picture_of(px, 40).bytes
+        for cut in [0u64, 3, 4, 11, 12, good.len() - 1] { assert Picture.of(40, 40, 0, std.bytes.Bytes.from_vec(good.view_of()[0..cut].to_vec())) is .None }
+        assert Picture.of(40, 72, 0, good.clone()) is .None && Picture.of(40, 32, 0, good.clone()) is .None && Picture.of(40, 40, 0, good.clone()) is .Some(_)
+        for at in 0..good.len() { for value in [0u8, 1, 40, 255] {
+            let bad = good.clone()
+            bad.set(at, value)
+            if Picture.of(40, 40, 0, move bad) is .Some(p) { for cropped in [true, false] { if p.unpack(0, 2, cropped) is .Some(part) { assert part.left + part.width <= 40 && part.pixels.len() == part.width * 40 * 4 } } }
+        } }
+    }
+}
+
+test "packed: a scanned page is covered, and a page of text is not" {
+    let page: Vec<Vec<u32>> = [Vec.filled<u32>(SAMPLED * 100, 0)]
+    for i in 0..40u64 { page[0][i * SAMPLED] = 0xff000000 }
+    assert !is_covered(page)
+    for i in 40u64..60 { page[0][i * SAMPLED] = 0xff000000 }
+    assert is_covered(page)
+}

@@ -1,0 +1,86 @@
+/// Checks that no page is ever missing or partly there while the pages change their size, or others come after a jump or in another
+/// tab: uses keys and gestures as fast as a person can, does not wait for the pages in between, and looks at every frame.
+namespace reader
+
+/// A key held down on a Mac repeats at most this often.
+const STROKE_NS: u64 = 30_000_000
+/// After this a page is not coming any more.
+const GIVEN_UP_NS: u64 = 10_000_000_000
+
+/// `script` has a letter for each stroke: a key as in `--keys`, `<` and `>` for two fingers that close and spread, `[` and `]` for a
+/// window that gets narrower and wider, and `.` to wait until all that is seen is sharp.
+struct Flicker {
+    script: Vec<u32> = []
+    next: u64 = 0
+    /// When the last stroke was made, when something was last not there at all, and when something was last not sharp.
+    last: u64 = 0
+    absent: u64 = 0
+    blurred: u64 = 0
+    frames: u64 = 0
+    /// Frames in which a page that is seen was not there at all, and in which it was only partly there.
+    missing: u64 = 0
+    partly: u64 = 0
+    /// The same in a tab that is new, until there is something of every page: its engine has to start first.
+    arriving: bool = false
+    arrivals: u64 = 0
+    /// From a stroke until something of all was there, and until all was sharp, each time that the script waits.
+    waits: Vec<(u64, u64)> = []
+}
+
+@derive(Copy)
+enum Seen { Missing, Partly, Whole, Sharp }
+
+/// The worst of the pages that are seen in a tab.
+fn App.worst_seen(a: App, at: u64) -> Seen {
+    let view = a.tabs[at].session.view
+    if view.pages.len() == 0 { return .Missing }
+    let (first, end) = view.visible()
+    let (partly, sharp) = (false, true)
+    for page in first..end {
+        let i = a.tabs[at].sheets.index_of(page) ?? return .Missing
+        partly = partly || !a.tabs[at].sheets.is_settled(view, i)
+        sharp = sharp && a.tabs[at].sheets.is_sharp(page, view.size(page))
+    }
+    if partly { .Partly } else if sharp { .Sharp } else { .Whole }
+}
+
+/// Takes its turn in the loop, before a frame is drawn, unless the one of before is `held`. False when it is over.
+fn Flicker.turn(mut f: Flicker, a: App, now: u64, held: bool) -> bool needs { Probe } {
+    let seen = a.worst_seen(a.at)
+    // the strip of tabs moves over the pages of before
+    if held && a.strip.changed && a.on_show() is .Some(at) {
+        f.frames += 1
+        let before = a.worst_seen(at)
+        if before is .Missing { f.missing += 1 }
+        if before is .Partly { f.partly += 1 }
+    }
+    if a.tabs[a.at].session.view.pages.len() == 0 { f.arriving = true } else if !(seen is .Missing) { f.arriving = false }
+    if !held && a.is_to_draw() {
+        f.frames += 1
+        if seen is .Missing { if f.arriving { f.arrivals += 1 } else { f.missing += 1 } }
+        if seen is .Partly { f.partly += 1 }
+    }
+    if held || seen is .Missing { f.absent = now }
+    if held || !(seen is .Sharp) { f.blurred = now }
+    if now - f.last < STROKE_NS { return true }
+    if f.next < f.script.len() && f.script[f.next] == '.' {
+        if !(seen is .Sharp) && now - f.last < GIVEN_UP_NS { return true }
+        f.waits.push((std.num.max(f.absent, f.last) - f.last, std.num.max(f.blurred, f.last) - f.last))
+        f.next += 1
+        return true
+    }
+    if f.next == f.script.len() { return false }
+    f.stroke(f.script[f.next])
+    f.next += 1
+    f.last = now
+    true
+}
+
+fn Flicker.stroke(f: Flicker, letter: u32) needs { Probe } {
+    if letter == '>' { Probe.point('p', 0.0, 0.0) } else if letter == '<' { Probe.point('n', 0.0, 0.0) } else if letter == ']' { Probe.widen(1.25) } else if letter == '[' { Probe.widen(0.8) } else { Probe.press(letter) }
+}
+
+fn Flicker.report(f: Flicker) -> str needs { Probe } {
+    let waits = std.text.join(["${there / 1_000_000}/${sharp / 1_000_000}" for (there, sharp) in f.waits], " ")
+    "${f.frames} frames, with a page missing ${f.missing}, partly there ${f.partly}; in a new tab ${f.arrivals}; there and sharp after $waits ms; at most ${Probe.most_memory(false) / 1_000_000} MB, the engines ${Probe.most_memory(true) / 1_000_000} MB"
+}

@@ -1,0 +1,192 @@
+/// What the window has done by others: questions to the engine processes, one for each tab, which are started again whenever
+/// they fail, and saves. The errands of a tab are run one after the other, on a thread of its own. Documents are looked for on
+/// another one.
+namespace reader
+
+enum Errand { Question { ask: Ask }, Save { changes: Changes }, Copy { changes: Changes, to: str, kind: CopyKind }, Unlock { password: Vec<u8> } }
+
+/// The document of a tab is given each time: the first errand of a tab starts its engine, and there is no other sign of it.
+enum Work {
+    Errand { tab: u64, path: str, errand: Errand }
+    /// Lets the engine of a tab go. What it is at is finished, and nobody waits for it.
+    Forget { tab: u64 }
+}
+
+enum Reply {
+    Answer { got: Got }
+    Saved
+    NotSaved { why: SaveError }
+    /// Where the copy is, or where it was to go. One that is to be printed comes with the password of the document.
+    Copied { to: str, kind: CopyKind, password: Vec<u8> }
+    NotCopied { to: str, kind: CopyKind, why: SaveError }
+    Documents { rows: Vec<Row>, picker: Picker }
+}
+
+/// To one tab, which may be gone by then.
+struct Told { tab: u64, reply: Reply }
+
+/// How errands get to the thread of a tab. It ends when this is let go.
+linear struct Worker { tab: u64, errands: std.sync.Sink<Errand> }
+
+/// Hands out the work for as long as there can be any.
+fn run_engines(exe: str, work: std.sync.Channel<Work>, replies: std.sync.Channel<Told>) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, FileCopier } {
+    // a new thread takes its document here, and brings its worker there
+    let paths = std.sync.Channel.unbounded<str>()
+    let doors = std.sync.Channel.unbounded<Worker>()
+    scope {
+        let workers: Vec<Worker> = Vec.new_linear<Worker>()
+        // ponytail: those of closed tabs are joined at the end only, so that nobody waits for a page that is still drawn
+        let threads: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            let next = try work.recv()
+            if move next is .Ok(job) { match move job {
+                .Errand { tab, path, errand } => {
+                    let at = worker_of(workers, tab) ?? {
+                        let _ = paths.send(path.clone())
+                        threads.push_linear(fork { run_errands(exe, tab, paths, doors, replies) })
+                        let door = try doors.recv()
+                        if move door is .Ok(w) { workers.push_linear(move w) }
+                        workers.len() - 1
+                    }
+                    let _ = workers[at].errands.try_send(move errand)
+                }
+                .Forget { tab } => {
+                    if worker_of(workers, tab) is .Some(at) { if move (try workers.swap_remove(at)) is .Ok(w) { let_go(move w) } }
+                }
+            } } else { break }
+        }
+        workers.drain_with { move w => let_go(move w) }
+        threads.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move paths)
+    std.sync.Channel.close_drain(move doors) { move w => let_go(move w) }
+}
+
+priv fn worker_of(workers: Vec<Worker>, tab: u64) -> Option<u64> { workers.find_index { (w: Worker) -> bool => w.tab == tab } }
+
+priv fn let_go(move w: Worker) {
+    let Worker { errands, .. } = move w
+    std.sync.Sink.release(move errands)
+}
+
+/// Runs the errands of a tab until nobody can bring any more. The password of its document is kept here and in the engine, and nowhere
+/// else: a new engine gets it from here.
+fn run_errands(exe: str, tab: u64, paths: std.sync.Channel<str>, doors: std.sync.Channel<Worker>, replies: std.sync.Channel<Told>) needs { std.sys.Process, std.sys.Fs, FileCopier } {
+    let path = (try paths.recv()).ok() ?? return
+    let errands = std.sync.Channel.unbounded<Errand>()
+    match move doors.send(Worker { tab, errands: errands.sink() }) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => let_go(move item)
+    }
+    // before the engine opens the file: a change by others after this is seen when it is saved
+    let opened: Option<FileStamp> = (try FileStamp.of(path)).ok()
+    let password: Vec<u8> = []
+    defer password.zeroize()
+    loop {
+        let made = try start_engine(exe, path)
+        if move made is .Ok(engine) {
+            // if the file is another one by now, its tab asks again
+            if password.len() > 0 {
+                let got = unlock(mut engine, mut password)
+                if got.a == 0 { let _ = replies.try_send(Told { tab, reply: Reply.Answer { got } }) }
+            }
+            let over = serve(mut engine, exe, path, tab, mut opened, mut password, errands, replies)
+            std.sys.IoChild.abort(move engine)
+            if over { break }
+        } else {
+            // it may start for the next errand; until then nobody waits for an answer that never comes
+            let next = try errands.recv()
+            if move next is .Ok(errand) {
+                let reply = match move errand {
+                    .Question { ask } => Reply.Answer { got: Got { ask } }
+                    .Save { changes } => save(exe, path, mut opened, changes)
+                    .Copy { changes, to, kind } => copy_out(exe, path, opened, changes, to, kind, password)
+                    .Unlock { password: said } => {
+                        said.zeroize()
+                        Reply.Answer { got: Got { ask: Ask { what: reader.engine.UNLOCK } } }
+                    }
+                }
+                let _ = replies.try_send(Told { tab, reply: move reply })
+            } else { break }
+        }
+    }
+    std.sync.Channel.release(move errands)
+}
+
+/// Looks for the documents each time a tab asks, until nobody can ask any more. The rows are made ready here, as there may be
+/// tens of thousands.
+fn find_documents(home: str, asks: std.sync.Channel<u64>, replies: std.sync.Channel<Told>) needs { Documents } {
+    while (try asks.recv()) is .Ok(tab) {
+        let paths = found_documents(home)
+        let _ = replies.try_send(Told { tab, reply: Reply.Documents { rows: [Row.of_document(path) for path in paths], picker: Picker.new(paths, MOST_MATCHES) } })
+    }
+}
+
+/// Goes on for as long as this engine is good. True when there will be no more errands.
+fn serve(mut engine: std.sys.IoChild, exe: str, path: str, tab: u64, mut opened: Option<FileStamp>, mut password: Vec<u8>, errands: std.sync.Channel<Errand>, replies: std.sync.Channel<Told>) -> bool needs { std.sys.Process, std.sys.Fs, FileCopier } {
+    loop {
+        let next = try errands.recv()
+        if move next is .Ok(errand) { match move errand {
+            .Question { ask } => {
+                let got = try { exchange(mut engine, ask, [])? } catch { std.sys.IoError { .. } => Got { ask } }
+                let lost = got.lost
+                let _ = replies.try_send(Told { tab, reply: Reply.Answer { got: move got } })
+                if lost { return false }
+            }
+            .Save { changes } => {
+                let reply = save(exe, path, mut opened, changes)
+                let saved = reply is .Saved
+                let _ = replies.try_send(Told { tab, reply: move reply })
+                // this engine has the file of before
+                if saved { return false }
+            }
+            .Copy { changes, to, kind } => { let _ = replies.try_send(Told { tab, reply: copy_out(exe, path, opened, changes, to, kind, password) }) }
+            .Unlock { password: said } => {
+                password.zeroize()
+                password = move said
+                let got = unlock(mut engine, mut password)
+                let lost = got.lost
+                let _ = replies.try_send(Told { tab, reply: Reply.Answer { got: move got } })
+                if lost { return false }
+            }
+        } } else { return true }
+    }
+}
+
+fn save(exe: str, path: str, mut opened: Option<FileStamp>, changes: Changes) -> Reply needs { std.sys.Process, std.sys.Fs, FileCopier } {
+    let before = opened ?? return Reply.NotSaved { why: .Changed }
+    match try save_changes(exe, path, before, changes) {
+        .Ok(now) => {
+            opened = .Some(now)
+            Reply.Saved
+        }
+        .Err(why) => Reply.NotSaved { why }
+    }
+}
+
+fn copy_out(exe: str, path: str, opened: Option<FileStamp>, changes: Changes, to: str, kind: CopyKind, password: Vec<u8>) -> Reply needs { std.sys.Process, std.sys.Fs, FileCopier } {
+    let before = opened ?? return Reply.NotCopied { to: to.clone(), kind, why: .Changed }
+    match try copy_changes(exe, path, before, changes, to, kind, password) {
+        .Ok(place) => Reply.Copied { to: place, kind, password: if kind == .Print { password.clone() } else { [] } }
+        .Err(why) => Reply.NotCopied { to: to.clone(), kind, why }
+    }
+}
+
+test "errands: what an engine that does not start is asked is answered all the same" {
+    let work = std.sync.Channel.unbounded<Work>()
+    let replies = std.sync.Channel.unbounded<Told>()
+    provide { std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.tasks.PoolTasks, PlainCopier } {
+        let _ = try std.sys.Fs.write("/a.pdf", std.bytes.of_str("a file"))
+        for page in 0u64..2 { let _ = work.send(Work.Errand { tab: 7, path: "/a.pdf", errand: Errand.Question { ask: Ask { page } } }) }
+        let _ = work.send(Work.Errand { tab: 7, path: "/a.pdf", errand: Errand.Save { changes: Changes {} } })
+        let _ = work.send(Work.Errand { tab: 7, path: "/a.pdf", errand: Errand.Unlock { password: b"a word".to_vec() } })
+        work.close()
+        run_engines("/no/such/program", work, replies)
+    }
+    replies.close()
+    for page in 0u64..2 { assert (try replies.recv()) is .Ok(told) && told.tab == 7 && told.reply is .Answer { got } && got.lost && got.ask.page == page }
+    assert (try replies.recv()) is .Ok(told) && told.reply is .NotSaved { why } && why == .EngineFailed
+    assert (try replies.recv()) is .Ok(told) && told.reply is .Answer { got } && got.lost && got.ask.what == reader.engine.UNLOCK
+    std.sync.Channel.release(move work)
+    std.sync.Channel.release(move replies)
+}

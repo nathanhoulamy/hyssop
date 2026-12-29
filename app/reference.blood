@@ -1,0 +1,495 @@
+/// Where what a text refers to is: the links that the file has, and an index of what was found on the pages read so far.
+namespace reader
+
+/// A point of a page, in points from its top left corner. Pages count from 0.
+@derive(Copy, Eq)
+struct LinkPlace { page: u64, x: f32, y: f32 }
+
+enum LinkGoal {
+    Place { at: LinkPlace }
+    /// An address that may be opened: `http`, `https` or `mailto`.
+    Web { address: str }
+    /// Programs, scripts, other files, places that do not exist: not to be followed.
+    Refused
+}
+
+/// `boxed` if the file has a border drawn around it.
+struct PageLink { box: [f32; 4], to: LinkGoal, boxed: bool = false }
+
+/// A line of a table of contents; level 0 is inside no other.
+struct Chapter { title: str, level: u64, to: LinkGoal }
+
+/// What was found in a document so far. Pages come in any order.
+struct References {
+    targets: Vec<Target> = []
+    read: Vec<bool> = []
+    /// Citations by a number in square brackets. Where there are some, a small number above the line is a note.
+    bracketed: u64 = 0
+    /// Mentions of a chapter. Where there are some, "Section 5" is one of the same chapter.
+    chapters: u64 = 0
+}
+
+/// Citations in brackets that are enough to say that a document cites like that.
+const ENOUGH_BRACKETED: u64 = 3
+/// Mentions of chapters that are enough to say that a document has them. A paper may name one or two of a book.
+const ENOUGH_CHAPTERS: u64 = 5
+/// Points between the place where a link goes and the line that it means.
+const NEAR_LINK: f32 = 30.0
+/// Pages that are looked at for one mention, before saying that there is nothing.
+const REACH: u64 = 1500
+
+fn References.of(pages: u64) -> References { References { read: Vec.filled<bool>(pages, false) } }
+
+/// Takes what was found on a page.
+fn References.take(mut r: References, page: u64, move targets: Vec<Target>, mentions: [Mention]) {
+    if page >= r.read.len() || r.read[page] { return }
+    r.read[page] = true
+    for m in mentions { if m.kind is .Citation && !m.raised && m.authors.len() == 0 && digit(m.name.byte(0).to_u32()) { r.bracketed += 1 } }
+    for m in mentions { if m.kind is .Section && m.word == "chapter" { r.chapters += 1 } }
+    for g in move targets {
+        g.page = page
+        r.targets.push(move g)
+    }
+}
+
+/// Farther than any page: for what is taken only if there is nothing else.
+const LAST: u64 = 1_000_000
+
+/// How far a target on `page` is from who mentions it on page `from`: the nearest one is meant. Numbers may begin again in each
+/// chapter, so an equation is nearly always before, and a bibliography after.
+fn distance(kind: Kind, from: u64, page: u64) -> u64 {
+    let back = page < from
+    let d = if back { from - page } else { page - from }
+    match kind {
+        .Equation => if back { d } else { d * 3 }
+        .Citation => if back { d + LAST } else { d }
+        _ => if back { d * 2 + 1 } else { d * 2 }
+    }
+}
+
+/// The page to look at after `n` others: outwards from who asks, or from the end backwards for a bibliography.
+fn References.nth_page(r: References, kind: Kind, from: u64, n: u64) -> u64 {
+    let pages = r.read.len()
+    if kind is .Citation { return pages - 1 - n }
+    let near = std.num.min(from, pages - 1 - from)
+    if n > near * 2 { return if from > near { from - (n - near) } else { n } }
+    // equations go back first
+    let first_back = kind is .Equation
+    if n == 0 { from } else if (n % 2 == 1) == first_back { from - (n + 1) / 2 } else { from + (n + 1) / 2 }
+}
+
+/// Pages that the bibliographies of two chapters are apart, at least.
+const CHAPTER: u64 = 12
+fn pages_apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// Whether an item is by the authors that are mentioned.
+fn Target.is_by(g: Target, m: Mention) -> bool {
+    if m.authors.len() == 0 || g.first.len() == 0 { return m.authors.len() == 0 && g.first.len() == 0 }
+    if !g.first.contains(m.authors[0]) { return false }
+    for i in 1..m.authors.len() { if !g.others.contains(m.authors[i]) { return false } }
+    !m.more || g.others.len() > 0
+}
+
+/// Whether the number of authors of an item is the one that the mention makes one expect. A second author alone is two words at
+/// most: a first and a last name.
+fn Target.likeness(g: Target, m: Mention) -> u64 {
+    let right = if m.more { g.others.len() > 2 } else if m.authors.len() > 1 { g.others.len() <= m.authors.len() * 2 } else { g.others.len() == 0 }
+    if right { 1 } else { 0 }
+}
+
+/// The name without the letter of a part: "3" for "3a".
+fn whole_name(name: str) -> str {
+    let n = name.len()
+    if n > 1 && (lower(name.byte(n - 1).to_u32()) || name.byte(n - 1) == 39) && digit(name.byte(n - 2).to_u32()) { name[..n - 1].clone() } else { name.clone() }
+}
+
+/// How well a target answers a mention.
+@derive(Copy, Eq, Ord)
+enum Fit {
+    No
+    /// "Proposition 3.5" for what calls itself "Theorem 3.5".
+    OtherWord
+    /// The whole of the part that is mentioned: figure 3 for "Fig. 3a".
+    Whole
+    Exact
+}
+
+fn Target.fit(g: Target, m: Mention, whole: str) -> Fit {
+    if g.kind != m.kind || g.name.len() == 0 { return .No }
+    if g.name == m.name { return if g.is_by(m) { .Exact } else { .No } }
+    if m.kind is .Statement {
+        if number_of(g.name) != number_of(m.name) { return .No }
+        // problems are often called exercises, or have only a number
+        return if g.name.starts_with("exercise ") && m.name.starts_with("problem ") { .Whole } else if is_result(g.name) && is_result(m.name) { .OtherWord } else { .No }
+    }
+    if !(m.kind is .Citation) && g.name == whole { .Whole } else { .No }
+}
+
+/// Whether a statement is of those that are proved, which often share their numbers.
+fn is_result(name: str) -> bool { name.starts_with("theorem ") || name.starts_with("lemma ") || name.starts_with("proposition ") || name.starts_with("corollary ") }
+
+/// The number of a statement: "2.1" of "theorem 2.1".
+fn number_of(name: str) -> str { name[(name.find(" ") ?? 0)..].clone() }
+
+/// The number of a name like "14" or "claim 2". One like "3.14" says its chapter, so it is found only once.
+fn lone_number(name: str) -> Option<u64> {
+    let number: Option<u64> = try std.num.parse_u64(name[(name.find(" ") ?? 0)..].trim())
+    number
+}
+
+/// Whether the numbers begin again between a target and the mention: then it belongs to another chapter, and the one that is
+/// meant was not found.
+fn References.begins_again(r: References, g: Target, m: Mention, from: u64) -> bool {
+    let word = g.name[..g.name.find(" ") ?? 0]
+    let number = lone_number(g.name) ?? return false
+    let back = (g.page, g.a) < (from, m.a)
+    // those of the same kind between the two, in the order of the text
+    let between: Vec<(u64, u64, u64)> = []
+    // the last one before the mention, which tells how far the numbers had come
+    let (last, reached): ((u64, u64), u64) = ((0, 0), 0)
+    for h in r.targets {
+        if h.kind != g.kind || h.name[..h.name.find(" ") ?? 0] != word { continue }
+        let n = lone_number(h.name) ?? continue
+        let after_target = (g.page, g.a) < (h.page, h.a)
+        let after_mention = (from, m.a) < (h.page, h.a)
+        if after_target != after_mention { between.push((h.page, h.a, n)) }
+        if !after_mention && (h.page, h.a) >= last {
+            last = (h.page, h.a)
+            reached = n
+        }
+    }
+    between.sort_by { (h: (u64, u64, u64), i: (u64, u64, u64)) -> Ordering => if h.0 != i.0 { h.0.cmp(i.0) } else { h.1.cmp(i.1) } }
+    // a single small number is an equation shown for the second time; after a new beginning the next one is small too
+    let most = if back { number } else { reached }
+    for i in 0..between.len() {
+        let n = between[i].2
+        let next = if i + 1 < between.len() { between[i + 1].2 } else if back && n > 1 { std.u64.MAX } else if back { n } else { number }
+        if n * 2 <= most && next <= most { return true }
+        most = std.num.max(most, n)
+    }
+    false
+}
+
+/// Whether a number or letter alone is a chapter or section, for "Section 3" as against "Section 3.1".
+fn Mention.is_whole_section(m: Mention) -> bool { m.kind is .Section && !m.name.contains(".") }
+
+/// Whether a heading in the size of the text may be the beginning of section "3", and not an item of a list: "3.1", if there is
+/// one, comes soon after it.
+fn References.begins_section(r: References, g: Target) -> bool {
+    let first = "${g.name}.1"
+    let known = false
+    for h in r.targets { if h.kind is .Section && h.name == first {
+        if h.page >= g.page && h.page - g.page < CHAPTER { return true }
+        known = true
+    } }
+    !known
+}
+
+/// The place in the list of the target that is meant, among the pages read so far.
+/// ponytail: looks at all targets, tens of thousands in the longest books; a map by name if it is ever felt.
+fn References.find(r: References, m: Mention, from: u64) -> Option<u64> {
+    if m.raised && r.bracketed >= ENOUGH_BRACKETED { return .None }
+    // ponytail: "Section 5" of chapter 7 is not found, "7.5" could be looked for once the chapter of a page is known
+    if m.is_whole_section() && m.word == "section" && r.chapters >= ENOUGH_CHAPTERS { return .None }
+    let whole = whole_name(m.name)
+    let best: Option<u64> = .None
+    let fit = Fit.No
+    let far: u64 = 0
+    let twice = false
+    for i in 0..r.targets.len() {
+        let g = r.targets[i]
+        let how = g.fit(m, whole)
+        if how is .No || m.is_whole_section() && !g.is_large() && !r.begins_section(g) { continue }
+        // the title of a chapter in the table of contents is smaller than where the chapter begins
+        let d = distance(m.kind, from, g.page) + if m.is_whole_section() && !g.is_large() { LAST } else { 0 }
+        if (how > fit || how == fit && d < far) && !(m.kind is .Citation | .Section) && r.begins_again(g, m, from) { continue }
+        if how > fit || how == fit && d < far {
+            best = .Some(i)
+            fit = how
+            far = d
+            twice = false
+        } else if how == fit && how is .OtherWord {
+            // which of a lemma and a theorem with that number it is, nobody can say
+            twice = twice || r.targets[best ?? i].name != g.name
+        } else if how == fit && m.authors.len() > 0 && pages_apart(r.targets[best ?? i].page, g.page) < CHAPTER {
+            // two papers of a year whose first author is the same
+            let (old, new) = (r.targets[best ?? i].likeness(m), g.likeness(m))
+            twice = if old == new { true } else { twice && old > new }
+            if new > old { best = .Some(i) }
+        }
+    }
+    if twice { .None } else { best }
+}
+
+/// The target of a link of the file, or an empty box where it goes if nothing was recognised there. Links often go a little
+/// above their target, even at the end of the page before, so the nearest target with the right name is preferred.
+fn References.linked(r: References, m: Mention, at: LinkPlace) -> Target {
+    let whole = whole_name(m.name)
+    let best: Option<u64> = .None
+    let (named, far): (bool, f32) = (false, 3e38)
+    for i in 0..r.targets.len() {
+        let g = r.targets[i]
+        if g.kind != m.kind || g.page != at.page && g.page != at.page + 1 { continue }
+        let fits = g.fit(m, whole) >= Fit.Whole
+        // one on the next page is farther than all of this one
+        let d = std.f32.abs(g.head[1] - at.y) + if g.page == at.page { 0.0 } else { 1e6 }
+        if !fits && (named || d >= NEAR_LINK || at.x >= g.box[2]) || fits == named && d >= far { continue }
+        best = .Some(i)
+        named = fits
+        far = d
+    }
+    if best is .Some(i) { return r.targets[i].clone() }
+    let point: [f32; 4] = [at.x, at.y, at.x, at.y]
+    Target { kind: m.kind, name: m.name.clone(), page: at.page, a: 0, b: 0, head: point, box: point }
+}
+
+/// What a mention on page `from` refers to, as far as it is known. The link that the file has there, if any, decides.
+/// It is final once `next_page` gives nothing; none is then an honest "not found".
+fn References.resolve(r: References, m: Mention, from: u64, link: Option<LinkPlace>) -> Option<Target> {
+    if link is .Some(at) { return .Some(r.linked(m, at)) }
+    let i = r.find(m, from) ?? return .None
+    .Some(r.targets[i].clone())
+}
+
+/// A page to look at before a small number above the line is taken for a citation: one of the first, or one near it.
+fn References.page_with_brackets(r: References, from: u64) -> Option<u64> {
+    if r.bracketed >= ENOUGH_BRACKETED { return .None }
+    let near = std.num.max(from, 2) - 2
+    for page in [from, 0, 1, 2, near, near + 1, near + 3, near + 4] { if page < r.read.len() && !r.read[page] { return .Some(page) } }
+    .None
+}
+
+/// The page whose text would help most to resolve a mention on page `from`, or none if no other can change the answer.
+fn References.next_page(r: References, m: Mention, from: u64, link: Option<LinkPlace>) -> Option<u64> {
+    let pages = r.read.len()
+    if from >= pages { return .None }
+    if link is .Some(at) { return if at.page < pages && !r.read[at.page] { .Some(at.page) } else { .None } }
+    if m.raised { if r.page_with_brackets(from) is .Some(page) { return .Some(page) } }
+    let whole = whole_name(m.name)
+    // one that is called by another word is taken only when all has been looked at
+    let known: u64 = if r.find(m, from) is .Some(i) && r.targets[i].fit(m, whole) >= Fit.Whole && (r.targets[i].is_large() || !m.is_whole_section()) { distance(m.kind, from, r.targets[i].page) } else { std.u64.MAX }
+    for n in 0..std.num.min(pages, REACH) {
+        let page = r.nth_page(m.kind, from, n)
+        if !r.read[page] && distance(m.kind, from, page) < known { return .Some(page) }
+    }
+    .None
+}
+
+/// Where the link of the file under a mention goes, if it is to a place of the document.
+fn Text.link_under(t: Text, m: Mention, links: [PageLink]) -> Option<LinkPlace> {
+    // the number is what has the link, when not all of it does
+    let i = m.b - 1
+    while i > m.a && kind(t.letters[i].u) != 2 { i -= 1 }
+    let b = t.letters[i].box
+    let (x, y) = (center(b), center_y(b))
+    let got: Option<LinkPlace> = .None
+    for l in links { if l.to is .Place { at } { if x >= l.box[0] && x <= l.box[2] && y >= l.box[1] && y <= l.box[3] { got = .Some(at) } } }
+    got
+}
+
+// ---------------------------------------------------------------- contents
+
+/// The parts of the number of a section, to put them in order: appendices go after the rest.
+fn number_parts(name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for part in name.split(".") {
+        let number: Option<u64> = try std.num.parse_u64(part)
+        if number is .Some(n) { out.push(n) }
+        else if roman_value(part) is .Some(n) && part.len() + out.len() > 1 { out.push(n) }
+        else if part.len() > 0 { out.push(1000 + part.byte(0).to_u64()) }
+    }
+    out
+}
+
+fn roman_value(s: str) -> Option<u64> {
+    let sum: u64 = 0
+    let last: u64 = 0
+    for i in 0..s.len() {
+        let n: u64 = match s.byte(i) {
+            'I' => 1
+            'V' => 5
+            'X' => 10
+            'L' => 50
+            'C' => 100
+            _ => return .None
+        }
+        sum += n
+        if last < n { sum -= last * 2 }
+        last = n
+    }
+    .Some(sum)
+}
+
+/// Whether `a` goes before `b`.
+fn in_sequence(a: [u64], b: [u64]) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len() < b.len()
+}
+
+/// Headings that are looked at to make a table of contents. The time grows with the square of it.
+const MOST_HEADINGS: u64 = 4000
+
+/// The table of contents that the headings make, for a file without one: the longest list of headings whose numbers go up,
+/// so that the odd line that only looks like a heading is left out, and those without a number between them.
+fn References.contents(r: References) -> Vec<Chapter> {
+    let all: Vec<u64> = [i for i in 0..r.targets.len() if r.targets[i].kind is .Section]
+    all.sort_by { (i: u64, j: u64) -> Ordering => {
+        if r.targets[i].page != r.targets[j].page { r.targets[i].page.cmp(r.targets[j].page) } else { r.targets[i].a.cmp(r.targets[j].a) }
+    } }
+    all.truncate(std.num.min(all.len(), MOST_HEADINGS))
+    let parts: Vec<Vec<u64>> = [number_parts(r.targets[i].name) for i in all]
+    // the best list that ends at each one, and what goes before it there
+    let worth: Vec<f32> = []
+    let before: Vec<u64> = []
+    let end = all.len()
+    for k in 0..all.len() {
+        let (most, from): (f32, u64) = (0.0, all.len())
+        if parts[k].len() > 0 { for j in 0..k { if parts[j].len() > 0 && worth[j] > most && in_sequence(parts[j], parts[k]) {
+            most = worth[j]
+            from = j
+        } } }
+        worth.push(most + std.f32.min(r.targets[all[k]].size, 2.0))
+        before.push(from)
+        if parts[k].len() > 0 && (end == all.len() || worth[k] >= worth[end]) { end = k }
+    }
+    let kept: Vec<bool> = Vec.filled<bool>(all.len(), false)
+    let numbered: u64 = 0
+    while end < all.len() {
+        kept[end] = true
+        numbered += 1
+        end = before[end]
+    }
+    let out: Vec<Chapter> = []
+    for k in 0..all.len() {
+        let g = r.targets[all[k]]
+        // where headings have numbers, only a few words are one without
+        let plain = parts[k].len() == 0 && (numbered < 3 || is_known_heading(std.text.ascii_lower_str(g.title)))
+        if !kept[k] && !plain { continue }
+        let title = if g.name.len() > 0 { "${g.name} ${g.title}".trim() } else { g.title.clone() }
+        out.push(Chapter { title, level: if plain { 0 } else { parts[k].len() - 1 }, to: .Place { at: LinkPlace { page: g.page, x: g.head[0], y: g.head[1] } } })
+    }
+    out
+}
+
+/// A target on `page` whose letters begin at `a`.
+priv fn target_at(kind: Kind, name: str, page: u64, a: u64) -> Target {
+    let y = a.to_f32()
+    Target { kind, name: name.clone(), page, a, b: a + 1, head: [0.0, y, 90.0, y + 10.0], box: [0.0, y, 100.0, y + 50.0] }
+}
+
+priv fn written(page: u64, a: u64, first: str, others: [str]) -> Target {
+    Target { first: [first.clone()], others: [o.clone() for o in others], ..target_at(.Citation, "2018", page, a) }
+}
+
+priv fn titled(name: str, title: str, page: u64, a: u64) -> Target { Target { title: title.clone(), size: 1.2, ..target_at(.Section, name, page, a) } }
+
+priv fn asks(kind: Kind, name: str) -> Mention { Mention { kind, name: name.clone(), a: 500, b: 501 } }
+
+/// Reads pages as the window does, one at a time, and says which target the mention has: "page a", with the pages asked for.
+priv fn jump(all: [Target], pages: u64, m: Mention, from: u64) -> str {
+    let r = References.of(pages)
+    let asked = ""
+    while r.next_page(m, from, .None) is .Some(n) {
+        asked.push("$n ")
+        r.take(n, [g.clone() for g in all if g.page == n], [])
+    }
+    if r.resolve(m, from, .None) is .Some(g) { "$asked> ${g.page} ${g.a}" } else { "$asked> none" }
+}
+
+test "reference: the nearest target is taken, and no more pages are read than needed" {
+    let all = [target_at(.Figure, "3", 4, 10), target_at(.Figure, "3a", 9, 10), target_at(.Table, "3", 5, 10)]
+    assert jump(all, 10, asks(.Figure, "3"), 5) == "5 6 4 > 4 10"
+    // a part is in the whole, unless it has a caption of its own
+    assert jump(all, 6, asks(.Figure, "3b"), 5) == "5 4 > 4 10"
+    assert jump(all, 10, asks(.Figure, "3a"), 9) == "9 > 9 10"
+    assert jump(all, 3, asks(.Figure, "7"), 1) == "1 2 0 > none"
+    // a bibliography is at the end, and that of the chapter before this one
+    assert jump([target_at(.Citation, "7", 8, 10), target_at(.Citation, "7", 2, 10)], 10, asks(.Citation, "7"), 5) == "9 8 7 6 5 > 8 10"
+}
+
+test "reference: numbers that begin again belong to another chapter" {
+    let all = [target_at(.Equation, "$n", 1, n * 10) for n in 1u64..9]
+    for n in 1u64..5 { all.push(target_at(.Equation, "$n", 3, n * 10)) }
+    assert jump(all, 5, asks(.Equation, "8"), 1) == "1 > 1 80"
+    assert jump(all, 5, asks(.Equation, "3"), 4) == "4 3 > 3 30"
+    // the eighth of this chapter was not recognised
+    assert jump(all, 5, asks(.Equation, "8"), 4) == "4 3 2 1 0 > none"
+    // the third one is only shown again
+    let again = [target_at(.Equation, "$n", 1, n * 10) for n in 1u64..9]
+    again.push(target_at(.Equation, "3", 2, 10))
+    assert jump(again, 3, asks(.Equation, "8"), 2) == "2 1 > 1 80"
+}
+
+test "reference: a statement by another name, only among those that are proved" {
+    let all: Vec<Target> = [target_at(.Statement, "theorem 2.1", 0, 10), target_at(.Statement, "example 2.2", 0, 20), target_at(.Statement, "exercise 2.3", 0, 30)]
+    assert jump(all, 2, asks(.Statement, "proposition 2.1"), 0) == "0 1 > 0 10"
+    assert jump(all, 1, asks(.Statement, "problem 2.2"), 0) == "0 > none"
+    assert jump(all, 1, asks(.Statement, "problem 2.3"), 0) == "0 > 0 30"
+    all.push(target_at(.Statement, "lemma 2.1", 0, 40))
+    assert jump(all, 1, asks(.Statement, "proposition 2.1"), 0) == "0 > none"
+}
+
+test "reference: a chapter is where its large title is, not an item of a list" {
+    let title = Target { size: 1.5, ..target_at(.Section, "2", 4, 10) }
+    let all = [target_at(.Section, "2", 1, 10), title, target_at(.Section, "2.1", 4, 50), target_at(.Section, "3", 0, 10), target_at(.Section, "3.1", 40, 10)]
+    assert jump(all, 6, asks(.Section, "2"), 1) == "1 2 0 3 4 > 4 10"
+    let r = References.of(41)
+    for n in 0u64..41 { r.take(n, [g.clone() for g in all if g.page == n], []) }
+    assert r.resolve(asks(.Section, "3"), 0, .None) is .None
+}
+
+test "reference: a section without its chapter is not taken for a chapter" {
+    let r = References.of(1)
+    let m = Mention { word: "section", ..asks(.Section, "5") }
+    r.take(0, [Target { size: 1.5, ..target_at(.Section, "5", 0, 10) }], [])
+    assert r.resolve(m, 0, .None) is .Some(_)
+    r.chapters = ENOUGH_CHAPTERS
+    assert r.resolve(m, 0, .None) is .None
+    assert r.resolve(Mention { word: "chapter", ..m.clone() }, 0, .None) is .Some(_)
+}
+
+test "reference: authors, and two papers that cannot be told apart" {
+    let m = Mention { authors: ["bee"], ..asks(.Citation, "2018") }
+    assert jump([written(1, 10, "bee", []), written(1, 20, "dee", ["bee"])], 2, m, 0) == "1 0 > 1 10"
+    // one author against three, and then two with one each
+    assert jump([written(1, 10, "bee", ["dee", "fee", "gee"]), written(1, 20, "bee", [])], 2, m, 0) == "1 0 > 1 20"
+    assert jump([written(1, 10, "bee", []), written(1, 20, "bee", [])], 2, m, 0) == "1 0 > none"
+    let more = Mention { more: true, ..m.clone() }
+    assert jump([written(1, 10, "bee", ["dee", "fee", "gee"]), written(1, 20, "bee", [])], 2, more, 0) == "1 0 > 1 10"
+}
+
+test "reference: small numbers are notes where citations have brackets" {
+    let r = References.of(3)
+    let m = Mention { raised: true, ..asks(.Citation, "7") }
+    r.take(2, [target_at(.Citation, "7", 2, 10)], [])
+    assert r.resolve(m, 0, .None) is .Some(_) && (r.next_page(m, 0, .None) ?? 9) == 0
+    r.take(0, [], [asks(.Citation, "1"), asks(.Citation, "2"), asks(.Citation, "3")])
+    assert r.resolve(m, 0, .None) is .None
+}
+
+test "reference: the link of the file decides" {
+    let r = References.of(4)
+    let m = asks(.Figure, "3")
+    let to: Option<LinkPlace> = .Some(LinkPlace { page: 2, x: 0.0, y: 95.0 })
+    assert (r.next_page(m, 0, to) ?? 9) == 2
+    r.take(0, [target_at(.Figure, "3", 0, 10)], [])
+    r.take(2, [target_at(.Figure, "8", 2, 100)], [])
+    assert r.next_page(m, 0, to) is .None
+    let there = r.resolve(m, 0, to)
+    assert there is .Some(g) && g.name == "8"
+    // nothing is known there: the point alone
+    let point = r.resolve(m, 0, .Some(LinkPlace { page: 1, x: 5.0, y: 60.0 }))
+    assert point is .Some(g) && g.page == 1 && g.box == [5.0, 60.0, 5.0, 60.0]
+    // a link to the end of the page before its target
+    r.take(3, [target_at(.Figure, "3", 3, 10)], [])
+    let next = r.resolve(m, 0, .Some(LinkPlace { page: 2, x: 0.0, y: 700.0 }))
+    assert next is .Some(g) && g.page == 3
+}
+
+test "reference: a table of contents is made of headings whose numbers go up" {
+    let r = References.of(4)
+    r.take(1, [titled("2", "Two", 1, 10), titled("7", "An item", 1, 20), titled("2.1", "Part", 1, 30)], [])
+    r.take(0, [titled("", "Abstract", 0, 10), titled("1", "One", 0, 20), titled("", "Odd words", 0, 30)], [])
+    r.take(2, [titled("3", "Three", 2, 10), titled("", "References", 2, 20), titled("A", "More", 2, 30)], [])
+    assert std.text.join(["${c.level} ${c.title}" for c in r.contents()], "|") == "0 Abstract|0 1 One|0 2 Two|1 2.1 Part|0 3 Three|0 References|0 A More"
+}

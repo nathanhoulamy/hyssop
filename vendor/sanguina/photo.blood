@@ -1,0 +1,324 @@
+/// Added for the reader: which pictures of a page are photographs, and what is seen of them once clipped, turned and masked.
+/// Who changes the colours of a page leaves those as they are; drawings, plots and scans of text change with the page.
+namespace sg
+
+/// Pixels of a picture that are looked at, in whole rows.
+const LOOKED: u64 = 120000
+/// Between neighbours of a photograph there are small steps of up to this much; in what somebody drew, none or large ones.
+const SMALL_STEP: u32 = 24
+/// Closer than this to the colour of the paper, a pixel is paper.
+const NEAR_PAPER: u32 = 40
+/// The darkest paper, in each channel.
+const PALE: u32 = 160
+/// From this alpha on a pixel is opaque.
+const OPAQUE: u32 = 250
+/// The least share of soft tones of a photograph. In 314 pictures of papers and books, plots, diagrams and scans of text
+/// have up to 0.036 and photographs 0.05 or more.
+const TONES: f32 = 0.042
+/// The same for a picture as large as the page: that is a scan more often than not, and its text matters more than its figures.
+const PAGE_TONES: f32 = 0.15
+const PAGE_SHARE: f32 = 0.7
+/// The share of an element that lies on photographs from which it belongs to them, as a label does.
+const ON_PHOTO: f32 = 0.9
+/// With less alpha than this, itself or a group it is in, a photograph is a background for what is written over it, and changes
+/// with the page.
+const SOLID: f32 = 0.75
+/// A picture with no side as long as this, in samples, is an ornament or an icon.
+const ICON: u64 = 32
+/// ponytail: pairs of a photograph and an element over it that are looked at. Past that, what covers a photograph counts as
+/// part of it; sorting the photographs by rows would do away with the limit.
+const MAX_PAIRS: u64 = 4000000
+/// Rounds in which the pieces of a photograph that came in many find each other.
+const ROUNDS: u64 = 8
+
+/// The largest difference of two colours in a channel.
+@inline(always)
+@overflow(wrap)
+priv fn tone_step(a: u32, b: u32) -> u32 {
+    let most: u32 = 0
+    for k in 0u32..3 {
+        let x = (a >> (k * 8)) & 255
+        let y = (b >> (k * 8)) & 255
+        most = std.num.max<u32>(most, if x > y { x - y } else { y - x })
+    }
+    most
+}
+
+@inline(always)
+priv fn Image.pixel(im: Image, i: u64) -> u32 { if im.grey.len() > 0 { im.grey[i].to_u32() * 0x010101 | 0xff000000 } else { im.px[i] } }
+
+/// The colour that most of the picture has, if it is that of a paper, from how many pixels there are of each 4096th colour.
+/// A picture that lets the page through has the page as its paper, whatever its own colours are.
+priv fn paper_of(count: [u32], opaque: u64, all: u64) -> Option<u32> {
+    let top: u64 = 0
+    for i in 0..count.len() { if count[i] > count[top] { top = i } }
+    let c = (top.to_u32() & 15) * 16 + 8 | ((top.to_u32() >> 4 & 15) * 16 + 8) << 8 | ((top.to_u32() >> 8) * 16 + 8) << 16
+    let pale = c & 255 >= PALE && c >> 8 & 255 >= PALE && c >> 16 >= PALE
+    if pale || opaque * 50 < all * 49 { .Some(c) } else { .None }
+}
+
+/// The share of a picture where the colour changes little by little from a pixel to the next, away from its paper.
+fn Image.soft_tones(im: Image) -> f32 {
+    let w = im.w.to_u64()
+    let h = im.h.to_u64()
+    if w < 2 || h == 0 { return 0.0 }
+    let rows = std.num.clamp<u64>(LOOKED / w, 1, h)
+    let count: Vec<u32> = Vec.filled(4096, 0)
+    let opaque: u64 = 0
+    for j in 0..rows {
+        let at = j * h / rows * w
+        for i in at..at + w {
+            let c = im.pixel(i)
+            if c >> 24 < OPAQUE { continue }
+            opaque += 1
+            count[(c >> 4 & 15 | c >> 8 & 0xf0 | c >> 12 & 0xf00).to_u64()] += 1
+        }
+    }
+    if opaque == 0 { return 0.0 }
+    let paper = paper_of(count, opaque, rows * w)
+    let soft: u64 = 0
+    for j in 0..rows {
+        let at = j * h / rows * w
+        let last = 0u32
+        for i in at..at + w {
+            let c = im.pixel(i)
+            if c >> 24 < OPAQUE || (paper is .Some(p) && tone_step(c, p) <= NEAR_PAPER) {
+                last = 0
+                continue
+            }
+            let step = if last == 0 { 0 } else { tone_step(c, last) }
+            if step > 1 && step <= SMALL_STEP { soft += 1 }
+            last = c
+        }
+    }
+    soft.to_f32() / opaque.to_f32()
+}
+
+/// The four sides of a picture on the grid of the page, as numbers: two pieces of one share a whole side.
+priv fn grid_sides(b: [f32; 4]) -> [u64; 4] {
+    let v: [u64; 4] = [0; 4]
+    for i in 0..4 { v[i] = (std.f32.clamp(b[i], -100000.0, 100000.0) + 100000.5).to_u64() }
+    let (across, down) = (v[0] << 18 | v[2], v[1] << 18 | v[3])
+    [across << 19 | v[1] << 1, across << 19 | v[3] << 1, down << 19 | v[0] << 1 | 1, down << 19 | v[2] << 1 | 1]
+}
+
+/// Whether it is a picture, straight or turned. Tiles are not: a photograph is not repeated.
+/// ponytail: nor is the picture of a group (`PT_COPY`), so a photograph in a small copy of one of a hundred thousand shapes changes with
+/// the page. `Gen.group_picture` leaves out the larger ones; it could keep a mask of the photographs instead.
+priv fn Paint.pictures(p: Paint) -> bool { p.kind == PT_GRID || p.kind == PT_GROW || p.kind == PT_WARP }
+
+priv fn Scene.photograph(s: Scene, o: Op) -> bool {
+    if o.paint == 0 || o.level != 0 || o.r.empty() || o.alpha < SOLID { return false }
+    let p = (o.paint - 1).to_u64()
+    if !s.paints[p].pictures() { return false }
+    let tones = s.images[s.paints[p].image.to_u64()].tones
+    tones >= (if area(o.r) >= s.w.to_f32() * s.h.to_f32() * PAGE_SHARE { PAGE_TONES } else { TONES })
+}
+
+/// Which elements are photographs, or pieces of one: a strip with nothing but sky goes with the strips beside it.
+priv fn Scene.photographs(s: Scene) -> Vec<bool> {
+    let yes: Vec<bool> = []
+    let faint: u64 = 0
+    for i in 0..s.ops.len() {
+        let o = s.ops[i]
+        if o.kind == O_BEGIN && !o.r.empty() && o.alpha < SOLID { faint = std.num.max<u64>(faint, o.b.to_u64()) }
+        yes.push(i >= faint && s.photograph(o))
+    }
+    if !yes.contains(true) { return [] }
+    let rest: Vec<u64> = []
+    let sides: Set<u64> = Set.new()
+    for i in 0..yes.len() {
+        let o = s.ops[i]
+        if o.kind != O_RECT || o.paint == 0 || o.level != 0 || !s.paints[(o.paint - 1).to_u64()].pictures() { continue }
+        if yes[i] { for k in grid_sides(o.box) { sides.insert(k) } } else if s.images[s.paints[(o.paint - 1).to_u64()].image.to_u64()].tones >= 0.0 { rest.push(i) }
+    }
+    for _round in 0..ROUNDS {
+        let found = false
+        for i in rest {
+            if yes[i] { continue }
+            let mine = grid_sides(s.ops[i].box)
+            for k in mine { yes[i] = yes[i] || sides.contains(k) }
+            if !yes[i] { continue }
+            for k in mine { sides.insert(k) }
+            found = true
+        }
+        if !found { break }
+        rest.reverse()
+    }
+    yes
+}
+
+priv fn area(r: Rect) -> f32 { if r.empty() { 0.0 } else { (r.x1 - r.x0).to_f32() * (r.y1 - r.y0).to_f32() } }
+
+/// Makes the plain shapes over a photograph take it away where they are painted, but for the labels on it.
+priv fn Scene.uncover(mut s: Scene, photos: [bool]) {
+    let under: Vec<Rect> = []
+    let pairs: u64 = 0
+    // up to where a group goes that lets something of the photograph through
+    let open: u64 = 0
+    for i in 0..photos.len() {
+        let o = s.ops[i]
+        if o.r.empty() || o.level != 0 { continue }
+        if o.kind == O_BEGIN && (o.alpha < 1.0 || o.blend != 0 || s.clips[o.clip.to_u64()].mask != 0) { open = std.num.max<u64>(open, o.b.to_u64()) }
+        if photos[i] {
+            under.push(o.r)
+            continue
+        }
+        pairs += under.len()
+        if pairs > MAX_PAIRS { return }
+        if i < open || o.paint != 0 || !(o.kind == O_FILL || o.kind == O_RECT) || o.blend != 0 || o.alpha < 1.0 { continue }
+        let on: f32 = 0.0
+        for r in under { on += area(o.r.meet(r)) }
+        if on == 0.0 || on >= area(o.r) * ON_PHOTO { continue }
+        s.ops[i].color = 0
+        s.ops[i].replace = true
+    }
+}
+
+/// Draws the photographs of the list alone over those of earlier batches, with their alpha, in `photos`. It goes after `paint`,
+/// and leaves nothing else in the list.
+fn Scene.keep_photos(mut s: Scene, mut prof: Prof) needs { std.tasks.Tasks } {
+    let yes = s.photographs()
+    if yes.len() == 0 { return }
+    s.uncover(yes)
+    // how many there are before each element: a group with none is left out whole
+    let before: Vec<u32> = [0]
+    for i in 0..yes.len() { before.push(before[i] + if yes[i] { 1 } else { 0 }) }
+    for i in 0..yes.len() {
+        let o = s.ops[i]
+        // what is inside a soft mask is asked for by the photographs that use it
+        if o.level != 0 { continue }
+        let (a, b) = if o.kind == O_BEGIN { (i, o.b.to_u64()) } else if o.kind == O_END { (o.a.to_u64(), i) } else { (i, i) }
+        if before[b + 1] == before[a] && !(o.replace && o.color == 0) { s.ops[i].r = Rect {} }
+    }
+    let page = std.mem.replace(mut s.below, std.mem.take(mut s.photos))
+    let deep: Vec<Vec<u16>> = []
+    s.photos = s.render(false, mut deep, mut prof)
+    s.below = page
+}
+
+/// A picture of `w` by 40 samples, 0xRRGGBB, as object `id`.
+fn picture_of(id: u64, w: u64, sample: fn(u64, u64) -> u32) -> str {
+    let hex: Vec<u8> = []
+    for j in 0u64..40 { for i in 0..w { for shift in [20u32, 16, 12, 8, 4, 0] { hex.push_byte(b"0123456789abcdef"[(sample(i, j) >> shift & 15).to_u64()]) } } }
+    let text = str.from_utf8(hex) ?? ""
+    "$id 0 obj<</Type/XObject/Subtype/Image/BitsPerComponent 8/ColorSpace/DeviceRGB/Width $w/Height 40/Filter/ASCIIHexDecode/Length ${text.len}>>stream\n$text\nendstream endobj\n"
+}
+
+/// Little steps everywhere; black lines on white; one colour, as a strip of sky has.
+fn shaded(i: u64, j: u64) -> u32 { ((i * 5 + j * 3) % 200 + 20).to_u32() * 0x010101 + 0x100005 }
+fn ruled(i: u64, _j: u64) -> u32 { if i % 10 == 0 { 0 } else { 0xffffff } }
+fn sky(_i: u64, _j: u64) -> u32 { 0x3060a0 }
+
+/// The pixels of a page of 100 by 100 with a photograph /P, a drawing /D and a flat picture /F, and its photographs: none is [].
+fn apart_of(content: str, batch: u64) -> (Vec<u32>, Vec<u32>) needs { std.tasks.Tasks } {
+    let more = "${picture_of(5, 40, shaded)}${picture_of(6, 40, ruled)}${picture_of(7, 40, sky)}"
+    let mask = "0.5 g 0 0 100 100 re f"
+    more.push("8 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency/CS/DeviceGray>>/Length ${mask.len}>>stream\n$mask\nendstream endobj\n")
+    let d = Doc.open(page_of("/ExtGState<</H<</ca .5>>/M<</SMask<</S/Luminosity/G 8 0 R>>>>>>/XObject<</P 5 0 R/D 6 0 R/F 7 0 R>>", content, more))
+    d.apart = true
+    d.batch = batch
+    let (px, photos): (Vec<u32>, Vec<u32>) = ([], [])
+    if d.draw(0, 100, std.perf.now_ns() + 10000000000) is .Some(p) {
+        assert !p.partial
+        for strip in p.px { for c in strip { px.push(c) } }
+        for strip in p.photos { for c in strip { photos.push(c) } }
+    }
+    assert px.len() == 10000 && (photos.len() == 0 || photos.len() == 10000)
+    (px, photos)
+}
+
+/// Rows go from the top.
+fn alpha_at(photos: [u32], x: u64, y: u64) -> u32 { if photos.len() == 0 { 0 } else { photos[y * 100 + x] >> 24 } }
+
+const ONE_BATCH: u64 = 4000000
+
+test "a photograph comes apart as it is seen, and a drawing does not" {
+    provide { std.tasks.PoolTasks } {
+        let (px, photos) = apart_of("0 1 0 rg 0 0 100 100 re f q 40 0 0 40 5 5 cm /P Do Q q 40 0 0 40 55 5 cm /D Do Q", ONE_BATCH)
+        for y in 56u64..94 { for x in 6u64..44 { assert photos[y * 100 + x] == px[y * 100 + x] && alpha_at(photos, x, y) == 255 } }
+        assert alpha_at(photos, 75, 75) == 0 && alpha_at(photos, 20, 20) == 0
+        assert apart_of("q 40 0 0 40 55 5 cm /D Do Q 0 0 9 9 re f", ONE_BATCH).1.len() == 0
+        // under a clip, turned, and in a soft mask
+        photos = apart_of("20 20 10 10 re W n q 40 0 0 40 5 5 cm /P Do Q", ONE_BATCH).1
+        assert alpha_at(photos, 25, 75) == 255 && alpha_at(photos, 15, 75) == 0 && alpha_at(photos, 25, 60) == 0
+        photos = apart_of("q 28 28 -28 28 50 10 cm /P Do Q", ONE_BATCH).1
+        assert alpha_at(photos, 50, 62) == 255 && alpha_at(photos, 26, 38) == 0 && alpha_at(photos, 74, 86) == 0
+        photos = apart_of("/M gs q 40 0 0 40 5 5 cm /P Do Q", ONE_BATCH).1
+        assert alpha_at(photos, 20, 75) > 110 && alpha_at(photos, 20, 75) < 145
+    }
+}
+
+test "a label belongs to its photograph, and what goes over the edge hides it" {
+    provide { std.tasks.PoolTasks } {
+        let photo = "q 40 0 0 40 5 5 cm /P Do Q 1 g"
+        let (px, photos) = apart_of("$photo 10 10 10 10 re f", ONE_BATCH)
+        assert alpha_at(photos, 15, 85) == 255 && px[85 * 100 + 15] == 0xffffffff
+        photos = apart_of("$photo 35 10 40 10 re f", ONE_BATCH).1
+        assert alpha_at(photos, 40, 85) == 0 && alpha_at(photos, 30, 85) == 255 && alpha_at(photos, 40, 70) == 255
+        // what lets it through does not hide it
+        photos = apart_of("$photo /H gs 35 10 40 10 re f", ONE_BATCH).1
+        assert alpha_at(photos, 40, 85) == 255
+        // a faint one is a background for the text over it
+        assert apart_of("/H gs $photo", ONE_BATCH).1.len() == 0
+    }
+}
+
+test "the pieces of a photograph stay together" {
+    provide { std.tasks.PoolTasks } {
+        let flat = "q 40 0 0 20 5 45 cm /F Do Q"
+        assert apart_of(flat, ONE_BATCH).1.len() == 0
+        assert alpha_at(apart_of("$flat q 40 0 0 40 5 5 cm /P Do Q", ONE_BATCH).1, 20, 45) == 255
+        // it only lies beside it, with no side in common
+        assert alpha_at(apart_of("$flat q 30 0 0 40 9 5 cm /P Do Q", ONE_BATCH).1, 20, 45) == 0
+    }
+}
+
+test "photographs are the same whether a page is painted at once or in batches" {
+    provide { std.tasks.PoolTasks } {
+        let page = "0 1 0 rg 0 0 100 100 re f q 40 0 0 40 5 5 cm /P Do Q 1 g 10 10 10 10 re f q 40 0 0 40 55 55 cm /P Do Q 0 0 5 5 re f 90 90 5 5 re f"
+        let (px, photos) = apart_of(page, ONE_BATCH)
+        let (px2, photos2) = apart_of(page, 1)
+        assert px == px2 && photos == photos2 && photos.len() == 10000
+    }
+}
+
+test "photographs that several threads read are found too" {
+    let more = ""
+    let content = ""
+    for k in 0u64..4 {
+        more.push(picture_of(5 + k, 2000, shaded))
+        content.push("q 40 0 0 20 5 ${5 + k * 24} cm /P$k Do Q ")
+    }
+    provide { std.tasks.PoolTasks } {
+        let d = Doc.open(page_of("/XObject<</P0 5 0 R/P1 6 0 R/P2 7 0 R/P3 8 0 R>>", content, more))
+        d.apart = true
+        let found: u64 = 0
+        if d.draw(0, 1500, std.perf.now_ns() + 10000000000) is .Some(p) {
+            if p.photos.len() > 0 {
+                for k in 0u64..4 {
+                    // the middle of each one
+                    let y = 1500 - (15 + k * 24) * 15
+                    if p.photos[y / BAND][y % BAND * p.w + 375] >> 24 == 255 { found += 1 }
+                }
+            }
+        }
+        assert found == 4
+    }
+}
+
+test "a photograph in a group of many shapes is one in each large copy" {
+    let text = "q 100 0 0 100 0 0 cm /P Do Q "
+    for _i in 0..30000 { text.push("0 0 1 .001 re ") }
+    text.push("f")
+    let more = "${picture_of(5, 40, shaded)}6 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency/I true>>/Resources<</XObject<</P 5 0 R>>>>/Length ${text.len}>>stream\n$text\nendstream endobj\n"
+    let content = ""
+    for (x, y) in [(5u64, 5u64), (55, 5), (5, 55), (55, 55)] { content.push("q .4 0 0 .4 $x $y cm /G Do Q ") }
+    provide { std.tasks.PoolTasks } {
+        let d = Doc.open(page_of("/XObject<</G 6 0 R>>", content, more))
+        d.apart = true
+        let p = d.draw(0, 450, std.perf.now_ns() + 10000000000) ?? return assert false
+        assert p.photos.len() > 0
+        for y in [110u64, 340] { for x in [110u64, 340] { assert p.photos[y / BAND][y % BAND * p.w + x] >> 24 == 255 } }
+    }
+}

@@ -1,0 +1,215 @@
+/// Choosing among many lines by a few letters, as in fzf: documents by their path, highlights by their text, entries of a
+/// table of contents. The scores are those of Blood's own `fuzzy` package; here accents and signs lose their dress first, and the work is cut into frames.
+namespace reader
+
+/// How many lines are looked at between two looks at the clock: some 0.1 ms.
+const LINES_AT_ONCE: u64 = 64
+
+/// A line that a query keeps. `length` settles which of two equals comes first.
+@derive(Copy)
+struct Choice { line: u64, score: i64, length: u64 }
+
+fn Choice.beats(a: Choice, b: Choice) -> bool {
+    if a.score != b.score { return a.score > b.score }
+    if a.length != b.length { return a.length < b.length }
+    a.line < b.line
+}
+
+/// One word of a query, ready to be looked for. `anchor` is there when its letters have to be together.
+struct Sought { word: str, negate: bool, fold: fuzzy.CaseFold, anchor: Option<fuzzy.Anchor>, slot: fuzzy.AnchorSlot }
+
+/// Filters its lines a little in each frame: `look_for` begins, `advance` goes on, and `best` has the best so far.
+struct Picker {
+    /// The lines in their plain form, sign for sign.
+    lines: Vec<str> = []
+    /// How many of the best lines are kept in order.
+    limit: u64
+    query: str = ""
+    words: Vec<Sought> = []
+    /// Lines still to be looked at, from `next` on, and those that the query kept.
+    todo: Vec<u32> = []
+    next: u64 = 0
+    kept: Vec<u32> = []
+    best: Vec<Choice> = []
+    matcher: fuzzy.Matcher
+}
+
+/// Each sign in its plain form, but capitals, which say where words begin, stay. One sign gives one, so a place in the plain
+/// line is the same in the line that is shown.
+fn undressed(line: str) -> str {
+    let out = ""
+    for c in line.chars() {
+        let bare = plain(c.to_u64().to_u32())
+        std.text.push_scalar(mut out, if bare == 0 { c.to_u64().to_u32() } else { bare })
+    }
+    out
+}
+
+/// It begins with an empty query, that keeps all the lines in their order.
+fn Picker.new(lines: [str], limit: u64) -> Picker {
+    Picker { lines: [undressed(line) for line in lines], limit, todo: [n.to_u32() for n in 0..lines.len()], matcher: fuzzy.Matcher.new(.Smart) }
+}
+
+/// One more line, after the others.
+fn Picker.add(mut p: Picker, line: str) {
+    p.todo.push(p.lines.len().to_u32())
+    p.lines.push(undressed(line))
+}
+
+/// The query as the lines are, without the accents that stand by themselves.
+fn undressed_query(query: str) -> str {
+    let out = ""
+    for c in query.chars() { if plain(c.to_u64().to_u32()) != 0 { std.text.push_char(mut out, c) } }
+    undressed(out)
+}
+
+fn Sought.of(term: fuzzy.Term) -> Sought {
+    let fold = fuzzy.fold_of(.Smart, term.text)
+    let anchor: Option<fuzzy.Anchor> = match term.kind {
+        .Fuzzy => .None
+        .Exact => .Some(.Exact)
+        .Boundary => .Some(.Boundary)
+        .Prefix => .Some(.Prefix)
+        .Suffix => .Some(.Suffix)
+        .Whole => .Some(.Whole)
+    }
+    Sought { word: term.text.clone(), negate: term.negate, fold, anchor, slot: fuzzy.AnchorSlot.new(term.text, fold) }
+}
+
+/// Whether what `query` keeps was all kept by `old` already: it has more letters, and no sign that means something else.
+fn narrower(query: str, old: str) -> bool {
+    for u in query.chars() { if u == '!' || u == '\'' || u == '^' || u == '$' || u == '\\' { return false } }
+    query.starts_with(old)
+}
+
+/// Looks for a query from now on. All of its words have to be in a line, in any order; as in fzf, `'word` asks for its
+/// letters together, `^word` and `word$` for a beginning and an end, and `!word` for lines without it. With one more letter,
+/// only the lines that were kept are looked at again.
+fn Picker.look_for(mut p: Picker, query: str) {
+    let asked = undressed_query(query)
+    if asked == p.query { return }
+    if narrower(asked, p.query) {
+        for i in p.next..p.todo.len() { p.kept.push(p.todo[i]) }
+        p.todo = std.mem.take(mut p.kept)
+    } else { p.todo = [n.to_u32() for n in 0..p.lines.len()] }
+    p.next = 0
+    p.kept.clear()
+    p.best.clear()
+    p.words = [Sought.of(term) for term in fuzzy.parse_terms(asked, .Fuzzy)]
+    p.query = move asked
+}
+
+/// Looks at lines until the time `until`. True if there are more. `kept.len()` says how many were kept, `next` of
+/// `todo.len()` how far it is.
+fn Picker.advance(mut p: Picker, until: u64) -> bool {
+    while p.next < p.todo.len() {
+        if p.next % LINES_AT_ONCE == 0 && std.perf.now_ns() >= until { return true }
+        let line = p.todo[p.next].to_u64()
+        p.next += 1
+        let score = p.score(line) ?? continue
+        p.kept.push(line.to_u32())
+        // without a query the order is the one given
+        let length = if p.words.len() == 0 { 0 } else { p.lines[line].len() }
+        p.best.insert_top_k(Choice { line, score, length }, p.limit) { (a: Choice, b: Choice) -> bool => a.beats(b) }
+    }
+    false
+}
+
+/// The sum of what the words score in a line, or none if one of them is missing.
+fn Picker.score(mut p: Picker, line: u64) -> Option<i64> {
+    let sum: i64 = 0
+    for i in 0..p.words.len() {
+        let w = p.words[i]
+        let got = if w.anchor is .Some(anchor) { p.matcher.anchored_score(w.slot, p.lines[line], anchor) } else { p.matcher.score_only_folded(w.word, p.lines[line], w.fold) }
+        if got is .Some(_) == w.negate { return .None }
+        sum += got ?? 0
+    }
+    .Some(sum)
+}
+
+/// The signs of a line that the query matched, in order, to be shown. Only for the lines on the screen.
+fn Picker.matched(mut p: Picker, line: u64) -> Vec<u64> {
+    let bytes: Vec<u64> = []
+    for i in 0..p.words.len() {
+        let w = p.words[i]
+        if w.negate { continue }
+        if w.anchor is .Some(anchor) {
+            if p.matcher.anchored_span(w.slot, p.lines[line], anchor) is .Some(span) { for at in span.start..span.end { bytes.push(at) } }
+        } else { let _ = p.matcher.match_indices_folded_into(w.word, p.lines[line], w.fold, mut bytes) }
+    }
+    let signs: Vec<u64> = []
+    let sign: u64 = 0
+    for (at, _) in p.lines[line].char_indices() {
+        if bytes.contains(at) { signs.push(sign) }
+        sign += 1
+    }
+    signs
+}
+
+priv fn Picker.finish(mut p: Picker) { while p.advance(std.u64.MAX) {} }
+
+/// The places of the lines that a query keeps, best first.
+priv fn Picker.order(mut p: Picker, query: str) -> Vec<u64> {
+    p.look_for(query)
+    p.finish()
+    [c.line for c in p.best]
+}
+
+test "fuzzy: smartcase, several words in any order, and accents typed or not" {
+    let p = Picker.new(["papers/Attention.pdf", "papers/attention notes.pdf", "books/Poincar\u{e9} \u{2013} Erdo\u{30b}s.pdf"], 100)
+    assert p.order("Att") == [0]
+    // the same case is a little better
+    assert p.order("att") == [1, 0]
+    assert p.order("notes papers") == [1]
+    // a capital begins a word
+    let nets = Picker.new(["deepnet", "deepNet"], 9)
+    assert nets.order("dn") == [1, 0]
+    assert p.order("notes books").len() == 0
+    assert p.order("poincare") == [2]
+    assert p.order("Poincare\u{301} - erd\u{151}s") == [2]
+    assert p.order("!attention") == [2]
+    assert p.order("'tention ^papers pdf$ !notes") == [0]
+}
+
+test "fuzzy: equals keep the shorter first and then their order, and no query the order alone" {
+    let lines: Vec<str> = ["b/onex", "a/one", "b/one", "a/onexx"]
+    assert Picker.new(lines, 100).lines.len() == 4
+    let p = Picker.new(lines, 100)
+    assert p.order("one") == [1, 2, 0, 3]
+    assert p.order("") == [0, 1, 2, 3]
+    let few = Picker.new(lines, 2)
+    assert few.order("one") == [1, 2]
+    assert few.kept.len() == 4
+    let none = Picker.new([], 5)
+    assert none.order("a").len() == 0
+}
+
+test "fuzzy: typing letter by letter, even before it is done, ends as if typed at once" {
+    let lines: Vec<str> = ["${n * 7919 % 1000} ${["Graph", "graph", "gap", "paragraph"][n % 4]} ${n}" for n in 0..1000]
+    let p = Picker.new(lines, 1000)
+    for typed in ["g", "gr", "gra", "gra 1", "gra 12", "gra 1", "Gra", "gra !1", "gra !12", "'gr", "g$", "g"] {
+        // some lines are left for later
+        let _ = p.advance(0)
+        for _n in 0..100 { if p.next < p.todo.len() { let _ = p.score(p.todo[p.next].to_u64()) } }
+        p.look_for(typed)
+        let fresh = Picker.new(lines, 1000)
+        assert p.order(typed) == fresh.order(typed)
+    }
+    p.look_for("gr")
+    assert p.advance(0)
+    assert p.best.len() == 0
+}
+
+test "fuzzy: the signs matched are places in the line that is shown" {
+    let p = Picker.new(["\u{dc}ber \u{3b1}\u{2013}Zerfall", ""], 100)
+    p.look_for("ze")
+    assert p.matched(0) == [7, 8]
+    p.look_for("fall ber")
+    assert p.matched(0) == [1, 2, 3, 10, 11, 12, 13]
+    p.look_for("^ub \u{3b1}- !x")
+    assert p.matched(0) == [0, 1, 5, 6]
+    p.look_for("xyz")
+    assert p.matched(0).len() == 0
+    p.look_for("a")
+    assert p.matched(1).len() == 0
+}

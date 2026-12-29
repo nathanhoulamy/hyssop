@@ -1,0 +1,286 @@
+/// The drawn pages: which ones to ask for, and what the graphics card has of them. They are kept as the engine packs them, and only
+/// what is seen, or can be in a moment, is unpacked for the graphics card. What is shown of a page stays until its replacement is
+/// there. A small picture of a page is kept beside the sharp one, for when that has to go.
+namespace reader
+
+/// Bands of a page that are one image on the graphics card. The more there are, the more of an image is out of sight, and the toolkit
+/// holds 256 images at once.
+const STRIP_BANDS: u64 = 8
+/// Pixels above and below the window: a strip no further away than this is made ready for when it comes, and one that is further than
+/// the other goes again. More than a wide window can get higher while it is dragged from one frame to the next.
+const NEAR: f64 = 256.0
+const FAR: f64 = 768.0
+/// Pages kept drawn on each side of what is seen.
+const AROUND: u64 = 2
+/// Pages further than this from what is seen are dropped. More than `AROUND`, or a small movement back draws them again.
+const KEPT: u64 = AROUND + 2
+
+/// Some rows of a page on the graphics card: the columns with something on them, or no image if there are none.
+@derive(Copy)
+struct OnCard { left: u64, width: u64, image: Option<ui.ImageId> }
+
+/// A drawn page, packed, and those of its strips that are on the graphics card.
+struct Sheet {
+    page: u64
+    look: Look = ORIGINAL
+    /// Of the size of a preview. It is shown for as long as there is no other of its page.
+    small: bool = false
+    /// The file says something else since it was drawn.
+    outdated: bool = false
+    picture: Picture
+    strips: Vec<Option<OnCard>> = []
+}
+
+/// Bands in each strip but the last. A small picture is one, as a small page may be among many.
+fn Sheet.strip_bands(s: Sheet) -> u64 { if s.small { s.picture.bands.len() } else { STRIP_BANDS } }
+
+/// The rows of a strip.
+fn Sheet.rows_of(s: Sheet, k: u64) -> (u64, u64) { (k * s.strip_bands() * BAND_ROWS, std.num.min((k + 1) * s.strip_bands() * BAND_ROWS, s.picture.height)) }
+
+/// Whether it shows the file as it is, in these colours.
+fn Sheet.is_of(s: Sheet, look: Look) -> bool { !s.outdated && s.look == look }
+
+fn Sheet.fits(s: Sheet, look: Look, size: PageSize) -> bool { s.is_of(look) && s.picture.width == size.width.to_u64() && s.picture.height == size.height.to_u64() }
+
+/// Lets go of what the graphics card has of it.
+fn Sheet.release(mut s: Sheet, mut sh: ui.Window) needs { ui.WindowHost } { for k in 0..s.strips.len() { s.release_strip(mut sh, k) } }
+
+fn Sheet.release_strip(mut s: Sheet, mut sh: ui.Window, k: u64) needs { ui.WindowHost } {
+    if s.strips[k] is .Some(strip) { if strip.image is .Some(id) { sh.release_image(id) } }
+    s.strips[k] = .None
+}
+
+fn Sheet.upload_strip(mut s: Sheet, mut sh: ui.Window, k: u64) needs { ui.WindowHost } {
+    let first = k * s.strip_bands()
+    let part = s.picture.unpack(first, std.num.min(s.strip_bands(), s.picture.bands.len() - first), true)
+    s.strips[k] = .Some(if part is .Some(p) { OnCard { left: p.left, width: p.width, image: .Some(sh.upload_image(p.pixels.view_of(), p.width, p.height)) } } else { OnCard { left: 0, width: 0, image: .None } })
+}
+
+struct Sheets {
+    /// Of a page one that is small and one that is not at most.
+    all: Vec<Sheet> = []
+    /// The colours that pages are wanted in now. One in other colours stays until its replacement comes.
+    look: Look = ORIGINAL
+}
+
+/// The one that is shown of a page: the small one only if there is no other.
+fn Sheets.index_of(s: Sheets, page: u64) -> Option<u64> { if s.find(page, false) is .Some(i) { .Some(i) } else { s.find(page, true) } }
+
+priv fn Sheets.find(s: Sheets, page: u64, small: bool) -> Option<u64> { s.all.find_index { (one: Sheet) -> bool => one.page == page && one.small == small } }
+
+/// Whether nothing better has to be drawn.
+fn Sheets.is_sharp(s: Sheets, page: u64, size: PageSize) -> bool { if s.index_of(page) is .Some(i) { s.all[i].fits(s.look, size) } else { false } }
+
+/// Whether there is something to show for a page.
+fn Sheets.has_any(s: Sheets, page: u64) -> bool { s.index_of(page) is .Some(_) }
+
+/// The same, and it is no small picture.
+fn Sheets.has_large(s: Sheets, page: u64) -> bool { s.find(page, false) is .Some(_) }
+
+/// Whether there is a small picture of a page in the colours of now.
+fn Sheets.has_small(s: Sheets, page: u64) -> bool { if s.find(page, true) is .Some(i) { s.all[i].is_of(s.look) } else { false } }
+
+/// Whether what is shown of a page is there, and in the colours of now.
+fn Sheets.is_there(s: Sheets, page: u64) -> bool { if s.index_of(page) is .Some(i) { s.all[i].look == s.look } else { false } }
+
+/// Has a page drawn again, which is shown as it was until then.
+fn Sheets.outdate(mut s: Sheets, page: u64) { for i in 0..s.all.len() { if s.all[i].page == page { s.all[i].outdated = true } } }
+
+/// Pages to have ready: those that are seen, and then those around, first the way things move.
+fn pages_to_prepare(view: Viewport) -> Vec<u64> {
+    let (first, end) = view.visible()
+    let out: Vec<u64> = [n for n in first..end]
+    for i in 1..=AROUND {
+        let after: Option<u64> = if end - 1 + i < view.pages.len() { .Some(end - 1 + i) } else { .None }
+        let before: Option<u64> = if first >= i { .Some(first - i) } else { .None }
+        for next in (if view.left < 0.0 { [before, after] } else { [after, before] }) { if next is .Some(n) { out.push(n) } }
+    }
+    out
+}
+
+/// Pages that zooming out can bring into view before they are drawn, the nearest first: a small picture of each is enough until
+/// then.
+fn pages_in_reach(view: Viewport) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..view.reach() {
+        if view.page + i < view.pages.len() { out.push(view.page + i) }
+        if view.page > i { out.push(view.page - i - 1) }
+    }
+    out
+}
+
+/// Whether a sheet is worth its memory: near to what is seen each one is, and further away a small one.
+fn is_kept(view: Viewport, page: u64, small: bool) -> bool {
+    let (first, end) = view.visible()
+    page + KEPT >= first && page < end + KEPT || small && pages_in_reach(view).contains(page)
+}
+
+/// Takes a drawn page in the place of what was shown of it. A small one of the size that is wanted is all it takes.
+fn Sheets.add(mut s: Sheets, mut sh: ui.Window, view: Viewport, move sheet: Sheet) needs { ui.WindowHost } {
+    let wanted = view.size(sheet.page)
+    // unless the zoom has gone back to the size that is shown
+    if sheet.small || !s.is_sharp(sheet.page, wanted) {
+        let alone = sheet.small && sheet.fits(s.look, wanted)
+        s.drop_all(mut sh) { (one: Sheet) -> bool => one.page == sheet.page && (alone || one.small == sheet.small) }
+        sheet.strips = Vec.filled((sheet.picture.bands.len() + sheet.strip_bands() - 1) / sheet.strip_bands(), .None)
+        s.all.push(move sheet)
+    }
+    s.drop_all(mut sh) { (one: Sheet) -> bool => !is_kept(view, one.page, one.small) }
+}
+
+priv fn Sheets.drop_all(mut s: Sheets, mut sh: ui.Window, goes: |Sheet| -> bool) needs { ui.WindowHost } {
+    let i: u64 = 0
+    while i < s.all.len() { if goes(s.all[i]) {
+        s.all[i].release(mut sh)
+        let _ = s.all.try_remove(i)
+    } else { i += 1 } }
+}
+
+/// What a tab keeps of its pages while it is not seen: nothing, what does not take much memory, or all that was seen.
+@derive(Copy, Eq)
+enum Kept { Nothing, Light, All }
+
+/// Packed, a page of text and drawings takes less than this, and a coloured scan more.
+const LIGHT: u64 = 3_000_000
+
+/// Lets go of all but the pages `first..end` while nobody looks, and of those that take much memory unless they are to stay sharp.
+fn Sheets.rest(mut s: Sheets, mut sh: ui.Window, first: u64, end: u64, sharp: bool) needs { ui.WindowHost } {
+    s.drop_all(mut sh) { (one: Sheet) -> bool => one.page < first || one.page >= end || !sharp && !one.small && one.picture.bytes.len() > LIGHT }
+}
+
+/// Lets go of what the graphics card has of them. It is there again in the turn in which they are seen.
+fn Sheets.leave_card(mut s: Sheets, mut sh: ui.Window) needs { ui.WindowHost } { for i in 0..s.all.len() { s.all[i].release(mut sh) } }
+
+/// The top of a page in the window, and how many pixels a row of its picture takes there. None if that is not shown.
+fn Sheets.placed(s: Sheets, view: Viewport, i: u64) -> Option<(f64, f64)> {
+    let page = s.all[i].page
+    if s.index_of(page) != .Some(i) || view.fitted && page != view.page { return .None }
+    // all of a slide is seen
+    .Some(if view.fitted { (0.0, 0.0) } else { (view.top_of(page), view.size(page).height / s.all[i].picture.height.to_f64()) })
+}
+
+/// How many pixels are between a strip and what is seen in this height.
+fn Sheet.distance(s: Sheet, place: (f64, f64), height: f64, k: u64) -> f64 {
+    let (from, to) = s.rows_of(k)
+    std.f64.max(std.f64.max(place.0 + from.to_f64() * place.1 - height, 0.0 - place.0 - to.to_f64() * place.1), 0.0)
+}
+
+/// Gives the graphics card all that is seen in this height, and one strip of what is near, and lets go of what is far. True if there is
+/// more that is near.
+fn Sheets.settle(mut s: Sheets, mut sh: ui.Window, view: Viewport, height: f64) -> bool needs { ui.WindowHost } {
+    let (given, more) = (false, false)
+    for i in 0..s.all.len() {
+        let place = s.placed(view, i)
+        for k in 0..s.all[i].strips.len() {
+            let away = if place is .Some(at) { s.all[i].distance(at, height, k) } else { std.f64.INFINITY }
+            let there = s.all[i].strips[k] is .Some(_)
+            if away > FAR { if there { s.all[i].release_strip(mut sh, k) } } else if !there && away <= NEAR {
+                if away > 0.0 && given { more = true } else {
+                    given = given || away > 0.0
+                    s.all[i].upload_strip(mut sh, k)
+                }
+            }
+        }
+    }
+    more
+}
+
+/// Whether the graphics card has all that is seen of a page.
+fn Sheets.is_settled(s: Sheets, view: Viewport, i: u64) -> bool {
+    let place = s.placed(view, i) ?? return true
+    for k in 0..s.all[i].strips.len() { if s.all[i].strips[k] is .None && s.all[i].distance(place, view.height, k) == 0.0 { return false } }
+    true
+}
+
+test "sheets: what is seen comes first, then what is ahead" {
+    let view = Viewport { pages: Vec.filled<(f64, f64)>(9, (100.0, 200.0)), width: 100.0, height: 150.0 }
+    view.go(4, 0.0)
+    assert pages_to_prepare(view) == [4, 5, 3, 6, 2]
+    view.left = -10.0
+    assert pages_to_prepare(view) == [4, 3, 5, 2, 6]
+    view.go(0, 0.0)
+    assert pages_to_prepare(view) == [0, 1, 2]
+}
+
+/// A square page all of one grey, as the engine packs it.
+priv fn blank_sheet(page: u64, side: u64) -> Sheet {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(0)
+    let bands = bands_in(side)
+    for _i in 0..bands { bytes.push_bytes(pack_band(Vec.filled<u32>(side * std.num.min(BAND_ROWS, side), 0xff808080), side).view_of()) }
+    Sheet { page, picture: Picture.of(side, side, 0, move bytes) ?? Picture {} }
+}
+
+priv fn Sheets.on_card(s: Sheets) -> u64 {
+    let out: u64 = 0
+    for one in s.all { for strip in one.strips { if strip is .Some(_) { out += 1 } } }
+    out
+}
+
+test "sheets: the graphics card has what is seen at once, then what is near, and no more" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let side = STRIP_BANDS * BAND_ROWS * 8
+        let view = Viewport { pages: Vec.filled<(f64, f64)>(9, (100.0, 100.0)), width: side.to_f64(), height: 300.0, gap: 0.0 }
+        let sheets = Sheets {}
+        for page in 0..3u64 { sheets.add(mut sh, view, blank_sheet(page, side)) }
+        assert sheets.is_sharp(0, view.size(0)) && !sheets.is_settled(view, 0) && sheets.is_settled(view, 1)
+        // two strips are seen, and a third is near
+        assert !sheets.settle(mut sh, view, view.height) && sheets.is_settled(view, 0) && sheets.on_card() == 3
+        view.go(1, 0.0)
+        // and with it the last two of the page above, one in each turn
+        assert sheets.settle(mut sh, view, view.height) && sheets.is_settled(view, 1) && sheets.on_card() == 4
+        assert !sheets.settle(mut sh, view, view.height) && sheets.on_card() == 5
+        // a little back, and nothing has to go or to come
+        view.go(1, 10.0)
+        assert !sheets.settle(mut sh, view, view.height) && sheets.on_card() == 5
+        sheets.leave_card(mut sh)
+        assert sheets.on_card() == 0 && !sheets.is_settled(view, 1)
+        // a slide is seen as a whole, and alone
+        view.fitted = true
+        assert !sheets.settle(mut sh, view, view.height) && sheets.on_card() == 8
+    }
+}
+
+test "sheets: a small picture stays beside the sharp one, and is not shown then" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let view = Viewport { pages: Vec.filled<(f64, f64)>(9, (100.0, 100.0)), width: 80.0, height: 80.0 }
+        let sheets = Sheets {}
+        for page in 0..2u64 {
+            sheets.add(mut sh, view, Sheet { small: true, ..blank_sheet(page, 20) })
+            assert sheets.is_there(page) && !sheets.is_sharp(page, view.size(page)) && !sheets.has_large(page)
+            sheets.add(mut sh, view, blank_sheet(page, 80))
+            assert sheets.is_sharp(page, view.size(page)) && sheets.has_small(page)
+        }
+        assert sheets.all.len() == 4
+        // one of another size takes the place of the sharp one, but not if that fits again
+        sheets.add(mut sh, view, blank_sheet(0, 40))
+        assert sheets.is_sharp(0, view.size(0)) && sheets.all.len() == 4
+        sheets.outdate(0)
+        assert !sheets.is_sharp(0, view.size(0)) && sheets.has_any(0) && !sheets.has_small(0)
+        sheets.add(mut sh, view, blank_sheet(0, 40))
+        assert sheets.all.len() == 4 && sheets.has_large(0) && !sheets.is_sharp(0, view.size(0))
+        sheets.rest(mut sh, 1, 2, false)
+        assert sheets.all.len() == 2 && sheets.is_sharp(1, view.size(1))
+        // at the smallest zoom the small one is the sharp one, and all it takes
+        view.zoom = SMALLEST_ZOOM
+        sheets.add(mut sh, view, Sheet { small: true, ..blank_sheet(1, 20) })
+        assert sheets.all.len() == 1 && sheets.is_sharp(1, view.size(1))
+        sheets.look = Look { kept: false }
+        assert !sheets.is_sharp(1, view.size(1)) && !sheets.is_there(1) && !sheets.has_small(1) && sheets.has_any(1)
+    }
+}
+
+test "sheets: all that is seen is kept, and far away only what is small" {
+    let view = Viewport { pages: Vec.filled<(f64, f64)>(50, (100.0, 100.0)), width: 400.0, height: 1200.0, zoom: SMALLEST_ZOOM }
+    view.go(20, 0.0)
+    let (first, end) = view.visible()
+    assert end - first > KEPT * 2
+    for page in first..end { assert is_kept(view, page, false) }
+    view.zoom_by(4.0)
+    assert view.zoom == 1.0
+    for page in first..end { assert is_kept(view, page, true) }
+    assert pages_in_reach(view).view_of()[0..4] == [20u64, 19, 21, 18]
+    assert !is_kept(view, end - 1, false) && !is_kept(view, 49, true)
+}

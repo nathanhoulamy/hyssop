@@ -1,0 +1,262 @@
+/// The plain form of a text, in which phrases are looked for: small letters without accents, one blank between words, and
+/// nothing left of what a printer adds. The way back to the letters is kept. Nothing here knows about windows or processes.
+namespace reader
+
+/// The letters without accents of U+00C0 to U+024F, of U+1E00 to U+1EFF and of the letterlike signs U+2102 to U+2134.
+/// '?' where there is none.
+const LATIN: [u8; 400] = b"AAAAAA?CEEEEIIIIDNOOOOO?OUUUUY??aaaaaa?ceeeeiiiidnooooo?ouuuuy?yAaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIi??JjKk?LlLlLl??LlNnNnNnn??OoOoOo??RrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs????????????????????????????????Oo?????????????Uu????????????????????????????AaIiOoUuUuUuUuUu?AaAa????GgKkOoOo??j???Gg??NnAa????AaAaEeEeIiIiOoOoRrRrUuUuSsTt??Hh??????AaEeOoOoOoOoYy????????????????????????????"
+const LATIN_MORE: [u8; 256] = b"AaBbBbBbCcDdDdDdDdDdEeEeEeEeEeFfGgHhHhHhHhHhIiIiKkKkKkLlLlLlLlMmMmMmNnNnNnNnOoOoOoOoPpPpRrRrRrRrSsSsSsSsSsTtTtTtTtUuUuUuUuUuVvVvWwWwWwWwWwXxXxYyZzZzZzhtwy?s????AaAaAaAaAaAaAaAaAaAaAaAaEeEeEeEeEeEeEeEeIiIiOoOoOoOoOoOoOoOoOoOoOoOoUuUuUuUuUuUuUuYyYyYyYy??????"
+const LETTERLIKE: [u8; 51] = b"C???????gHHHh?IILl?N???PQRRR??????Z???Z?KABC?eEF?Mo"
+
+/// Signs that stand for another one: Greek with accents and in its other shapes, and those of mathematics that have a key.
+/// ponytail: Greek with breathings (U+1F00 to U+1FFF) keeps them.
+const SAME: [(u32, u32); 41] = [(0xb5, 0x3bc), (0x386, 0x391), (0x388, 0x395), (0x389, 0x397), (0x38a, 0x399), (0x38c, 0x39f), (0x38e, 0x3a5), (0x38f, 0x3a9), (0x390, 0x3b9), (0x3aa, 0x399), (0x3ab, 0x3a5), (0x3ac, 0x3b1), (0x3ad, 0x3b5), (0x3ae, 0x3b7), (0x3af, 0x3b9), (0x3b0, 0x3c5), (0x3c2, 0x3c3), (0x3ca, 0x3b9), (0x3cb, 0x3c5), (0x3cc, 0x3bf), (0x3cd, 0x3c5), (0x3ce, 0x3c9), (0x3d0, 0x3b2), (0x3d1, 0x3b8), (0x3d5, 0x3c6), (0x3d6, 0x3c0), (0x3f0, 0x3ba), (0x3f1, 0x3c1), (0x3f2, 0x3c3), (0x3f4, 0x398), (0x3f5, 0x3b5), (0x3f9, 0x3a3), (0x2126, 0x3a9), (0x2206, 0x394), (0x220f, 0x3a0), (0x2211, 0x3a3), (0x2217, 0x2a), (0x223c, 0x7e), (0x2223, 0x7c), (0x2215, 0x2f), (0x2044, 0x2f)]
+
+/// An accent that stands by itself beside its letter, as old fonts have it.
+fn loose_accent(u: u32) -> bool { u == 0xa8 || u == 0xaf || u == 0xb4 || u == 0xb8 || u >= 0x2c6 && u <= 0x2cb || u >= 0x2d8 && u <= 0x2dd }
+
+/// An accent that Unicode puts on the letter before it. The stroke of "not equal" is no accent: it changes what is said.
+fn combining(u: u32) -> bool { u >= 0x300 && u < 0x370 && u != STROKE || u >= 0x20d0 && u < 0x20f1 }
+
+const STROKE: u32 = 0x338
+
+fn hyphen(u: u32) -> bool { u == '-' || u >= 0x2010 && u <= 0x2015 || u == 0x2212 || u == 0xfe58 || u == 0xfe63 || u == 0xff0d }
+
+/// The common letter of one of the mathematical alphabets, U+1D400 to U+1D7FF.
+fn math_letter(u: u32) -> u32 {
+    if u < 0x1d6a4 {
+        let i = (u - 0x1d400) % 52
+        return if i < 26 { 65 + i } else { 71 + i }
+    }
+    if u < 0x1d6a8 { return if u == 0x1d6a4 { 'i' } else { 'j' } }
+    if u >= 0x1d7ce { return 48 + (u - 0x1d7ce) % 10 }
+    let i = (u - 0x1d6a8) % 58
+    if i == 17 { return 0x398 }
+    if i < 25 { return 0x391 + i }
+    if i == 25 { return 0x2207 }
+    if i < 51 { return if i == 43 { 0x3c3 } else { 0x3b1 + i - 26 } }
+    [0x2202u32, 0x3b5, 0x3b8, 0x3ba, 0x3c6, 0x3c1, 0x3c0][(i - 51).to_u64()]
+}
+
+/// The sign that stands for `u` when only what it says matters: 32 for any blank, 0 for what is not a letter by itself.
+/// Capitals stay.
+fn plain(u: u32) -> u32 {
+    if u <= 32 || u == 0xa0 { return 32 }
+    if u < 127 { return if u == '`' { 39 } else { u } }
+    if hyphen(u) { return '-' }
+    if u >= 0x2018 && u <= 0x201b || u == 0x2032 || u == 0x2039 || u == 0x203a { return 39 }
+    if u >= 0x201c && u <= 0x201f || u == 0x2033 || u == 0xab || u == 0xbb { return 34 }
+    if loose_accent(u) || combining(u) || u == 0xad || u >= 0x200b && u <= 0x200f || u >= 0x2060 && u < 0x2070 || u == 0xfeff { return 0 }
+    if u >= 0x1d400 && u < 0x1d800 { return math_letter(u) }
+    if u > 0xff00 && u < 0xff5f { return plain(u - 0xfee0) }
+    if u == 0xb9 || u == 0xb2 || u == 0xb3 { return if u == 0xb9 { '1' } else { u - 0x80 } }
+    if u == 0x2070 || u >= 0x2074 && u < 0x207a { return u - 0x2040 }
+    if u >= 0x2080 && u < 0x208a { return u - 0x2050 }
+    let bare = if u >= 0xc0 && u < 0x250 { LATIN[(u - 0xc0).to_u64()] } else if u >= 0x1e00 && u < 0x1f00 { LATIN_MORE[(u - 0x1e00).to_u64()] } else if u >= 0x2102 && u < 0x2135 { LETTERLIKE[(u - 0x2102).to_u64()] } else { '?' }
+    if bare != '?' { return bare.to_u32() }
+    for (from, to) in SAME { if from == u { return to } }
+    if std.text.Char.check(u) is .Some(c) { if std.text.is_whitespace(c) { return 32 } }
+    u
+}
+
+/// What a sign made of several letters is spelt like, or nothing.
+fn spelt(u: u32) -> str {
+    if u >= 0xfb00 && u <= 0xfb06 { return ligature(u) }
+    match u {
+        0xc6 => "AE"
+        0xe6 => "ae"
+        0x152 => "OE"
+        0x153 => "oe"
+        0xdf => "ss"
+        0x1e9e => "SS"
+        0x132 => "IJ"
+        0x133 => "ij"
+        0x2026 => "..."
+        // as TeX makes them
+        0x2260 => "\u{338}="
+        0x2209 => "\u{338}\u{2208}"
+        _ => ""
+    }
+}
+
+/// From byte `at` on, each byte stands for the next letter, beginning with `letter`.
+@derive(Copy)
+struct Run { at: u32, letter: u32 }
+
+/// Made by adding letters in order. The way back is exact: a byte knows its letter, whatever was left out before it.
+struct Folded {
+    /// In UTF-8.
+    text: str = ""
+    /// One bit for each byte of `text`: whether it was a capital.
+    capitals: Vec<u8> = []
+    /// The way back to the letters. They mostly go one by one with the bytes, so only the breaks are kept.
+    runs: Vec<Run> = []
+    /// Bytes before which the hyphen of a word cut by the end of a line was left out.
+    joints: Vec<u32> = []
+}
+
+/// Notes that byte `at`, the next one, comes from `letter`.
+fn Folded.note(mut f: Folded, at: u64, letter: u64, capital: bool) {
+    if at % 8 == 0 { f.capitals.push(0) }
+    if capital { f.capitals[at / 8] = f.capitals[at / 8] | 1u8 << (at % 8).to_u8() }
+    if f.runs.len() == 0 || f.letter_at(at) != letter { f.runs.push(Run { at: at.to_u32(), letter: letter.to_u32() }) }
+}
+
+/// Adds one plain sign, that comes from `letter`.
+fn Folded.put(mut f: Folded, u: u32, letter: u64) {
+    let c = std.text.Char.check(u) ?? return
+    let small = std.text.lower_char(c)
+    let at = f.text.len()
+    std.text.push_char(mut f.text, small)
+    f.note(at, letter, small != c)
+    for more in at + 1..f.text.len() { f.note(more, letter, false) }
+}
+
+/// Adds a letter as it was written. Blanks one after another count as one.
+fn Folded.take(mut f: Folded, u: u32, letter: u64) {
+    let parts = spelt(u)
+    if parts.len() > 0 {
+        for c in parts.chars() { f.put(c, letter) }
+        return
+    }
+    let bare = plain(u)
+    if bare == 0 || bare == 32 && f.text.ends_with(" ") { return }
+    f.put(bare, letter)
+}
+
+fn Folded.capital(f: Folded, at: u64) -> bool { f.capitals[at / 8] >> (at % 8).to_u8() & 1 == 1 }
+
+/// The letter that byte `at` comes from.
+fn Folded.letter_at(f: Folded, at: u64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, f.runs.len())
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if f.runs[mid].at.to_u64() <= at { lo = mid } else { hi = mid }
+    }
+    f.runs[lo].letter.to_u64() + at - f.runs[lo].at.to_u64()
+}
+
+/// The first byte that comes from `letter` or from a later one.
+fn Folded.byte_of(f: Folded, letter: u64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, f.runs.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if f.runs[mid].letter.to_u64() < letter { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return 0 }
+    let run = f.runs[lo - 1]
+    let next = if lo < f.runs.len() { f.runs[lo].at.to_u64() } else { f.text.len() }
+    std.num.min(run.at.to_u64() + letter - run.letter.to_u64(), next)
+}
+
+/// Adds bytes `a..b` of another text. Its letters are counted from there.
+fn Folded.append_part(mut f: Folded, g: Folded, a: u64, b: u64) {
+    let from = f.text.len()
+    f.text.push(g.text[a..b])
+    for i in a..b { f.note(from + i - a, from + i - a, g.capital(i)) }
+    for j in g.joints { if j.to_u64() >= a && j.to_u64() <= b { f.joints.push((from + j.to_u64() - a).to_u32()) } }
+}
+
+/// Whether a line goes on in the next one without a blank, as Chinese and Japanese do.
+fn Text.runs_on(t: Text, i: u64) -> bool { t.letters[i].u == 10 && i > 0 && i + 1 < t.letters.len() && t.letters[i - 1].u >= 0x2e80 && t.letters[i + 1].u >= 0x2e80 }
+
+/// The plain form of a page.
+fn Text.folded(t: Text) -> Folded {
+    let f = Folded {}
+    let i: u64 = 0
+    while i < t.letters.len() {
+        if t.cut(i) {
+            f.joints.push(f.text.len().to_u32())
+            i += 2
+            continue
+        }
+        if !t.runs_on(i) { f.take(t.letters[i].u, i) }
+        i += 1
+    }
+    f
+}
+
+/// The plain form of what was typed.
+fn folded(letters: [u32]) -> Folded {
+    let f = Folded {}
+    for i in 0..letters.len() { f.take(letters[i], i) }
+    f
+}
+
+/// The letter that each byte comes from.
+priv fn Folded.sources(f: Folded) -> Vec<u64> { [f.letter_at(i) for i in 0..f.text.len()] }
+
+test "fold: what looks the same becomes the same" {
+    for (said, bare) in [
+        ("\u{201c}don\u{2019}t\u{201d}", "\"don't\""),
+        ("a\u{2013}b\u{2014}c\u{2212}d\u{2010}e", "a-b-c-d-e"),
+        ("Erd\u{151}s, G\u{f6}del, \u{141}ukasz, na\u{ef}ve", "erdos, godel, lukasz, naive"),
+        ("G\u{a8}odel, Szemer\u{b4}edi, cafe\u{301}", "godel, szemeredi, cafe"),
+        ("\u{fb01}nd e\u{fb03}cient stra\u{df}e \u{152}uvre", "find efficient strasse oeuvre"),
+        ("\u{1d465}\u{1d44b}\u{210e}\u{1d7d9}\u{1d4d0}\u{211d}", "xxh1ar"),
+        ("\u{1d6fc}\u{3b1}\u{1d6e2}\u{391} \u{3c2}\u{3c3}\u{1d70d}\u{3a3} \u{3f5}\u{3b5}\u{1d716}", "\u{3b1}\u{3b1}\u{3b1}\u{3b1} \u{3c3}\u{3c3}\u{3c3}\u{3c3} \u{3b5}\u{3b5}\u{3b5}"),
+        ("a\u{a0} \t\u{2009}\nb", "a b"),
+        ("x\u{b2} H\u{2082}O \u{ff21}", "x2 h2o a"),
+        ("a \u{2260} b", "a \u{338}= b"),
+        ("in\u{ad}visi\u{200b}ble", "invisible"),
+    ] { assert folded(letters_of(said)).text == bare }
+}
+
+test "fold: each byte knows its letter, and each letter its byte" {
+    // a ligature is one letter and two bytes, alpha one letter and two bytes, the accent and the second blank none
+    let f = folded(letters_of("e\u{fb03}t  \u{3b1}\u{b4}ez"))
+    assert f.text == "effit \u{3b1}ez"
+    assert f.sources() == [0, 1, 1, 1, 2, 3, 5, 5, 7, 8]
+    assert [f.byte_of(i) for i in 0..10] == [0, 1, 4, 5, 6, 6, 8, 8, 9, 10]
+    let empty = folded([])
+    assert empty.byte_of(3) == 0
+    let capitals = folded(letters_of("aB\u{c6}\u{3a3}\u{1d44b}c"))
+    assert [capitals.capital(i) for i in 0..capitals.text.len()] == [false, true, true, true, true, false, true, false]
+}
+
+test "fold: the way back is right for any mixture of signs" (seed: u64) {
+    let signs: [u32; 12] = ['a', 'Z', 32, 10, '-', 0xe9, 0x301, 0xb4, 0xfb03, 0x3b1, 0x1d44b, 0x4e2d]
+    let state = seed + 1
+    let raw: Vec<u32> = []
+    for _n in 0..300 {
+        state = (state * 48271) % 2147483647
+        raw.push(signs[state / 1000 % 12])
+    }
+    let f = folded(raw)
+    let last: u64 = 0
+    for i in 0..f.text.len() {
+        let from = f.letter_at(i)
+        assert from >= last && from < raw.len()
+        last = from
+        // what comes from this letter alone has the byte in it
+        assert folded(raw[from..from + 1]).text.contains(f.text[std.text.floor_char_boundary(f.text, i)..std.text.next_grapheme(f.text, std.text.floor_char_boundary(f.text, i))])
+        assert f.letter_at(f.byte_of(from)) == from
+    }
+}
+
+/// The word that is meant by one that is not known: the one that is written nearly like it, or else one that has it inside.
+fn nearest(said: str, words: Vec<str>) -> Option<str> {
+    let low = std.text.ascii_lower_str(said)
+    let best: Option<str> = .None
+    let least = low.len() / 3 + 1
+    for word in words {
+        if std.text.damerau_levenshtein(low, std.text.ascii_lower_str(word), least) is .Some(far) {
+            if far == least && best is .Some(_) { continue }
+            best = .Some(word.clone())
+            if far == 0 { return best }
+            least = far
+        }
+    }
+    if best is .Some(_) || low.len() < 3 { return best }
+    for word in words { if std.text.ascii_lower_str(word).contains(low) { return .Some(word.clone()) } }
+    for word in words { if word.len() > 2 && low.contains(std.text.ascii_lower_str(word)) { return .Some(word.clone()) } }
+    .None
+}
+
+/// To go on after what is wrong with a word: what may have been meant.
+fn guess_at(said: str, words: Vec<str>) -> str { if nearest(said, words) is .Some(word) { ". Did you mean $word?" } else { "." } }
+
+test "fold: a word that is not known is taken for the one that is written nearly like it" {
+    assert nearest("theme", ["closing", "light-theme", "dark-theme"]) == .Some("light-theme") && nearest("page-down", ["down", "half-page-down"]) == .Some("half-page-down")
+    assert nearest("xyzzy", ["closing"]) is .None && nearest("DARK", ["light", "dark"]) == .Some("dark")
+}

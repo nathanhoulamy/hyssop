@@ -1,0 +1,126 @@
+/// The part of `view` that marks the links with a box in the file for readers who do not want the box: a thin line under the words,
+/// and a tint of the one under the pointer.
+namespace reader
+
+/// From the box of a letter, which ends a fifth of its size below where it stands and so holds the tails of `g` and `y`, to the
+/// line, and how thick the line is. Of the size of the letter.
+const LINE_BELOW: f32 = 0.02
+const LINE_THICK: f32 = 0.05
+/// Contrast of a line to the paper: seen when it is looked for, and quiet on a page full of references.
+const LINE_CONTRAST: f64 = 2.5
+/// Of the tint of a selection.
+const UNDER_POINTER: f32 = 0.6
+/// Links times lines of a page that are looked at in a frame: a millisecond. A page of a paper takes some 20 µs.
+// ponytail: a page with more has no lines under its links; keep them with the page if somebody meets one
+const MOST_COMPARED: u64 = 300_000
+
+fn Theme.underline(t: Theme) -> Tint { Tint { rgb: mixed_away(t.page, t.cursor.rgb, LINE_CONTRAST), alpha: 1.0 } }
+fn Theme.under_pointer(t: Theme) -> Tint { Tint { alpha: t.selection.alpha * UNDER_POINTER, ..t.selection } }
+
+/// The lines under the words in the box of a link, in points: one for each line of the text.
+fn Text.underlines(t: Text, box: [f32; 4]) -> Vec<[f32; 4]> {
+    let out: Vec<[f32; 4]> = []
+    for l in t.lines {
+        if !meets(l.box, box) { continue }
+        let (a, b): (u64, u64) = (l.b, l.a)
+        for i in l.a..l.b {
+            let c = t.letters[i].box
+            if t.letters[i].u != ' ' && contains_point(box, center(c), center_y(c)) {
+                a = std.num.min(a, i)
+                b = i + 1
+            }
+        }
+        if a < b { out.push(t.underline(a, b)) }
+    }
+    out
+}
+
+/// Of the letters `a..b` of one line. The largest says where they stand, as small ones may be raised.
+priv fn Text.underline(t: Text, a: u64, b: u64) -> [f32; 4] {
+    let (first, last) = (t.letters[a].box, t.letters[b - 1].box)
+    let (dx, dy) = (last[0] - first[0], last[1] - first[1])
+    // written up or down along the side of a page, as arXiv does it
+    let turned = std.f32.abs(dy) > std.f32.abs(dx)
+    let (all, largest, size): ([f32; 4], [f32; 4], f32) = (first, first, 0.0)
+    for i in a..b {
+        let box = t.letters[i].box
+        let its_size = if turned { wide(box) } else { height(box) }
+        all = joined(all, box)
+        if its_size > size {
+            largest = box
+            size = its_size
+        }
+    }
+    let (gap, thick) = (size * LINE_BELOW, size * LINE_THICK)
+    if !turned { [all[0], largest[3] + gap, all[2], largest[3] + gap + thick] }
+    else if dy < 0.0 { [largest[2] + gap, all[1], largest[2] + gap + thick, all[3]] }
+    else { [largest[0] - gap - thick, all[1], largest[0] - gap, all[3]] }
+}
+
+/// The same in whole pixels, or the lines would be blurred.
+fn on_pixels(box: [f32; 4], scale: f32) -> [f32; 4] {
+    let (x, y) = (std.f32.floor(box[0] * scale + 0.5), std.f32.floor(box[1] * scale + 0.5))
+    let (w, h) = (std.f32.floor(wide(box) * scale + 0.5), std.f32.floor(height(box) * scale + 0.5))
+    [x, y, x + std.f32.max(w, 1.0), y + std.f32.max(h, 1.0)]
+}
+
+fn draw_underlines(tab: Tab, mut v: ui.View<Msg>, style: ui.StyleId, page: u64) {
+    let text = tab.session.texts.get_view(page) ?? return
+    let links = tab.session.guide.links.get_view(page) ?? return
+    if links.len() * text.lines.len() > MOST_COMPARED { return }
+    let view = tab.session.view
+    let to_points = (1.0 / view.scale).to_f32()
+    for i in 0..links.len() {
+        if !links[i].boxed { continue }
+        let lines = text.underlines(links[i].box)
+        for k in 0..lines.len() {
+            let line = on_pixels(lines[k], view.page_scale(page).to_f32())
+            v.col("underline $i $k", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.f32.max(line[0] * to_points, 0.0), top: std.f32.max(line[1] * to_points, 0.0) } }) { v =>
+                v.rect("line", ui.Box { style, w: .Fixed { pt: wide(line) * to_points }, h: .Fixed { pt: height(line) * to_points } })
+            }
+        }
+    }
+}
+
+/// Only what has a box in the file: what Hyssop found itself in the text has no mark, and so nothing in its place.
+fn draw_under_pointer(tab: Tab, mut v: ui.View<Msg>, style: ui.StyleId, page: u64) {
+    let sign = tab.sign_under_pointer() ?? return
+    let links = tab.session.guide.links.get_view(page) ?? return
+    if sign.page != page || !(links.any { (l: PageLink) -> bool => l.boxed && sign.boxes.any { (b: [f32; 4]) -> bool => meets(b, l.box) } }) { return }
+    let scale = (tab.session.view.page_scale(page) / tab.session.view.scale).to_f32()
+    for k in 0..sign.boxes.len() { draw_box(mut v, "under pointer $k", style, sign.boxes[k], scale) }
+}
+
+test "linkmark: a line under each line of the words of a link, where they stand" {
+    // each letter is 5 wide and 10 high; the box of the file is larger than the words, and goes over two lines
+    let t = said([("see Green and", 30.0, 20.0), ("Tao for more", 30.0, 32.0)])
+    assert t.underlines([49.0, 19.0, 96.0, 43.0]) == [[50.0, 30.2, 95.0, 30.7], [50.0, 42.2, 90.0, 42.7]]
+    assert t.underlines([200.0, 0.0, 250.0, 90.0]).len() == 0 && Text {}.underlines([0.0, 0.0, 9.0, 9.0]).len() == 0
+    // a small letter that is raised does not raise the line
+    t.letters[7].box = [65.0, 18.0, 68.0, 23.0]
+    assert t.underlines([49.0, 19.0, 76.0, 31.0]) == [[50.0, 30.2, 75.0, 30.7]]
+}
+
+test "linkmark: beside words that are written up or down a page" {
+    let up = Text { letters: [Letter { u: 'a', box: [10.0, 100.0 - i.to_f32() * 5.0, 20.0, 105.0 - i.to_f32() * 5.0] } for i in 0u32..4] }
+    assert up.underline(0, 4) == [20.2, 85.0, 20.7, 105.0]
+    up.letters.sort_by { (a: Letter, b: Letter) -> Ordering => by(a.box[1], b.box[1]) }
+    assert up.underline(0, 4) == [9.3, 85.0, 9.8, 105.0]
+}
+
+test "linkmark: a line has whole pixels at every zoom" {
+    for scale in [0.3f32, 1.0, 1.37, 4.0] {
+        let line = on_pixels([49.7, 30.2, 95.1, 30.7], scale)
+        for x in line { assert x == std.f32.floor(x) }
+        assert height(line) == if scale > 3.0 { 2.0 } else { 1.0 }
+    }
+}
+
+test "linkmark: a line can be seen on the paper of each theme, and is weaker than its text" {
+    let bad: Vec<str> = []
+    for (name, _, t) in bundled_themes() {
+        let seen = contrast(t.underline().rgb, t.page)
+        if seen < 2.0 || seen > contrast(t.text, t.page) * 0.7 { bad.push("$name: $seen") }
+    }
+    assert std.text.join(bad, "; ") == "" && contrast(PLAIN_LIGHT.underline().rgb, 0xffffff) >= LINE_CONTRAST
+}

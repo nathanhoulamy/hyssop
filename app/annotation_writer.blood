@@ -1,0 +1,717 @@
+/// Turns changes to annotations into what has to be added at the end of the PDF: an incremental update, with the new and the
+/// changed objects and a table that leads to them and then to the one before. Nothing of the file is touched. It runs in the
+/// engine process.
+namespace reader.engine
+
+/// Past this the offsets would not fit in 32 bits, with room for the update itself.
+const LONGEST_FILE: u64 = 4_000_000_000
+/// Difference in points between what was asked and what reads back that is only rounding.
+const ROUNDING: f32 = 0.05
+/// /F of what we add: it is printed, and a note also keeps its size and stays upright, as the standard says of all notes.
+const HIGHLIGHT_FLAGS: i64 = 4
+const NOTE_FLAGS: i64 = 28
+
+/// Where an object of the update begins in the new file.
+@derive(Copy)
+struct Row { number: u32, generation: u32, at: u64 }
+
+struct Update {
+    /// Length of the file, where the update begins.
+    base: u64
+    /// Only ASCII: what is not is written in hexadecimal.
+    text: str = "\n"
+    rows: Vec<Row> = []
+    /// The first number that no object has.
+    free: u32
+    /// Numbers from there on that something in the file leads to, though no object has them.
+    awaited: Set<u32> = Set.new()
+}
+
+/// A number for a new object.
+fn Update.number(mut u: Update) -> u32 {
+    while u.awaited.contains(u.free) { u.free += 1 }
+    u.free += 1
+    u.free - 1
+}
+
+fn Update.write(mut u: Update, number: u32, generation: u32, body: str) {
+    u.rows.push(Row { number, generation, at: u.base + u.text.len() })
+    u.text.push("$number $generation obj\n$body\nendobj\n")
+}
+
+fn Update.add(mut u: Update, body: str) -> u32 {
+    let number = u.number()
+    u.write(number, 0, body)
+    number
+}
+
+// ---------------------------------------------------------------- objects as text
+
+/// A number as PDF writes them: it knows no exponents.
+fn real(v: f64) -> str {
+    let out = if v < 0.0 { "-" } else { "" }
+    let text = "${std.f64.abs(v)}"
+    let e = text.find("e") ?? text.len()
+    let mantissa = text[..e].clone()
+    if e == text.len() {
+        out.push(mantissa)
+        return out
+    }
+    let digits = mantissa.replace(".", "")
+    // digits before the point, once the exponent has moved it
+    let before = (mantissa.find(".") ?? digits.len()).to_i64() + (std.num.parse_i64(text[e + 1..]) ?? 0)
+    if before <= 0 { out.push("0.") }
+    for _i in std.num.min(before, 0)..0 { out.push("0") }
+    for i in 0..digits.len() {
+        if i > 0 && i.to_i64() == before { out.push(".") }
+        out.push(digits[i..i + 1])
+    }
+    for _i in digits.len().to_i64()..std.num.max(before, digits.len().to_i64()) { out.push("0") }
+    out
+}
+
+/// A coordinate or a colour of ours: four decimals are finer than any screen or printer.
+fn short(v: f64) -> str { real(std.f64.floor(v * 10000.0 + 0.5) / 10000.0) }
+
+fn name(bytes: [u8]) -> str {
+    let out = "/"
+    for c in bytes {
+        if c > 32 && c < 127 && c != '#' && !sg.is_delim(c) { out.push_byte(c) } else {
+            out.push("#")
+            std.enc.push_hex(mut out, [c], 1)
+        }
+    }
+    out
+}
+
+/// A text that any reader understands, whatever its letters.
+fn unicode(text: str) -> str {
+    let bytes: Vec<u8> = [0xfe, 0xff]
+    for unit in std.utf16.utf8_to_utf16(text) { bytes.push_u16_be(unit) }
+    "<${std.enc.hex_str(bytes)}>"
+}
+
+/// A date in universal time.
+fn date(seconds: i64) -> str {
+    // the years that four digits can write
+    let within = std.num.clamp(seconds, -62_135_596_800, 253_402_300_799)
+    let day = std.time.civil_from_days(std.i64.div_floor(within, 86400))
+    let rest = within - std.i64.div_floor(within, 86400) * 86400
+    let digits = (((day.year.to_i64() * 100 + day.month.to_i64()) * 100 + day.day.to_i64()) * 100 + rest / 3600) * 10000 + rest / 60 % 60 * 100 + rest % 60
+    "(D:${padded(digits.to_u64(), 14)}Z)"
+}
+
+fn padded(v: u64, width: u64) -> str {
+    let digits = "$v"
+    let out = ""
+    for _i in digits.len()..std.num.max(width, digits.len()) { out.push("0") }
+    out.push(digits)
+    out
+}
+
+fn push_object(d: sg.Doc, o: sg.Obj, mut out: str) {
+    if o.k == sg.BOOL { out.push(if o.truth() { "true" } else { "false" }) }
+    else if o.k == sg.INT { out.push("${o.int()}") }
+    else if o.k == sg.REAL { out.push(real(o.num())) }
+    else if o.k == sg.NAME { out.push(name(d.st.bytes(o))) }
+    else if o.k == sg.STR { out.push("<${std.enc.hex_str(d.st.bytes(o))}>") }
+    else if o.k == sg.REF { out.push("${o.a} ${o.b} R") }
+    else if o.k == sg.ARR { push_list(d, [d.st.raw_at(o, i) for i in 0..o.a.to_u64()], mut out) }
+    else if o.k == sg.DICT {
+        out.push("<<")
+        push_entries(d, o, [], mut out)
+        out.push(">>")
+    } else { out.push("null") }
+}
+
+fn push_list(d: sg.Doc, items: [sg.Obj], mut out: str) {
+    out.push("[")
+    for i in 0..items.len() {
+        if i > 0 { out.push(" ") }
+        push_object(d, items[i], mut out)
+    }
+    out.push("]")
+}
+
+/// What a dictionary has, but for some keys.
+fn push_entries(d: sg.Doc, dict: sg.Obj, without: [str], mut out: str) {
+    for i in 0..dict.a.to_u64() {
+        let key = d.st.items[dict.b + i * 2]
+        let skip = false
+        for word in without { skip = skip || d.st.is(key, word) }
+        if skip { continue }
+        out.push(name(d.st.bytes(key)))
+        out.push(" ")
+        push_object(d, d.st.items[dict.b + i * 2 + 1], mut out)
+        out.push("\n")
+    }
+}
+
+/// Keys of a dictionary that get a new value or go away.
+struct Edit { keys: Vec<str> = [], text: str = "" }
+
+fn Edit.drop(mut e: Edit, key: str) { e.keys.push(key.clone()) }
+fn Edit.set(mut e: Edit, key: str, value: str) {
+    e.drop(key)
+    e.text.push("/$key $value\n")
+}
+
+/// The dictionary with the edit done. The keys that nobody here knows stay as they are.
+fn Edit.over(e: Edit, d: sg.Doc, dict: sg.Obj) -> str {
+    let out = "<<"
+    push_entries(d, dict, e.keys, mut out)
+    out.push(e.text)
+    out.push(">>")
+    out
+}
+
+// ---------------------------------------------------------------- one annotation
+
+/// Four corners in user space, in the order that all programs write: along the top and then along the bottom.
+fn corners(q: reader.Quad, space: PageSpace) -> [(f64, f64); 4] {
+    let m = space.to_user
+    let at: [(f64, f64); 4] = [(0.0, 0.0); 4]
+    let from = [q.top_left, q.top_right, q.bottom_left, q.bottom_right]
+    for i in 0..4 { at[i] = (m.x(from[i].x.to_f64(), from[i].y.to_f64()), m.y(from[i].x.to_f64(), from[i].y.to_f64())) }
+    at
+}
+
+/// The /Rect in user space.
+fn user_rect(a: reader.Annotation, flags: i64, space: PageSpace) -> sg.Box4 {
+    if a.kind.marks_text() {
+        let first = corners(a.quads[0], space)[0]
+        let r = sg.Box4 { x0: first.0, y0: first.1, x1: first.0, y1: first.1 }
+        for q in a.quads { for (x, y) in corners(q, space) { r = sg.Box4 { x0: std.f64.min(r.x0, x), y0: std.f64.min(r.y0, y), x1: std.f64.max(r.x1, x), y1: std.f64.max(r.y1, y) } } }
+        return r
+    }
+    let (left, top, right, bottom) = (a.box.left.to_f64(), a.box.top.to_f64(), a.box.right.to_f64(), a.box.bottom.to_f64())
+    if flags & NO_ROTATE != 0 {
+        let x = space.to_user.x(left, top)
+        let y = space.to_user.y(left, top)
+        return sg.Box4 { x0: x, y0: y - (bottom - top) / space.unit, x1: x + (right - left) / space.unit, y1: y }
+    }
+    space.to_user.box(sg.Box4 { x0: left, y0: top, x1: right, y1: bottom })
+}
+
+fn four(r: sg.Box4) -> str { "${short(r.x0)} ${short(r.y0)} ${short(r.x1)} ${short(r.y1)}" }
+
+fn three(given: Option<reader.Rgb>) -> str {
+    // yellow is what every reader takes for a highlight without a colour
+    let c = given ?? reader.Rgb { red: 1.0, green: 1.0, blue: 0.0 }
+    "${short(c.red.to_f64())} ${short(c.green.to_f64())} ${short(c.blue.to_f64())}"
+}
+
+fn form(box: str, resources: str, ink: str) -> str { "<</Type/XObject/Subtype/Form/BBox[$box]/Resources<<$resources>>/Length ${ink.len()}>>\nstream\n$ink\nendstream" }
+
+/// The drawing of a highlight, darkening what is under it. All the pieces are filled at once: where two overlap is no darker.
+fn highlight_drawing(a: reader.Annotation, opacity: f64, space: PageSpace) -> str {
+    let ink = "/H gs ${three(a.color)} rg\n"
+    for q in a.quads {
+        let c = corners(q, space)
+        ink.push("${short(c[0].0)} ${short(c[0].1)} m ${short(c[1].0)} ${short(c[1].1)} l ${short(c[3].0)} ${short(c[3].1)} l ${short(c[2].0)} ${short(c[2].1)} l h\n")
+    }
+    ink.push("f")
+    form(four(user_rect(a, 0, space)), "/ExtGState<</H<</BM/Multiply/ca ${short(opacity)}>>>>", ink)
+}
+
+/// The drawing of a sticky note: a sheet with three lines.
+fn note_drawing(a: reader.Annotation) -> str { form("0 0 20 20", "", "${three(a.color)} rg 0 G 1 w 1 1 18 18 re B 5 6 m 15 6 l 5 10 m 15 10 l 5 14 m 15 14 l S") }
+
+/// Draws the kinds that we add. For the others there is no drawing, and each reader makes its own from what the annotation says.
+fn Edit.set_drawing(mut e: Edit, mut u: Update, a: reader.Annotation, opacity: f64, space: PageSpace) {
+    e.drop("AP")
+    e.drop("AS")
+    let drawing = if a.kind is .Highlight { highlight_drawing(a, opacity, space) } else if a.kind is .Note { note_drawing(a) } else { return }
+    e.set("AP", "<</N ${u.add(drawing)} 0 R>>")
+}
+
+fn Edit.set_place(mut e: Edit, a: reader.Annotation, flags: i64, space: PageSpace) {
+    e.set("Rect", "[${four(user_rect(a, flags, space))}]")
+    if !a.kind.marks_text() { return }
+    let all = "["
+    for q in a.quads { for (x, y) in corners(q, space) { all.push("${short(x)} ${short(y)} ") } }
+    all.push("]")
+    e.set("QuadPoints", all)
+}
+
+fn Edit.set_color(mut e: Edit, color: Option<reader.Rgb>) { if color is .Some(_) { e.set("C", "[${three(color)}]") } else { e.drop("C") } }
+
+fn new_annotation(mut u: Update, d: sg.Doc, a: reader.Annotation, page: sg.Obj, space: PageSpace) -> str fails { reader.Refusal } {
+    let (subtype, flags) = if a.kind is .Highlight { ("Highlight", HIGHLIGHT_FLAGS) } else if a.kind is .Note { ("Text", NOTE_FLAGS) } else { fail .Unsupported }
+    let e = Edit {}
+    e.set("Type", "/Annot")
+    e.set("Subtype", "/$subtype")
+    e.set("P", "${page.a} ${page.b} R")
+    e.set("F", "$flags")
+    // a name that no other annotation has
+    e.set("NM", "(${std.enc.hex_str(std.crypto.md5("${u.base} ${u.free} ${a.contents}"))})")
+    e.set("Contents", unicode(a.contents))
+    if a.author.len() > 0 { e.set("T", unicode(a.author)) }
+    if a.created is .Some(t) { e.set("CreationDate", date(t)) }
+    if a.modified is .Some(t) { e.set("M", date(t)) }
+    if a.kind is .Note { e.set("Name", "/Comment") }
+    e.set_color(a.color)
+    e.set_place(a, flags, space)
+    e.set_drawing(mut u, a, 1.0, space)
+    e.over(d, sg.Obj { k: sg.DICT })
+}
+
+/// An annotation of the file as `now` says. Only what differs from `was`, what the file says, is written.
+fn changed_annotation(mut u: Update, mut d: sg.Doc, item: sg.Obj, was: reader.Annotation, now: reader.Annotation, space: PageSpace) -> str fails { reader.Refusal } {
+    if now.kind != was.kind { fail .Unsupported }
+    let dict = d.resolve(item)
+    let e = Edit {}
+    let moved = if now.kind.marks_text() { now.quads != was.quads } else { now.box != was.box }
+    let retold = now.contents != was.contents
+    let recoloured = now.color != was.color
+    if retold {
+        e.set("Contents", unicode(now.contents))
+        // the same text with fonts and sizes, that some readers would show instead
+        e.drop("RC")
+    }
+    if now.author != was.author { e.set("T", unicode(now.author)) }
+    if now.modified is .Some(t) { e.set("M", date(t)) }
+    if recoloured { e.set_color(now.color) }
+    if moved { e.set_place(now, d.get(dict, "F").int(), space) }
+    if recoloured || moved && now.kind.marks_text() || retold && now.kind is .FreeText {
+        let opacity = d.get(dict, "CA")
+        e.set_drawing(mut u, now, if opacity.is_num() { std.f64.clamp(opacity.num(), 0.0, 1.0) } else { 1.0 }, space)
+    }
+    e.over(d, dict)
+}
+
+// ---------------------------------------------------------------- one page
+
+/// The generation in the header of an object. Those inside object streams have none, which is 0.
+fn generation_of(d: sg.Doc, number: u32) -> u32 {
+    let entry = d.xref[number.to_u64()]
+    if entry.kind != 1 { return 0 }
+    let at = entry.off
+    sg.skip_ws(d.file, mut at)
+    let _ = sg.read_number(d.file, mut at)
+    sg.skip_ws(d.file, mut at)
+    sg.read_number(d.file, mut at).int().to_u32()
+}
+
+/// A reference to the object that is this dictionary, if it is one by itself.
+fn reference_to(d: sg.Doc, dict: sg.Obj) -> Option<sg.Obj> {
+    if dict.k != sg.DICT || dict.a == 0 { return .None }
+    let number = d.cache.find_index { (o: sg.Obj) -> bool => o.k == sg.DICT && o.a == dict.a && o.b == dict.b }?
+    .Some(sg.Obj { k: sg.REF, a: number.to_u32(), b: generation_of(d, number.to_u32()).to_u64() })
+}
+
+/// The object that is the list of annotations of a page, or none if the list is in the page or there is none.
+fn list_object(mut d: sg.Doc, p: sg.Page) -> Option<u32> {
+    let o = d.st.raw(p.dict, "Annots")
+    for _hop in 0..32 {
+        if o.k != sg.REF { return .None }
+        let there = d.load(o.a)
+        if there.k == sg.ARR { return .Some(o.a) }
+        o = there
+    }
+    .None
+}
+
+fn place_of(items: [sg.Obj], id: reader.AnnotationId) -> Option<u64> {
+    match id {
+        .Saved { number, generation } => {
+            for i in 0..items.len() { if items[i].k == sg.REF && items[i].a == number && items[i].b == generation.to_u64() { return .Some(i) } }
+            .None
+        }
+        .Inline { place } => if place.to_u64() < items.len() && items[place.to_u64()].k == sg.DICT { .Some(place.to_u64()) } else { .None }
+        .New { .. } => .None
+    }
+}
+
+/// Whether an item of the list is the popup of object `number`, or an answer to it.
+fn belongs_to(mut d: sg.Doc, item: sg.Obj, number: u32) -> bool {
+    let dict = d.resolve(item)
+    let key = if d.has(dict, "Subtype", "Popup") { "Parent" } else { "IRT" }
+    let parent = d.st.raw(dict, key)
+    parent.k == sg.REF && parent.a == number
+}
+
+/// Takes an annotation out of the list, with its popup, the answers to it, and theirs. A null stays where each was, so that the
+/// others keep their places.
+fn take_out(mut d: sg.Doc, mut items: Vec<sg.Obj>, place: u64) {
+    let gone: Vec<sg.Obj> = [items[place]]
+    items[place] = sg.Obj {}
+    while gone.try_pop() is .Some(next) {
+        if next.k != sg.REF { continue }
+        for i in 0..items.len() {
+            if items[i].k == sg.NULL || !belongs_to(mut d, items[i], next.a) { continue }
+            gone.push(items[i])
+            items[i] = sg.Obj {}
+        }
+    }
+}
+
+/// Writes the objects of one change, and tells whether the list of the page is another one now.
+fn write_change(mut u: Update, mut d: sg.Doc, change: reader.Change, mut items: Vec<sg.Obj>, this: sg.Obj, space: PageSpace) -> bool fails { reader.Refusal } {
+    match change {
+        .Add { annotation, .. } => {
+            let body = new_annotation(mut u, d, annotation, this, space)?
+            items.push(sg.Obj { k: sg.REF, a: u.add(body) })
+            true
+        }
+        .Replace { annotation, .. } => {
+            let .Some(place) = place_of(items, annotation.id) else { fail .Unknown }
+            let item = items[place]
+            let .Some(was) = read_annotation(mut d, item, place.to_u32(), space) else { fail .Unknown }
+            let body = changed_annotation(mut u, mut d, item, was, annotation, space)?
+            if item.k == sg.REF {
+                u.write(item.a, item.b.to_u32(), body)
+                return false
+            }
+            items[place] = sg.Obj { k: sg.REF, a: u.add(body) }
+            true
+        }
+        .Delete { id, .. } => {
+            let .Some(place) = place_of(items, id) else { fail .Unknown }
+            take_out(mut d, mut items, place)
+            true
+        }
+    }
+}
+
+fn write_page(mut u: Update, mut d: sg.Doc, page: u64, changes: [reader.Change]) fails { reader.Refusal } {
+    let .Some(p) = d.page(page) else { fail .Unknown }
+    let .Some(space) = PageSpace.of(mut d, p) else { fail .Unsupported }
+    let .Some(this) = reference_to(d, p.dict) else { fail .Unsupported }
+    let items = annotation_items(mut d, p)
+    let relisted = false
+    for i in 0..changes.len() {
+        if changes[i].page() != page { continue }
+        if write_change(mut u, mut d, changes[i], mut items, this, space)? { relisted = true }
+    }
+    if relisted { write_list(mut u, mut d, p, this, [o for o in items if o.k != sg.NULL]) }
+}
+
+/// Writes the list of annotations of a page where it was, or in the page if it had none.
+fn write_list(mut u: Update, mut d: sg.Doc, p: sg.Page, this: sg.Obj, items: [sg.Obj]) {
+    let list = ""
+    push_list(d, items, mut list)
+    if list_object(mut d, p) is .Some(number) {
+        u.write(number, generation_of(d, number), list)
+        return
+    }
+    let e = Edit {}
+    e.set("Annots", list)
+    u.write(this.a, this.b.to_u32(), e.over(d, p.dict))
+}
+
+// ---------------------------------------------------------------- the update
+
+/// Why no annotation of this document can be saved, if so.
+fn refusal_for(mut d: sg.Doc) -> Option<reader.Refusal> {
+    // the count has a repair done if one is needed
+    let count = d.page_count()
+    if d.st.crypt.on || d.trail("Encrypt").k != sg.NULL { .Some(.Encrypted) }
+    else if d.repaired || count == 0 { .Some(.Damaged) }
+    else if d.file.len() > LONGEST_FILE { .Some(.TooLarge) }
+    else { .None }
+}
+
+/// Where the last table of the file is.
+fn last_table(file: [u8]) -> u64 {
+    let at = (std.bytes.rfind(file, b"startxref") ?? return 0) + 9
+    sg.skip_ws(file, mut at)
+    sg.read_number(file, mut at).int().to_u64()
+}
+
+/// What the new trailer has: all that the last one had, but for what tells about that table itself.
+fn trailer(d: sg.Doc, u: Update, size: u32, previous: u64) -> str {
+    let out = "/Size $size/Prev $previous\n"
+    push_entries(d, d.trailer, ["Size", "Prev", "XRefStm", "ID", "Type", "W", "Index", "Length", "Filter", "DecodeParms"], mut out)
+    let id = d.st.raw(d.trailer, "ID")
+    if id.k == sg.ARR && id.a == 2 {
+        out.push("/ID[")
+        push_object(d, d.st.raw_at(id, 0), mut out)
+        out.push("<${std.enc.hex_str(std.crypto.md5(u.text))}>]")
+    }
+    out
+}
+
+/// Ends the update with a table of the same style as the last one of the file: programs that only know the old style can go on.
+fn Update.finish(move u: Update, d: sg.Doc) -> Vec<u8> {
+    let previous = last_table(d.file)
+    let first = previous
+    sg.skip_ws(d.file, mut first)
+    let at = u.base + u.text.len()
+    let as_stream = !sg.has_at(d.file, first, b"xref")
+    let own = if as_stream { u.number() } else { 0 }
+    if as_stream { u.rows.push(Row { number: own, generation: 0, at }) }
+    u.rows.sort_by { (a: Row, b: Row) -> Ordering => a.number.cmp(b.number) }
+    let out = std.bytes.of_str(u.text)
+    if as_stream {
+        let index = ""
+        let table: Vec<u8> = []
+        for r in u.rows {
+            index.push("${r.number} 1 ")
+            table.push_byte(1)
+            table.push_u32_be(r.at.to_u32())
+            table.push_u16_be(r.generation.to_u16())
+        }
+        out.push_bytes("$own 0 obj\n<</Type/XRef/W[1 4 2]/Index[$index]/Length ${table.len()}${trailer(d, u, u.free, previous)}>>\nstream\n")
+        out.push_bytes(table)
+        out.push_bytes("\nendstream\nendobj\n")
+    } else {
+        out.push_bytes("xref\n")
+        for r in u.rows { out.push_bytes("${r.number} 1\n${padded(r.at, 10)} ${padded(r.generation.to_u64(), 5)} n \n") }
+        out.push_bytes("trailer\n<<${trailer(d, u, u.free, previous)}>>\n")
+    }
+    out.push_bytes("startxref\n$at\n%%EOF\n")
+    out
+}
+
+/// The numbers from `free` on that something in the file leads to, though no object has them. There is nothing now, and an object of
+/// ours with such a number would appear there: as the drawing of somebody else's annotation, for example.
+fn awaited_from(file: [u8], free: u32) -> Set<u32> fails { reader.Refusal } {
+    let out: Set<u32> = Set.new()
+    // all objects are read, also those that are broken, for which `d` would do a repair
+    let all = sg.Doc.open_strict(file)
+    for i in 0..all.xref.len() { let _ = all.load(i.to_u32()) }
+    // Many tables have entries that lead nowhere, and no harm is in that. But if the object is somewhere else, others may have repaired
+    // the file without a word, and lose it once the file has our update.
+    if all.repaired {
+        let found = sg.Doc.open(file)
+        if !found.repaired { found.repair() }
+        for i in 0..std.num.min<u64>(all.xref.len(), found.xref.len()) {
+            let at = all.xref[i].off
+            sg.skip_ws(file, mut at)
+            if all.xref[i].kind != 1 || all.cache[i].k != sg.NULL || found.xref[i].kind != 1 || found.xref[i].off == at { continue }
+            // nobody looks for a table by its number, and some have a wrong place for themselves
+            let o = found.load(i.to_u32())
+            if !found.has(o, "Type", "XRef") { fail .Damaged }
+        }
+    }
+    for o in all.st.items { if o.k == sg.REF && o.a >= free { out.insert(o.a) } }
+    out
+}
+
+/// The bytes to add to the file so that it has the changes, read back and compared before they are given.
+fn build_update(mut d: sg.Doc, changes: reader.Changes) -> Vec<u8> fails { reader.Refusal } {
+    if refusal_for(mut d) is .Some(why) { fail why }
+    let net = changes.net()
+    if net.len() == 0 { return [] }
+    let size = std.num.max(d.trail("Size").int(), d.xref.len().to_i64())
+    if size >= sg.MAX_OBJECTS.to_i64() { fail .Damaged }
+    let u = Update { base: d.file.len(), free: size.to_u32(), awaited: awaited_from(d.file, size.to_u32())? }
+    let pages: Vec<u64> = []
+    for change in net { if !pages.contains(change.page()) { pages.push(change.page()) } }
+    for page in pages { write_page(mut u, mut d, page, net)? }
+    let bytes = Update.finish(move u, d)
+    // an object that had to be looked for in the whole file, which others may find elsewhere
+    if d.repaired { fail .Damaged }
+    if !reads_back(mut d, bytes, changes, pages) { fail .Unsound }
+    bytes
+}
+
+// ---------------------------------------------------------------- the check
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) <= ROUNDING }
+fn same_area(a: reader.Area, b: reader.Area) -> bool { near(a.left, b.left) && near(a.top, b.top) && near(a.right, b.right) && near(a.bottom, b.bottom) }
+
+fn same_place(a: reader.Annotation, b: reader.Annotation) -> bool {
+    if a.quads.len() != b.quads.len() { return false }
+    for i in 0..a.quads.len() { if !same_area(reader.Area.covering(a.quads[i]), reader.Area.covering(b.quads[i])) { return false } }
+    a.quads.len() > 0 || same_area(a.box, b.box)
+}
+
+/// Whether the file with the update has the pages that it had, and the annotations that it should.
+fn reads_back(mut d: sg.Doc, update: [u8], changes: reader.Changes, pages: [u64]) -> bool {
+    let whole: Vec<u8> = Vec.with_capacity(d.file.len() + update.len())
+    whole.push_bytes(d.file)
+    whole.push_bytes(update)
+    let after = sg.Doc.open_strict(whole)
+    if after.page_count() != d.page_count() || after.repaired { return false }
+    for page in pages {
+        let wanted = changes.apply(page, read_annotations(mut d, page))
+        let got = read_annotations(mut after, page)
+        if got.len() != wanted.len() { return false }
+        for i in 0..got.len() { if got[i].kind != wanted[i].kind || got[i].contents != plain_lines(wanted[i].contents) || !same_place(got[i], wanted[i]) { return false } }
+    }
+    !after.repaired
+}
+
+/// A sound file with these objects, numbered from 1, the first being the catalog. Its table is a stream if asked.
+priv fn sample_file(objects: [str], as_stream: bool) -> Vec<u8> {
+    let text = "%PDF-1.5\n"
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(text.len())
+        text.push("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let table = text.len()
+    let size = objects.len() + 1
+    if as_stream {
+        let rows = "0000000000"
+        for at in offsets { std.enc.push_hex(mut rows, [1, (at >> 16).to_u8(), (at >> 8).to_u8(), at.to_u8(), 0], 5) }
+        std.enc.push_hex(mut rows, [1, (table >> 16).to_u8(), (table >> 8).to_u8(), table.to_u8(), 0], 5)
+        text.push("$size 0 obj\n<</Type/XRef/Size ${size + 1}/W[1 3 1]/Root 1 0 R/Info<</Title(x)>>/ID[<aa><bb>]/Filter/ASCIIHexDecode/Length ${rows.len()}>>\nstream\n$rows\nendstream\nendobj\n")
+    } else {
+        text.push("xref\n0 $size\n0000000000 65535 f \n")
+        for at in offsets { text.push("${padded(at, 10)} 00000 n \n") }
+        text.push("trailer\n<</Size $size/Root 1 0 R/Info<</Title(x)>>/ID[<aa><bb>]>>\n")
+    }
+    text.push("startxref\n$table\n%%EOF")
+    std.bytes.of_str(text)
+}
+
+/// Two pages, the first turned and with this list of annotations; what follows are the objects from 5 on.
+priv fn sample_pages(annotations: str, more: [str], as_stream: bool) -> Vec<u8> {
+    let objects: Vec<str> = ["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Count 2/Kids[3 0 R 4 0 R]/MediaBox[0 0 100 200]>>", "<</Type/Page/Parent 2 0 R/Rotate 270/Strange#20key(\\)\\001)$annotations>>", "<</Type/Page/Parent 2 0 R>>"]
+    for o in more { objects.push(o.clone()) }
+    sample_file(objects, as_stream)
+}
+
+priv fn updated(file: [u8], changes: reader.Changes) -> Vec<u8> fails { reader.Refusal } {
+    let d = sg.Doc.open(file)
+    let out = file.to_vec()
+    out.push_bytes(build_update(mut d, changes)?)
+    out
+}
+
+priv fn listed(file: [u8], page: u64) -> Vec<reader.Annotation> {
+    let d = sg.Doc.open_strict(file)
+    let all = read_annotations(mut d, page)
+    assert !d.repaired
+    all
+}
+
+const RED: reader.Rgb = reader.Rgb { red: 1.0, green: 0.0, blue: 0.0 }
+
+test "annotation writer: add, change and delete, wherever the list of the page is and however the table is written" {
+    let there = "<</Type/Annot/Subtype/Link/Rect[0 0 9 9]>>"
+    for as_stream in [false, true] {
+        for t in [("", 0u64), ("/Annots[5 0 R]", 1), ("/Annots 6 0 R", 1), ("/Annots 7 0 R", 1), ("/Annots 99 0 R", 0), ("/Annots null", 0), ("/Annots[$there]", 1)] {
+            let file = sample_pages(t.0, [there.clone(), "[5 0 R]", "6 0 R"], as_stream)
+            let c = reader.Changes {}
+            let _ = c.add(0, reader.Annotation { contents: "\u{3bb} \u{1d53d}", ..reader.Annotation.highlight([[10.0, 20.0, 90.0, 32.0]], RED, "me", 1709208000) })
+            let _ = c.add(0, reader.Annotation.note(reader.PagePoint { x: 150.0, y: 5.0 }, "note", RED, "", 0))
+            let _ = c.add(1, reader.Annotation.note(reader.PagePoint { x: 1.0, y: 5.0 }, "", RED, "", 0))
+            let one = updated(file, c)?
+            assert one.view_of()[..file.len()].eq(file)
+            let got = listed(one, 0)
+            assert got.len() == 2 && got[0].contents == "\u{3bb} \u{1d53d}" && got[0].author == "me" && got[0].modified == .Some(1709208000) && got[0].color == .Some(RED)
+            assert got[0].id is .Saved { .. } && listed(one, 1).len() == 1
+
+            let again = reader.Changes {}
+            again.replace(0, reader.Annotation { contents: "other", color: .Some(reader.Rgb { red: 0.0, green: 1.0, blue: 0.0 }), ..got[0].clone() })
+            again.delete(0, got[1].id)
+            let two = updated(one, again)?
+            assert two.view_of()[..one.len()].eq(one)
+            let left = listed(two, 0)
+            assert left.len() == 1 && left[0].contents == "other" && left[0].box == got[0].box && left[0].id == got[0].id
+            // the link is still there, and what the page had
+            let d = sg.Doc.open_strict(two)
+            let p = d.page(0) ?? sg.Page {}
+            assert annotation_items(mut d, p).len() == t.1 + 1
+            assert d.st.bytes(d.st.raw(p.dict, "Strange key")).eq(b")\x01")
+            assert d.st.bytes(d.get(d.trail("Info"), "Title")).eq(b"x") && d.st.bytes(d.st.raw_at(d.trail("ID"), 0)).eq(b"\xaa")
+        }
+    }
+}
+
+test "annotation writer: an edit keeps the keys that it does not know, and only drops the drawing if it is no longer true" {
+    let old = "<</Subtype/Highlight/Rect[10 10 50 20]/QuadPoints[10 20 50 20 10 10 50 10]/C[1 1 0]/CA .5/Contents(a)/RC(<p>a</p>)/AP<</N 6 0 R>>/Mine<</A[1 -2.5 .000001 true null/B#23 (\\200)]>>>>"
+    let file = sample_pages("/Annots[$old 5 0 R]", [old.clone(), "<<>>"], false)
+    let was = listed(file, 0)
+    assert was.len() == 2 && was[0].id is .Inline { .. }
+    for (retold, recoloured) in [(true, false), (false, true)] {
+        let c = reader.Changes {}
+        for a in was {
+            let b = a.clone()
+            if retold { b.contents = "b" }
+            if recoloured { b.color = .Some(RED) }
+            c.replace(0, b)
+        }
+        let new = updated(file, c)?
+        let d = sg.Doc.open_strict(new)
+        let p = d.page(0) ?? sg.Page {}
+        let items = annotation_items(mut d, p)
+        assert items.len() == 2 && items[0].k == sg.REF
+        for item in items {
+            let dict = d.resolve(item)
+            let mine = ""
+            let kept = d.get(dict, "Mine")
+            push_object(d, kept, mut mine)
+            assert mine == "<</A [1 -2.5 0.000001 true null /B#23 <80>]\n>>"
+            assert (d.get(dict, "RC").k == sg.NULL) == retold
+            let drawing = d.st.raw(d.get(dict, "AP"), "N")
+            assert (drawing.a == 6) == retold
+            if recoloured {
+                let form = d.resolve(drawing)
+                let ink = str.from_utf8(d.decode(form).data) ?? ""
+                assert ink.starts_with("/H gs 1.0 0.0 0.0 rg")
+                assert d.get(d.get(d.get(d.get(form, "Resources"), "ExtGState"), "H"), "ca").num() == 0.5
+            }
+        }
+    }
+}
+
+test "annotation writer: a deleted annotation takes its popup and the answers to it" {
+    let file = sample_pages("/Annots[5 0 R 6 0 R 7 0 R 8 0 R 9 0 R]", ["<</Subtype/Text/Rect[0 0 9 9]/Popup 6 0 R>>", "<</Subtype/Popup/Parent 5 0 R/Rect[0 0 9 9]>>", "<</Subtype/Text/F 2/IRT 5 0 R/Rect[0 0 9 9]>>", "<</Subtype/Popup/Parent 7 0 R/Rect[0 0 9 9]>>", "<</Subtype/Text/Rect[0 0 9 9]>>"], false)
+    let c = reader.Changes {}
+    c.delete(0, .Saved { number: 5, generation: 0 })
+    let new = updated(file, c)?
+    let d = sg.Doc.open_strict(new)
+    let p = d.page(0) ?? sg.Page {}
+    let items = annotation_items(mut d, p)
+    assert items.len() == 1 && items[0].a == 9
+}
+
+test "annotation writer: what leads to no object still does so" {
+    for as_stream in [false, true] {
+        // of eight numbers two are named that no object has, in what the page has and in an object by itself
+        let file = sample_pages("/Annots[5 0 R]/Lost 7 0 R", ["<</Subtype/Link/Rect[0 0 9 9]/AP<</N 8 0 R>>>>"], as_stream)
+        let c = reader.Changes {}
+        let _ = c.add(0, reader.Annotation.note(reader.PagePoint { x: 1.0, y: 5.0 }, "", RED, "", 0))
+        let _ = c.add(0, reader.Annotation.note(reader.PagePoint { x: 1.0, y: 5.0 }, "", RED, "", 0))
+        let new = updated(file, c)?
+        assert listed(new, 0).len() == 2
+        let d = sg.Doc.open_strict(new)
+        assert d.load(7).k == sg.NULL && d.load(8).k == sg.NULL && d.trail("Size").int().to_u64() == d.xref.len()
+    }
+}
+
+priv fn refused(file: [u8], c: reader.Changes) -> Option<reader.Refusal> {
+    match try updated(file, c) { .Ok(_) => .None, .Err(why) => .Some(why) }
+}
+
+test "annotation writer: what cannot be saved is refused, and says why" {
+    let file = sample_pages("/Annots[5 0 R]", ["<</Subtype/Underline/Rect[0 0 9 9]>>"], false)
+    let note = reader.Annotation.note(reader.PagePoint { x: 1.0, y: 5.0 }, "", RED, "", 0)
+    let c = reader.Changes {}
+    let _ = c.add(0, note.clone())
+    assert refused(file, c) is .None
+    let locked = std.bytes.of_str((str.from_utf8(file) ?? "").replace("/Info<</Title(x)>>", "/Encrypt<<>>"))
+    assert refused(locked, c) == .Some(.Encrypted)
+    assert refused(file.view_of()[..file.len() - 20], c) == .Some(.Damaged)
+    // an object that no page has: it is elsewhere, or nowhere at all
+    let more = str.from_utf8(sample_pages("", ["(five)"], false)) ?? ""
+    let at = more.find("5 0 obj") ?? 0
+    let astray = more.replace("${padded(at, 10)} 00000 n", "${padded(at - 4, 10)} 00000 n")
+    assert astray != more && refused(std.bytes.of_str(astray), c) == .Some(.Damaged)
+    assert refused(std.bytes.of_str(astray.replace("5 0 obj", "5 0 abc")), c) is .None
+    let far = reader.Changes {}
+    let _ = far.add(2, note.clone())
+    assert refused(file, far) == .Some(.Unknown)
+    let nobody = reader.Changes {}
+    nobody.delete(0, .Saved { number: 5, generation: 1 })
+    assert refused(file, nobody) == .Some(.Unknown)
+    let kind = reader.Changes {}
+    kind.replace(0, reader.Annotation { id: .Saved { number: 5, generation: 0 }, ..note.clone() })
+    assert refused(file, kind) == .Some(.Unsupported)
+    let line = reader.Changes {}
+    let _ = line.add(0, reader.Annotation { kind: .Underline, ..reader.Annotation.highlight([[0.0, 0.0, 9.0, 9.0]], RED, "", 0) })
+    assert refused(file, line) == .Some(.Unsupported)
+    assert updated(file, reader.Changes {})?.len() == file.len()
+}
+
+test "annotation writer: numbers and dates as PDF writes them" {
+    for (v, text) in [(0.0f64, "0.0"), (-12.5, "-12.5"), (1e-7, "0.0000001"), (-1.234e-5, "-0.00001234"), (1.5e20, "150000000000000000000"), (1e37, "10000000000000000000000000000000000000")] { assert real(v) == text }
+    assert short(1.00004) == "1.0" && short(-0.00006) == "-0.0001"
+    assert date(1709208000) == "(D:20240229120000Z)" && date(-1) == "(D:19691231235959Z)"
+    assert name(b"a b/\xe9") == "/a#20b#2f#e9"
+}

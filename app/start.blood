@@ -1,0 +1,90 @@
+/// The start page, which a tab without a document shows: the field and the rows of the panel, for the documents of this Mac, the last
+/// used of them first, and the way to all others.
+namespace reader
+
+const START_ROWS: f32 = 9.0
+/// Of the line under the panel, which has what else there is to do, and between the two.
+const START_FOOT: f32 = 28.0
+const START_GAP: f32 = 14.0
+
+/// How much of the window is free above, more or less: what is looked at first lies a little over the middle.
+priv fn space_above(window: f32) -> f32 { std.f32.floor(std.f32.max((window - list_height(START_ROWS) - START_GAP - START_FOOT) * 0.4, PANEL_MARGIN)) }
+
+priv fn rows_of_start(window: f32) -> u64 { std.f32.clamp((window - space_above(window) - list_height(0.0) - START_GAP - START_FOOT - PANEL_MARGIN) / ROW_HEIGHT, 1.0, START_ROWS).to_u64() }
+
+/// How many rows there is room for in the list to choose from, here or over a document.
+fn Tab.rows_to_choose_from(tab: Tab) -> u64 {
+    let height = (tab.session.view.height / tab.session.view.scale).to_f32()
+    if tab.is_empty() { rows_of_start(height) } else { rows_that_fit(height) }
+}
+
+fn draw_start(a: App, tab: Tab, mut v: ui.View<Msg>) {
+    let t = a.theme
+    let c = tab.session.chooser
+    let (window, height) = a.room()
+    let width = panel_width(window)
+    let fit = tab.rows_to_choose_from()
+    // as high as all documents need, whatever is looked for, so that nothing moves while somebody types
+    let rows = if c.rows.len() == 0 { fit } else { std.num.min(fit, c.rows.len()) }
+    // it lies in the page, and does not float over it
+    let card = v.style(ui.Style { shadow_blur: 0.0, shadow_dy: 0.0, shadow_alpha: 0.0, ..raised(t) })
+    v.col("start", ui.Box { style: v.style(ui.Style { bg: colour(t.surround), clip_children: true }), w: .Fill, h: .Fill, gap: START_GAP, pad: ui.Insets { left: std.f32.floor((window - width) * 0.5), top: space_above(height) } }) { v =>
+        v.col("panel", ui.Box { style: card, w: .Fixed { pt: width } }) { v => draw_list(a, tab, mut v, width, rows) }
+        draw_start_foot(mut v, t, width)
+    }
+}
+
+/// Opening another file, and where all the keys are.
+priv fn draw_start_foot(mut v: ui.View<Msg>, t: Theme, width: f32) {
+    let button = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(t.bar_text, 0.07)), hover_bg: .Some(ui.Color.from_rgb(t.bar_text, 0.13)), pressed_bg: .Some(ui.Color.from_rgb(t.bar_text, 0.18)), corners: .Capsule })
+    let font = ui.Font.sized(LIST_TEXT, ui.FACE_REGULAR)
+    let words = v.style(ui.Style { color: colour(read_on(t.bar_text, mixed(t.surround, t.bar_text, 0.1))), font })
+    let key = v.style(ui.Style { color: colour(read_on(t.bar_dim, mixed(t.surround, t.bar_text, 0.1))), font })
+    let help = v.style(ui.Style { color: colour(read_on(t.bar_dim, t.surround)), font: small_font() })
+    v.row("foot", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: START_FOOT }, align: .Center }) { v =>
+        v.row("open", ui.Box { style: button, w: .Hug, h: .Fill, align: .Center, gap: LINE_GAP, pad: ui.Insets { left: INSET, right: INSET } }) { v =>
+            v.on_click(Msg.Act { what: .OpenFile })
+            v.text("label", "Open File\u{2026}", words)
+            v.text("key", "\u{2318}O", key)
+        }
+        // it ends where the numbers and the text in the panel do
+        v.row("space", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { right: INSET } }) { v => v.text("help", if width > 480.0 { "Keyboard shortcuts: \u{2318}/ or g?" } else { "Shortcuts: \u{2318}/" }, help) }
+    }
+}
+
+/// The field of the start page, whether it has the keys or not.
+fn is_on_start_field(w: ui.Scene<Msg>, x: f32, y: f32) -> bool {
+    let r = w.rect_of(root().child("start").child("panel").child("line")) ?? return false
+    contains_point([r.x, r.y, r.x + r.w, r.y + r.h], x, y)
+}
+
+test "start: the page is typed into and clicked, and Escape leaves the keys to the window" {
+    let a = App { tabs: [Tab.blank()] }
+    a.arrive()
+    assert a.prompt.open == .Some(PromptKind.Choice) && a.tabs[0].session.chooser.to_find
+    let paths = ["~/b/one.pdf", "~/b/two.pdf", "~/c/three.pdf"]
+    a.tabs[0].session.chooser.fill([Row.of_document(path) for path in paths], Picker.new([path.clone() for path in paths], MOST_MATCHES))
+    let _ = a.tabs[0].session.view.resize(1600.0, 1200.0, 2.0, 1.0)
+    let w = ui.Scene.open<Msg>(64, 800.0, 600.0)
+    let sh = ui.FakeShell {}
+    let _ = a.tabs[0].choose_on(a.tabs[0].rows_to_choose_from())
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let field = a.prompt_field(.Choice)
+    assert w.rect_of(field) is .Some(_) && a.tabs[0].session.chooser.shown.len() == 3
+    w.input_with(mut a, ui.Input.Focus { id: field }, draw, on)
+    w.input_with(mut a, ui.Input.Commit { text: "tw" }, draw, on)
+    assert a.prompt.text == "tw" && a.prompt_key(.Escape) && a.prompt.text == "" && a.prompt.open is .Some(_)
+    assert a.prompt_key(.Escape) && a.prompt.open is .None && a.tabs[0].session.chooser.rows.len() == 3
+    // now `gt` and `:` work, and `/` gives the keys back
+    a.key(.Char { ch: '/' }, ui.Mods {})
+    assert a.prompt.open is .Some(.Choice)
+    let _ = a.prompt_key(.Escape)
+    let _ = a.tabs[0].choose_on(a.tabs[0].rows_to_choose_from())
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    let row = w.rect_of(a.list_rows().index(2)) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert row.h == ROW_HEIGHT
+    w.input_with(mut a, ui.Input.Down { x: row.x + 30.0, y: row.y + 5.0 }, draw, on)
+    w.input_with(mut a, ui.Input.Up { x: row.x + 30.0, y: row.y + 5.0 }, draw, on)
+    assert a.tabs[0].session.to_open == .Some("~/c/three.pdf")
+}

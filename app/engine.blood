@@ -1,0 +1,314 @@
+/// The engine process: the only code here that parses a PDF. It is this same program started with `--engine FILE`, without
+/// the right to write files, start programs, use the network or read the user's other files.
+///
+/// A request is six u32: what, page, side in pixels, the two codes of a `Look`, and how many bytes follow. An answer is seven:
+/// what, page, a, b, how many bytes follow, and the codes of the look again.
+namespace reader.engine
+
+shareable extern service Shell {
+    fn confine() -> bool = "shell_confine";
+    /// Waits so many milliseconds for something in the standard input. False if nothing came.
+    fn hears_within(ms: i32) -> bool = "shell_hears_within";
+}
+
+/// Answers with the number of pages in `a`, in `b` why annotations cannot be saved (a `Refusal`, or 0) plus what a save would take
+/// from the document (a `Seal`, or 0), and the width and height of each page in points, as f64. Or with only `LOCKED` in `b`.
+pub const PAGES: u32 = 1
+/// Answers with the pixels, `a` by `b`, packed as in `packed`: the ink in the colours of the look, over clear paper.
+pub const DRAW: u32 = 2
+/// Answers with `a` letters of 24 bytes: the character, its box in points as four f32, and its place in the content.
+pub const TEXT: u32 = 3
+pub const LETTER_BYTES: u64 = 24
+/// Answers with the `a` annotations of the page, as JSON.
+pub const ANNOTATIONS: u32 = 4
+/// Answers with the numbers of the `a` pages that have annotations, as u32.
+pub const NOTED: u32 = 5
+/// Comes with changes to annotations as JSON. Answers with what has to be added at the end of the file, and its length until
+/// then in `b`; or with a `Refusal` in `a`.
+pub const UPDATE: u32 = 6
+/// Answers with the `a` links of a page: the box in points as four f32, a goal, and 1 if the file has a border around it.
+pub const LINKS: u32 = 7
+/// Answers with the `a` lines of the table of contents: level, title, goal.
+pub const CHAPTERS: u32 = 8
+/// Answers with what each of the `a` pages is called, or none if the file does not say.
+pub const LABELS: u32 = 9
+/// Answers with 1 in `a` if the file allows to be printed, or else 0.
+pub const PRINTABLE: u32 = 10
+/// Comes with a password, as text in UTF-8. Answers with 1 in `a` if it opens the document, or else 0: then nothing can be read.
+pub const UNLOCK: u32 = 11
+/// The document needs a password, and has none that is right.
+pub const LOCKED: u64 = 65536
+/// Bytes of a password. A PDF looks at the first 127 at most, but an older one at 32 letters, which take up to 96.
+pub const MOST_PASSWORD: u64 = 512
+/// A goal is a kind, a page, x and y as f32, and an address. A text is its length in bytes and then itself.
+pub const TO_NOWHERE: u32 = 0
+pub const TO_PLACE: u32 = 1
+pub const TO_WEB: u32 = 2
+/// Bytes that the changes may take.
+const MOST_CHANGES: u64 = 100_000_000
+const REQUEST_WORDS: u64 = 6
+/// A page that is not done by then comes out as it is.
+const LIMIT_NS: u64 = 10_000_000_000
+
+struct Request { ask: [u32; 6], payload: Vec<u8> }
+
+/// Whether it is a request that we know, and only brings bytes if they are expected.
+fn known(ask: [u32; 6]) -> bool {
+    let most = if ask[0] == UPDATE { MOST_CHANGES } else if ask[0] == UNLOCK { MOST_PASSWORD } else { 0 }
+    ask[0] >= PAGES && ask[0] <= UNLOCK && ask[5].to_u64() <= most
+}
+
+/// The next request, or none if there are no more or it is nonsense. `into` keeps what has been read past it.
+fn next_request(mut into: std.bytes.Bytes) -> Option<Request> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    while into.len() < REQUEST_WORDS * 4 { if std.sys.Stdio.read_in(mut into)? == 0 { return .None } }
+    let ask: [u32; 6] = [0; 6]
+    for i in 0..REQUEST_WORDS { ask[i] = std.bytes.load_u32_le(into.view_of(), i * 4) }
+    if !known(ask) { return .None }
+    let end = REQUEST_WORDS * 4 + ask[5].to_u64()
+    while into.len() < end { if std.sys.Stdio.read_in(mut into)? == 0 { return .None } }
+    let payload = into.view_of()[REQUEST_WORDS * 4..end].to_vec()
+    into.consume(end)
+    .Some(Request { ask, payload })
+}
+
+fn answer(ask: [u32; 6], a: u64, b: u64, len: u64) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(28 + len)
+    for v in [ask[0], ask[1], a.to_u32(), b.to_u32(), len.to_u32(), ask[3], ask[4]] { o.push_u32_le(v) }
+    o
+}
+
+fn push_f32(mut o: std.bytes.Bytes, x: f32) { o.push_u32_le(x.to_bits()) }
+
+fn push_text(mut o: std.bytes.Bytes, s: str) {
+    o.push_u32_le(s.len().to_u32())
+    o.push_str(s)
+}
+
+fn push_goal(mut o: std.bytes.Bytes, to: sg.Goal) {
+    let (kind, page, x, y, address): (u32, u64, f64, f64, str) = match to {
+        .Nowhere => (TO_NOWHERE, 0, 0.0, 0.0, "")
+        .Place { n, x, y } => (TO_PLACE, n, x, y, "")
+        .Web { to: address } => (TO_WEB, 0, 0.0, 0.0, address.clone())
+    }
+    o.push_u32_le(kind)
+    o.push_u32_le(page.to_u32())
+    push_f32(mut o, x.to_f32())
+    push_f32(mut o, y.to_f32())
+    push_text(mut o, address)
+}
+
+fn answer_links(mut d: sg.Doc, ask: [u32; 6], until: u64) -> std.bytes.Bytes {
+    let all = d.links(ask[1].to_u64(), until)
+    let o = std.bytes.Bytes.new()
+    for l in all {
+        for k in 0..4 { push_f32(mut o, l.box[k]) }
+        push_goal(mut o, l.to)
+        o.push_u32_le(if l.boxed { 1 } else { 0 })
+    }
+    answer_with(ask, all.len(), 0, o.view_of())
+}
+
+fn answer_chapters(mut d: sg.Doc, ask: [u32; 6], until: u64) -> std.bytes.Bytes {
+    let all = d.chapters(until)
+    let o = std.bytes.Bytes.new()
+    for c in all {
+        o.push_u32_le(c.level.to_u32())
+        push_text(mut o, c.title)
+        push_goal(mut o, c.to)
+    }
+    answer_with(ask, all.len(), 0, o.view_of())
+}
+
+fn answer_labels(mut d: sg.Doc, ask: [u32; 6], until: u64) -> std.bytes.Bytes {
+    let all = d.labels(until)
+    let count = if all.len() == 0 { 0 } else { d.page_count() }
+    let o = std.bytes.Bytes.new()
+    for i in 0..count { push_text(mut o, sg.label_of(all, i)) }
+    answer_with(ask, count, 0, o.view_of())
+}
+
+fn answer_with(ask: [u32; 6], a: u64, b: u64, bytes: [u8]) -> std.bytes.Bytes {
+    let o = answer(ask, a, b, bytes.len())
+    o.push_bytes(bytes)
+    o
+}
+
+/// `length` is that of the whole file, which may have something before the document.
+fn answer_update(mut d: sg.Doc, ask: [u32; 6], length: u64, changes: reader.Changes) -> std.bytes.Bytes {
+    match try build_update(mut d, changes) {
+        .Ok(bytes) => answer_with(ask, 0, length, bytes)
+        .Err(why) => answer_with(ask, why.number(), 0, [])
+    }
+}
+
+/// The third bit of the permissions of an encrypted file is for printing.
+fn is_printable(mut d: sg.Doc) -> bool { !d.st.crypt.on && d.trail("Encrypt").k == sg.NULL || !d.st.crypt.locked && d.get(d.trail("Encrypt"), "P").int() & 4 != 0 }
+
+/// Whether a password would open it. There are other ways to lock a file, such as for the owners of certificates.
+fn needs_password(mut d: sg.Doc) -> bool { d.st.crypt.locked && d.has(d.trail("Encrypt"), "Filter", "Standard") }
+
+/// Draws a page in the colours of a look. `tables` keeps what each look needs, which takes some milliseconds to make.
+fn draw(mut d: sg.Doc, page: u64, side: u64, look: reader.Look, mut tables: Map<reader.Look, reader.Recolour>, until: u64) -> Option<sg.Drawn> needs { std.sys.Fs, std.tasks.Tasks } {
+    d.apart = !look.kept
+    d.unboxed = !look.boxes
+    let drawn = d.draw_whole(page, side, until) ?? return .None
+    // the borders of links make no difference to the colours
+    let colours = reader.Look { boxes: true, ..look }
+    if !tables.contains(colours) { tables.insert(colours, if look.kept { reader.Recolour.none() } else { reader.Recolour.to(look.paper, look.text) }) }
+    if tables.get_view(colours) is .Some(table) { table.page(mut drawn.px, drawn.photos) }
+    .Some(drawn)
+}
+
+/// Draws the page that was asked for, and hands it over. This is apart from the loop, which would keep the page in memory until the next
+/// request: twice 19 MB for the cover of a textbook.
+fn send_page(mut d: sg.Doc, ask: [u32; 6], mut tables: Map<reader.Look, reader.Recolour>, until: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let got = draw(mut d, ask[1].to_u64(), ask[2].to_u64(), reader.Look.from_codes(ask[3], ask[4]), mut tables, until)
+    let (w, h): (u64, u64) = if got is .Some(p) { (p.w, p.h) } else { (0, 0) }
+    let packed = if got is .Some(p) { reader.pack_page(p.px, w) } else { std.bytes.Bytes.new() }
+    std.sys.Stdio.write_out(answer(ask, w, h, packed.len()).view_of())?
+    std.sys.Stdio.write_out(packed.view_of())?
+}
+
+/// After so long without a request, what has been learned of the document is let go of. A textbook of which each page was read has 28 MB
+/// of it, and the pages that are near have long been drawn.
+const FORGETTING_MS: i32 = 10_000
+
+/// `letters` is a font for those that a file only names, such as those of most Japanese and Chinese ones, or nothing.
+/// What the document gets of the password is overwritten by the time that it is open.
+fn open(file: [u8], letters: [u8], move password: Vec<u8>) -> sg.Doc needs { std.sys.Env } {
+    let d = sg.Doc.open_with(from_header(file), false, move password)
+    d.folders = sg.own_folders()
+    d.installed = letters
+    d.unmarked = true
+    d
+}
+
+/// The file from its header on. Some come with a line or the head of a message before it, and all places in a PDF count from there.
+fn from_header(file: [u8]) -> [u8] {
+    let head = file[0..std.num.min<u64>(file.len(), 1024)]
+    let at = std.bytes.find(head, 0, head.len(), b"%PDF-")
+    if at < head.len() { file[at..] } else { file }
+}
+
+test "engine: a document begins at its header" {
+    assert from_header(b"\r\n%PDF-1.4\n1 0 obj").eq(b"%PDF-1.4\n1 0 obj") && from_header(b"%PDF-1.4 %PDF-").eq(b"%PDF-1.4 %PDF-")
+    assert from_header(b"no header").eq(b"no header") && from_header(b"").len() == 0
+}
+
+/// The end of a file that is locked with "user" and "owner", for one filter or another.
+priv fn locked_file(filter: str) -> str { "%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R/ID[<06786209c3a82a41c2a6526cc2a0c2b3>]/Encrypt<</Filter/$filter/V 1/R 2/P -12/O<94e8094419662a774442fb072e3d9f19e9d130ec09a4d0061e78fe920f7ab62f>/U<a71ce43190c96f07ed4598f6426e719edec585e80642963110fb81e4aedd4e37>>>>>\n" }
+
+test "engine: a document opens with the right password each time, and says whether one would help" {
+    provide { std.sys.Host } {
+        let file = locked_file("Standard")
+        for (said, opens) in [("user", true), ("owner", true), ("", false), ("User", false)] {
+            let password: Vec<u8> = []
+            password.push_str(said)
+            // the second time is after it has rested
+            for _ in 0..2 {
+                let d = open(std.bytes.of_str(file), [], password.clone())
+                assert !d.st.crypt.locked == opens && needs_password(mut d) == !opens
+            }
+        }
+        let other = open(std.bytes.of_str(locked_file("Adobe.PubSec")), [], [])
+        assert other.st.crypt.locked && !needs_password(mut other)
+    }
+}
+
+/// Of a map that may not have been made.
+fn let_go(move map: Result<std.ReadMap, std.sys.IoError>) { if move map is .Ok(m) { std.ReadMap.close(move m) ?? () } }
+
+fn work(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Shell } fails { std.sys.IoError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer std.ReadMap.close(move map) ?? ()
+    let installed = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(sg.INSTALLED))
+    defer let_go(move installed)
+    let letters: [u8] = if installed is .Ok(all) { all.view_of() } else { [] }
+    // the one that has opened the document, for when it is opened again
+    let password: Vec<u8> = []
+    defer password.zeroize()
+    let d = open(map.view_of(), letters, password.clone())
+    if !Shell.confine() { return }
+    let tables: Map<reader.Look, reader.Recolour> = Map.new()
+    let into = std.bytes.Bytes.new()
+    loop {
+        if into.len() == 0 && !Shell.hears_within(FORGETTING_MS) {
+            d = open(map.view_of(), letters, password.clone())
+            // somebody has written into the file meanwhile: the window begins again with what it is now
+            if password.len() > 0 && d.st.crypt.locked { return }
+        }
+        let request = next_request(mut into)? ?? break
+        let ask = request.ask
+        let n = ask[1].to_u64()
+        let until = std.perf.now_ns() + LIMIT_NS
+        if ask[0] == PAGES {
+            if needs_password(mut d) {
+                std.sys.Stdio.write_out(answer(ask, 0, LOCKED, 0).view_of())?
+                continue
+            }
+            // nothing of a document that is locked in another way can be drawn
+            let count = if d.st.crypt.locked { 0 } else { d.page_count() }
+            let refusal = if refusal_for(mut d) is .Some(why) { why.number() } else { 0 }
+            let seal = if seal_of(mut d) is .Some(what) { what.number() } else { 0 }
+            let o = answer(ask, count, refusal + seal, count * 16)
+            for i in 0..count {
+                let (w, h) = d.page_size(i)
+                o.push_u64_le(w.to_bits())
+                o.push_u64_le(h.to_bits())
+            }
+            std.sys.Stdio.write_out(o.view_of())?
+        } else if ask[0] == DRAW {
+            send_page(mut d, ask, mut tables, until)?
+        } else if ask[0] == LINKS {
+            std.sys.Stdio.write_out(answer_links(mut d, ask, until).view_of())?
+        } else if ask[0] == CHAPTERS {
+            std.sys.Stdio.write_out(answer_chapters(mut d, ask, until).view_of())?
+        } else if ask[0] == LABELS {
+            std.sys.Stdio.write_out(answer_labels(mut d, ask, until).view_of())?
+        } else if ask[0] == UNLOCK {
+            password.zeroize()
+            password = move request.payload
+            // the window waits for the answer, so there is nothing else in it
+            into.zeroize()
+            d = open(map.view_of(), letters, password.clone())
+            let opens = !d.st.crypt.locked
+            if !opens { password.zeroize() }
+            std.sys.Stdio.write_out(answer(ask, if opens { 1 } else { 0 }, 0, 0).view_of())?
+        } else if ask[0] == PRINTABLE {
+            std.sys.Stdio.write_out(answer(ask, if is_printable(mut d) { 1 } else { 0 }, 0, 0).view_of())?
+        } else if ask[0] == ANNOTATIONS {
+            let all = read_annotations(mut d, n)
+            std.sys.Stdio.write_out(answer_with(ask, all.len(), 0, std.json.encode(all)).view_of())?
+        } else if ask[0] == NOTED {
+            let pages = noted_pages(mut d)
+            let o = answer(ask, pages.len(), 0, pages.len() * 4)
+            for page in pages { o.push_u32_le(page.to_u32()) }
+            std.sys.Stdio.write_out(o.view_of())?
+        } else if ask[0] == UPDATE {
+            let changes = reader.Changes.from_bytes(request.payload) ?? return
+            std.sys.Stdio.write_out(answer_update(mut d, ask, map.view_of().len(), changes).view_of())?
+        } else {
+            let t = d.read_page(n, until)
+            let o = answer(ask, t.letters.len(), 0, t.letters.len() * LETTER_BYTES)
+            for l in t.letters {
+                o.push_u32_le(l.u)
+                for k in 0..4 { o.push_u32_le(l.box[k].to_bits()) }
+                o.push_u32_le(l.from)
+            }
+            std.sys.Stdio.write_out(o.view_of())?
+        }
+    }
+}
+
+/// Serves one document until the reader lets go of the pipe.
+pub fn main_with(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Shell } {
+    try { work(path)? } catch { std.sys.IoError { .. } => { return 1 } }
+    0
+}
+
+test "engine: a request has to be known, and brings bytes only where they are expected" {
+    assert known([PAGES, 0, 0, 0, 0, 0]) && known([DRAW, 0, 9, 2, 0, 0]) && known([UPDATE, 0, 0, 0, 0, 9])
+    assert !known([0, 0, 0, 0, 0, 0]) && !known([UNLOCK + 1, 0, 0, 0, 0, 0]) && !known([LINKS, 0, 0, 0, 0, 1])
+    assert !known([TEXT, 0, 0, 0, 0, 1]) && !known([UPDATE, 0, 0, 0, 0, std.u32.MAX])
+    assert known([UNLOCK, 0, 0, 0, 0, MOST_PASSWORD.to_u32()]) && !known([UNLOCK, 0, 0, 0, 0, MOST_PASSWORD.to_u32() + 1])
+}

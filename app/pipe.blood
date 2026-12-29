@@ -1,0 +1,281 @@
+/// The reader's side of the pipe to the engine process. What comes from there is checked: a file made on purpose may have
+/// taken over the engine.
+namespace reader
+
+@derive(Copy, Eq, Hash)
+struct Ask { what: u32 = 0, page: u64 = 0, side: u64 = 0, look: Look = ORIGINAL }
+
+/// `bytes` has the header first, and `took` is how long it was waited for. `lost` when the engine died or said nonsense: it is
+/// started again, without that ask.
+struct Got { ask: Ask = Ask {}, a: u64 = 0, b: u64 = 0, took: u64 = 0, bytes: std.bytes.Bytes = std.bytes.Bytes.new(), lost: bool = true }
+
+const HEAD: u64 = 28
+const MOST_PAGES: u64 = 1_000_000
+const MOST_LETTERS: u64 = 4_000_000
+const MOST_LINKS: u64 = 20_000
+const MOST_CHAPTERS: u64 = 50_000
+/// Bytes that the annotations or links of a page, a table of contents, or an update of the file, may take.
+const MOST_ANSWER: u64 = 400_000_000
+/// More than what the engine gives itself for a page.
+const PATIENCE_NS: u64 = 20_000_000_000
+
+/// Whether the header answers what was asked, with sizes that agree.
+fn sound(ask: Ask, h: [u8]) -> bool {
+    let v: [u64; 5] = [0; 5]
+    for i in 0..5 { v[i] = std.bytes.load_u32_le(h, i * 4).to_u64() }
+    if v[0] != ask.what.to_u64() || v[1] != ask.page || [std.bytes.load_u32_le(h, 20), std.bytes.load_u32_le(h, 24)] != ask.look.codes() { return false }
+    if ask.what == reader.engine.PAGES && v[3] == reader.engine.LOCKED { v[2] == 0 && v[4] == 0 }
+    else if ask.what == reader.engine.PAGES { v[2] <= MOST_PAGES && v[3] % SEAL_STEP <= REFUSALS.len() && v[3] / SEAL_STEP <= 2 && v[4] == v[2] * 16 }
+    else if ask.what == reader.engine.DRAW { v[2] <= ask.side && v[3] <= ask.side && v[4] <= most_packed(v[2], v[3]) }
+    else if ask.what == reader.engine.LINKS { v[2] <= MOST_LINKS && v[4] <= MOST_ANSWER }
+    else if ask.what == reader.engine.CHAPTERS { v[2] <= MOST_CHAPTERS && v[4] <= MOST_ANSWER }
+    else if ask.what == reader.engine.LABELS { v[2] <= MOST_PAGES && v[4] <= MOST_ANSWER }
+    else if ask.what == reader.engine.ANNOTATIONS { v[2] <= reader.engine.MOST_ANNOTATIONS && v[3] == 0 && v[4] <= MOST_ANSWER }
+    else if ask.what == reader.engine.PRINTABLE || ask.what == reader.engine.UNLOCK { v[2] <= 1 && v[3] == 0 && v[4] == 0 }
+    else if ask.what == reader.engine.NOTED { v[2] <= MOST_PAGES && v[4] == v[2] * 4 }
+    else if ask.what == reader.engine.UPDATE { v[2] <= REFUSALS.len() && v[4] <= MOST_ANSWER && (v[2] == 0 || v[4] == 0) }
+    else { v[2] <= MOST_LETTERS && v[3] == 0 && v[4] == v[2] * reader.engine.LETTER_BYTES }
+}
+
+/// Size in points of a page whose own size makes no sense: US Letter.
+const USUAL_PAGE: (f64, f64) = (612.0, 792.0)
+/// A page may be this many times longer than wide, or wider than long.
+const MOST_ASPECT: f64 = 100.0
+
+fn sound_size(w: f64, h: f64) -> bool { std.f64.is_finite(w) && std.f64.is_finite(h) && w > 0.01 && h > 0.01 && w / h < MOST_ASPECT && h / w < MOST_ASPECT }
+
+/// Width and height of every page, in points.
+fn page_sizes(got: Got) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for i in 0..got.a {
+        let w = std.f64.from_bits(std.bytes.load_u64_le(got.bytes.view_of(), HEAD + i * 16))
+        let h = std.f64.from_bits(std.bytes.load_u64_le(got.bytes.view_of(), HEAD + i * 16 + 8))
+        out.push(if sound_size(w, h) { (w, h) } else { USUAL_PAGE })
+    }
+    out
+}
+
+/// The text of a page, in the order of its content, or in the one of the engine if `reordered`.
+fn text_of(got: Got, reordered: bool) -> Text {
+    let bytes = got.bytes.view_of()[HEAD..]
+    let raw: Vec<Letter> = []
+    let from: Vec<u32> = []
+    for i in 0..got.a {
+        let at = i * reader.engine.LETTER_BYTES
+        let box: [f32; 4] = [0.0; 4]
+        let sound = true
+        for k in 0..4 {
+            box[k] = std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 4 + k * 4))
+            sound = sound && std.f32.is_finite(box[k])
+        }
+        let u = std.bytes.load_u32_le(bytes, at)
+        if !sound || std.text.Char.check(u) is .None { continue }
+        from.push(if reordered { raw.len().to_u32() } else { std.bytes.load_u32_le(bytes, at + 20) })
+        raw.push(Letter { u, box })
+    }
+    Text.of(raw, from)
+}
+
+/// For what comes after the header. One that was lost has nothing to read.
+fn Got.reader(got: Got) -> std.bytes.Reader {
+    let r = std.bytes.Reader.new(got.bytes.view_of())
+    let _ = r.take(HEAD)
+    r
+}
+
+/// The next number, if it is one.
+fn read_f32(mut r: std.bytes.Reader) -> Option<f32> {
+    let x = std.f32.from_bits(r.u32_le() ?? return .None)
+    if std.f32.is_finite(x) { .Some(x) } else { .None }
+}
+
+fn read_text(mut r: std.bytes.Reader) -> Option<str> {
+    let n = r.u32_le() ?? return .None
+    let bytes = r.take(n.to_u64()) ?? return .None
+    let s = std.text.from_utf8_slice(bytes) ?? return .None
+    // nothing that would break a line, or hide in it
+    for c in s.chars() { if c.to_u64() < 32 || c.to_u64() == 127 { return .None } }
+    .Some(s)
+}
+
+/// Where a link goes, in a document of `pages`. What does not make sense is refused, and none is when the bytes end.
+fn read_goal(mut r: std.bytes.Reader, pages: u64) -> Option<LinkGoal> {
+    let kind = r.u32_le() ?? return .None
+    let page = r.u32_le() ?? return .None
+    let x = read_f32(mut r) ?? return .None
+    let y = read_f32(mut r) ?? return .None
+    let address = read_text(mut r) ?? return .None
+    if kind == reader.engine.TO_PLACE && page.to_u64() < pages { return .Some(LinkGoal.Place { at: LinkPlace { page: page.to_u64(), x, y } }) }
+    // the engine has looked at the address already, but it may have been taken over
+    if kind == reader.engine.TO_WEB && sg.web_address(address) is .Some(sound) && sound == address { return .Some(LinkGoal.Web { address }) }
+    .Some(LinkGoal.Refused)
+}
+
+/// The links of a page. If something is wrong, those that come before it.
+fn links_of(got: Got, pages: u64) -> Vec<PageLink> {
+    let out: Vec<PageLink> = []
+    let r = got.reader()
+    for _i in 0..got.a {
+        let box: [f32; 4] = [0.0; 4]
+        for k in 0..4 { box[k] = read_f32(mut r) ?? return out }
+        let to = read_goal(mut r, pages) ?? return out
+        let boxed = (r.u32_le() ?? return out) != 0
+        if box[0] <= box[2] && box[1] <= box[3] { out.push(PageLink { box, to, boxed }) }
+    }
+    out
+}
+
+/// The table of contents that the file has.
+fn chapters_of(got: Got, pages: u64) -> Vec<Chapter> {
+    let out: Vec<Chapter> = []
+    let r = got.reader()
+    for _i in 0..got.a {
+        let level = (r.u32_le() ?? return out).to_u64()
+        let title = read_text(mut r) ?? return out
+        let to = read_goal(mut r, pages) ?? return out
+        // no line is more than one step further in than the one before
+        let most = if out.len() == 0 { 0 } else { out[out.len() - 1].level + 1 }
+        out.push(Chapter { title, level: std.num.min(level, most), to })
+    }
+    out
+}
+
+/// What the pages are called, such as `iv` or `A-3`; empty if the file does not say.
+fn labels_of(got: Got) -> Vec<str> {
+    let out: Vec<str> = []
+    let r = got.reader()
+    for _i in 0..got.a { out.push(read_text(mut r) ?? return []) }
+    out
+}
+
+/// The annotations of a page, or none if what came is not that.
+fn annotations_of(got: Got) -> Option<Vec<Annotation>> {
+    let all = annotations_from(got.bytes.view_of()[HEAD..])?
+    if all.len() == got.a { .Some(all) } else { .None }
+}
+
+/// The pages that have annotations.
+fn noted_of(got: Got) -> Vec<u64> { [std.bytes.load_u32_le(got.bytes.view_of(), HEAD + i * 4).to_u64() for i in 0..got.a] }
+
+priv fn write_request(mut c: std.sys.IoChild, ask: Ask, payload: [u8]) fails { std.sys.IoError } {
+    let o = std.bytes.Bytes.new()
+    // it may be a password
+    defer o.zeroize()
+    for v in [ask.what, ask.page.to_u32(), ask.side.to_u32(), ask.look.codes()[0], ask.look.codes()[1], payload.len().to_u32()] { o.push_u32_le(v) }
+    o.push_bytes(payload)
+    c.write_all(o.view_of())?
+}
+
+fn exchange(mut c: std.sys.IoChild, ask: Ask, payload: [u8]) -> Got fails { std.sys.IoError } {
+    write_request(mut c, ask, payload)?
+    let began = std.perf.now_ns()
+    let end = began + PATIENCE_NS
+    let into = std.bytes.Bytes.new()
+    let want = HEAD
+    let known = false
+    while into.len() < want {
+        let now = std.perf.now_ns()
+        if now >= end || c.read_stdout_within(mut into, end - now)? == 0 { return Got { ask } }
+        if !known && into.len() >= HEAD {
+            if !sound(ask, into.view_of()) { return Got { ask } }
+            known = true
+            want += std.bytes.load_u32_le(into.view_of(), 16).to_u64()
+            into.reserve(want - into.len())
+        }
+    }
+    if into.len() != want { return Got { ask } }
+    let a = std.bytes.load_u32_le(into.view_of(), 8).to_u64()
+    let b = std.bytes.load_u32_le(into.view_of(), 12).to_u64()
+    Got { ask, a, b, took: std.perf.now_ns() - began, bytes: move into, lost: false }
+}
+
+/// Gives the password of its document to an engine, and overwrites it if it opens nothing.
+fn unlock(mut engine: std.sys.IoChild, mut password: Vec<u8>) -> Got {
+    let ask = Ask { what: reader.engine.UNLOCK }
+    let got = try { exchange(mut engine, ask, password)? } catch { std.sys.IoError { .. } => Got { ask } }
+    if got.a == 0 { password.zeroize() }
+    got
+}
+
+fn start_engine(exe: str, path: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    cmd.args.push("--engine")
+    cmd.args.push(path.clone())
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() })?
+}
+
+test "pipe: an answer that does not fit the question is refused" {
+    let head = std.bytes.Bytes.new()
+    for v in [2u32, 7, 100, 50, most_packed(100, 50).to_u32(), 0xffffff, 0] { head.push_u32_le(v) }
+    let ask = Ask { what: 2, page: 7, side: 100 }
+    assert sound(ask, head.view_of())
+    assert !sound(Ask { what: 2, page: 8, side: 100 }, head.view_of())
+    assert !sound(Ask { what: 2, page: 7, side: 99 }, head.view_of())
+    assert !sound(Ask { what: 3, page: 7 }, head.view_of())
+    // the same page in other colours
+    assert !sound(Ask { what: 2, page: 7, side: 100, look: Look { kept: false } }, head.view_of())
+    head.put_u32_le(16, most_packed(100, 50).to_u32() + 1)
+    assert !sound(ask, head.view_of())
+    // a refusal comes alone, and there are only so many
+    for (refusal, bytes, good) in [(0u32, 500u32, true), (6, 0, true), (6, 500, false), (7, 0, false)] {
+        head.clear()
+        for v in [reader.engine.UPDATE, 0, refusal, 0, bytes, 0xffffff, 0] { head.push_u32_le(v) }
+        assert sound(Ask { what: reader.engine.UPDATE }, head.view_of()) == good
+    }
+    // beside a refusal there may be one of two seals
+    for (said, good) in [(0u32, true), (6, true), (7, false), (256, true), (518, true), (519, false), (768, false), (std.u32.MAX, false)] {
+        head.clear()
+        for v in [reader.engine.PAGES, 0, 1, said, 16, 0xffffff, 0] { head.push_u32_le(v) }
+        assert sound(Ask { what: reader.engine.PAGES }, head.view_of()) == good
+    }
+    // one that is locked has no pages, and a password opens or does not
+    for (what, a, b, bytes, good) in [(reader.engine.PAGES, 0u32, 65536u32, 0u32, true), (reader.engine.PAGES, 1, 65536, 16, false), (reader.engine.PAGES, 0, 65536, 16, false), (reader.engine.PAGES, 0, 65537, 0, false), (reader.engine.UNLOCK, 0, 0, 0, true), (reader.engine.UNLOCK, 1, 0, 0, true), (reader.engine.UNLOCK, 2, 0, 0, false), (reader.engine.UNLOCK, 1, 0, 9, false)] {
+        head.clear()
+        for v in [what, 0, a, b, bytes, 0xffffff, 0] { head.push_u32_le(v) }
+        assert sound(Ask { what }, head.view_of()) == good
+    }
+}
+
+/// The bytes of a link as the engine writes them.
+priv fn push_link(mut o: std.bytes.Bytes, box: [f32; 4], to: sg.Goal) {
+    for x in box { o.push_u32_le(x.to_bits()) }
+    reader.engine.push_goal(mut o, to)
+    o.push_u32_le(1)
+}
+
+test "pipe: every field of a link is checked" {
+    let box: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let o = std.bytes.Bytes.new()
+    for _i in 0..HEAD { o.push_byte(0) }
+    push_link(mut o, box, .Place { n: 4, x: 5.0, y: 6.0 })
+    push_link(mut o, box, .Place { n: 5, x: 5.0, y: 6.0 })
+    push_link(mut o, [3.0, 2.0, 1.0, 4.0], .Nowhere)
+    for address in ["https://a.b/c", "file:///etc/passwd", "javascript:alert(1)", "mailto:a@b.c?attach=x", "https://a.b\nc"] { push_link(mut o, box, .Web { to: address.clone() }) }
+    push_link(mut o, box, .Place { n: 0, x: std.f64.NAN, y: 0.0 })
+    push_link(mut o, box, .Nowhere)
+    let all = links_of(Got { a: 10, bytes: move o }, 5)
+    // the box that is inside out is left out, and an address with an end of line ends it all
+    assert all.len() == 6
+    assert all[0].box == box && all[0].boxed && all[0].to is .Place { at } && at == LinkPlace { page: 4, x: 5.0, y: 6.0 }
+    assert all[1].to is .Refused
+    assert all[2].to is .Web { address } && address == "https://a.b/c"
+    for i in 3..6 { assert all[i].to is .Refused }
+}
+
+test "pipe: an answer that was lost has nothing in it" {
+    assert links_of(Got {}, 5).len() == 0 && chapters_of(Got {}, 5).len() == 0 && labels_of(Got {}).len() == 0
+}
+
+test "pipe: a table of contents that ends too soon or goes too deep" {
+    let o = std.bytes.Bytes.new()
+    for _i in 0..HEAD { o.push_byte(0) }
+    for level in [3u32, 7] {
+        o.push_u32_le(level)
+        reader.engine.push_text(mut o, "One")
+        reader.engine.push_goal(mut o, .Place { n: 0, x: 0.0, y: 0.0 })
+    }
+    o.push_u32_le(1)
+    o.push_u32_le(1_000_000)
+    let all = chapters_of(Got { a: 9, bytes: move o }, 1)
+    assert all.len() == 2 && all[0].level == 0 && all[1].level == 1 && all[1].title == "One"
+}

@@ -1,0 +1,327 @@
+/// Selecting with the mouse: by letters as it moves, by words and paragraphs with more clicks, and what a click means otherwise.
+/// The selection is the one of the keys, so all commands work on it.
+namespace reader
+
+/// A button that is held down: where it went down, and how many times.
+@derive(Copy)
+struct Press { x: f64, y: f64, clicks: u64, dragged: bool }
+
+/// Things that can be followed on the page under the pointer, as they were known when `unread` pages were still to come.
+struct Hover { page: u64, unread: u64, signs: Vec<Sign> }
+
+struct Mouse {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    press: Option<Press> = .None
+    /// When and where a button last went down.
+    last: Option<(u64, Press)> = .None
+    /// The mouse was used after the keys: its buttons are shown beside what it chose.
+    used: bool = false
+    hover: Option<Hover> = .None
+    /// Which of these is under the pointer.
+    on: Option<u64> = .None
+}
+
+/// Between the clicks of a double click.
+const NEXT_CLICK_NS: u64 = 400_000_000
+/// Points that a hand moves without meaning it.
+const STILL: f64 = 3.0
+/// Points from the top and the bottom of the window where a selection makes the pages move, and how fast for each point.
+const SCROLL_ZONE: f64 = 28.0
+const SCROLL_SPEED: f64 = 6.0
+
+fn Press.is_near(p: Press, x: f64, y: f64) -> bool { std.f64.abs(p.x - x) <= STILL && std.f64.abs(p.y - y) <= STILL }
+
+/// How many times in a row a button goes down here.
+fn Mouse.count_clicks(m: Mouse, x: f64, y: f64, now: u64) -> u64 {
+    let (then, before) = m.last ?? return 1
+    if now - std.num.min(then, now) < NEXT_CLICK_NS && before.is_near(x, y) { before.clicks + 1 } else { 1 }
+}
+
+/// The letter nearest to a point of a page.
+fn Session.letter_near(s: Session, page: u64, x: f32, y: f32) -> Option<Cursor> {
+    let text = s.texts.get_view(page) ?? return .None
+    if text.letters.len() == 0 { .None } else { .Some(Cursor { page, at: text.near(x, y) }) }
+}
+
+/// Selects from one letter to another, without a cursor if there was none.
+fn Session.select_between(mut s: Session, anchor: Cursor, end: Cursor) {
+    s.lent = s.lent || s.cursor is .None
+    s.selection = .Some(Selection { shape: .Letters, anchor })
+    s.cursor = .Some(end)
+    s.notebook.chosen = .None
+}
+
+fn Session.select_object_near(mut s: Session, object: TextObject, c: Cursor) {
+    s.end_selection()
+    let found: Option<(Cursor, Cursor)> = try { s.find_object(Portion { object, around: false, times: 1 }, c)? } catch { MissingText { .. } => .None }
+    if found is .Some((anchor, end)) { s.select_between(anchor, end) }
+}
+
+/// Where a point of the window is, in points: a page, and how far across and down.
+fn Tab.point_at(tab: Tab, x: f64, y: f64) -> Option<(u64, f32, f32)> {
+    let view = tab.session.view
+    if view.pages.len() == 0 { return .None }
+    let (page, down) = view.page_at(y * view.scale)
+    .Some((page, ((x * view.scale - view.left_of(page)) / view.page_scale(page)).to_f32(), down.to_f32()))
+}
+
+fn Tab.press(mut tab: Tab, x: f64, y: f64, button: ui.Button, shift: bool, now: u64) {
+    tab.mouse.used = true
+    tab.changed = true
+    tab.session.abandon()
+    tab.session.guide.hints = .None
+    tab.session.message = .None
+    let clicks = tab.mouse.count_clicks(x, y, now)
+    let (page, across, down) = tab.point_at(x, y) ?? return
+    let c = tab.session.letter_near(page, across, down)
+    if button is .Right {
+        if tab.session.selection is .None { tab.session.choose_at(page, across, down) }
+        if tab.session.selection is .None && tab.session.notebook.chosen is .None { if c is .Some(here) { tab.session.select_object_near(.Word, here) } }
+        return
+    }
+    if !(button is .Left) { return }
+    let press = Press { x, y, clicks, dragged: shift && tab.session.selection is .Some(_) }
+    tab.mouse.press = .Some(press)
+    tab.mouse.last = .Some((now, press))
+    if press.dragged { tab.drag_to(x, y) }
+    else if clicks > 1 { if c is .Some(here) { tab.session.select_object_near(if clicks == 2 { .Word } else { .Paragraph }, here) } }
+}
+
+/// The pointer has moved: with the button down, the selection goes up to it.
+fn Tab.drag_to(mut tab: Tab, x: f64, y: f64) {
+    tab.mouse.x = x
+    tab.mouse.y = y
+    let press = tab.mouse.press ?? return
+    if !press.dragged && press.is_near(x, y) { return }
+    let (page, across, down) = tab.point_at(x, y) ?? return
+    let end = tab.session.letter_near(page, across, down) ?? return
+    if !press.dragged && press.clicks == 1 {
+        let (first, left, top) = tab.point_at(press.x, press.y) ?? return
+        let anchor = tab.session.letter_near(first, left, top) ?? return
+        tab.session.end_selection()
+        tab.session.select_between(anchor, end)
+    // ponytail: after a double click it still goes by letters; by words, as on the rest of the system, if it is missed
+    } else if tab.session.selection is .Some(selection) { tab.session.select_between(selection.anchor, end) }
+    tab.mouse.press = .Some(Press { dragged: true, ..press })
+    tab.changed = true
+}
+
+/// Moves the pages while a selection is pulled out of the window.
+fn Tab.scroll_to_pointer(mut tab: Tab) {
+    let press = tab.mouse.press ?? return
+    if !press.dragged { return }
+    let height = tab.session.view.height / tab.session.view.scale
+    let over = std.f64.max(tab.mouse.y - (height - SCROLL_ZONE), 0.0) - std.f64.max(SCROLL_ZONE - tab.mouse.y, 0.0)
+    if over == 0.0 { return }
+    tab.session.view.left = over * SCROLL_SPEED * tab.session.view.scale
+    tab.drag_to(tab.mouse.x, tab.mouse.y)
+}
+
+/// Two fingers spread by a part of the size of the pages, which grow around the pointer.
+fn Tab.pinch(mut tab: Tab, by: f64) {
+    if by == 0.0 { return }
+    let (page, across, down) = tab.point_at(tab.mouse.x, tab.mouse.y) ?? return
+    tab.session.view.zoom_by(std.f64.max(1.0 + by, 0.1))
+    let scale = tab.session.view.page_scale(page)
+    tab.session.view.scroll(tab.session.view.top_of(page) + down.to_f64() * scale - tab.mouse.y * tab.session.view.scale)
+    tab.session.view.pan(tab.session.view.left_of(page) + across.to_f64() * scale - tab.mouse.x * tab.session.view.scale)
+    tab.changed = true
+}
+
+/// The button goes up. Without a movement it was a click.
+fn Tab.release(mut tab: Tab) {
+    let press = tab.mouse.press ?? return
+    tab.mouse.press = .None
+    tab.changed = true
+    if press.dragged { tab.session.view.left = 0.0 } else if press.clicks == 1 { tab.click(press.x, press.y) }
+}
+
+/// Ends the selection, and shows the highlight or the note that is here, or follows the link or the reference. A cursor comes
+/// here if there is one.
+fn Tab.click(mut tab: Tab, x: f64, y: f64) {
+    tab.session.end_selection()
+    let _ = tab.session.guide.close()
+    let (page, across, down) = tab.point_at(x, y) ?? return
+    if tab.session.cursor is .Some(_) { tab.session.cursor = tab.session.letter_near(page, across, down) }
+    tab.session.choose_at(page, across, down)
+    if tab.session.notebook.chosen is .None { if tab.session.sign_at(page, across, down) is .Some(sign) { tab.session.follow(sign, false) } }
+}
+
+/// What can be followed under the pointer, among the things that `pointer` has found on the page.
+fn Tab.sign_under_pointer(tab: Tab) -> Option<Sign> {
+    let i = tab.mouse.on ?? return .None
+    let h = tab.mouse.hover ?? return .None
+    let (page, across, down) = tab.point_at(tab.mouse.x, tab.mouse.y) ?? return .None
+    // the pages may have moved under it
+    if h.page == page && h.signs[i].holds(across, down) { .Some(h.signs[i].clone()) } else { .None }
+}
+
+/// The shape of the pointer over what is there.
+fn Tab.pointer(mut tab: Tab) -> ui.PointerCursor {
+    let (page, across, down) = tab.point_at(tab.mouse.x, tab.mouse.y) ?? return .Default
+    if tab.mouse.press is .Some(press) { if press.dragged { return .Text } }
+    let unread = tab.session.guide.unread
+    if !(tab.mouse.hover is .Some(h) && h.page == page && h.unread == unread) {
+        // before all of the page is here there is nothing to keep
+        tab.mouse.hover = if tab.session.has(Need.Text { page }) && tab.session.has(Need.Links { page }) { .Some(Hover { page, unread, signs: tab.session.signs_on(page) }) } else { .None }
+    }
+    let on: Option<u64> = if tab.mouse.hover is .Some(h) { h.signs.find_index { (s: Sign) -> bool => s.holds(across, down) } } else { .None }
+    if on != tab.mouse.on {
+        tab.mouse.on = on
+        tab.changed = true
+    }
+    if on is .Some(_) { return .Pointer }
+    let text = tab.session.texts.get_view(page) ?? return .Default
+    if (text.lines.any { (l: Line) -> bool => contains_point(l.box, across, down) }) { .Text } else { .Default }
+}
+
+/// Whether a press here would be for nothing: no text, no link and no note.
+fn Tab.is_bare(mut tab: Tab, x: f64, y: f64) -> bool {
+    tab.drag_to(x, y)
+    let (page, across, down) = tab.point_at(x, y) ?? return true
+    tab.pointer() is .Default && !(tab.session.notebook.on_page(page).any { (n: Annotation) -> bool => n.holds(across, down) })
+}
+
+/// Where the buttons of the mouse belong: beside what it has selected or chosen, once it is let go.
+fn Tab.chosen_with_mouse(tab: Tab) -> Option<(u64, [f32; 4])> {
+    if !tab.mouse.used || tab.mouse.press is .Some(_) { return .None }
+    if tab.session.selection is .Some(_) {
+        let c = tab.session.cursor ?? return .None
+        let text = tab.session.texts.get_view(c.page) ?? return .None
+        let box: Option<[f32; 4]> = .None
+        for part in tab.session.selected_on(c.page) {
+            let line = text.box_around(part)
+            box = .Some(if box is .Some(b) { joined(b, line) } else { line })
+        }
+        return .Some((c.page, box ?? return .None))
+    }
+    let chosen = tab.session.notebook.chosen ?? return .None
+    let note = tab.session.notebook.find(chosen) ?? return .None
+    .Some((chosen.page, note.text_box()))
+}
+
+/// Over the three lines of `reading`, at one point of the page for each of the window.
+priv fn pointing() -> Tab {
+    let tab = Tab { session: reading() }
+    for page in 0..2u64 {
+        tab.session.notebook.take(page, [])
+        tab.session.guide.links.insert(page, [])
+    }
+    tab
+}
+
+/// The middle of a letter of the first page.
+priv fn Tab.over(tab: Tab, at: u64) -> (f64, f64) {
+    let box = tab.session.box_of(Cursor { page: 0, at }) ?? return (0.0, 0.0)
+    (((box[0] + box[2]) * 0.5).to_f64(), ((box[1] + box[3]) * 0.5).to_f64())
+}
+
+priv fn Tab.drag(mut tab: Tab, from: u64, to: u64) {
+    let (x, y) = tab.over(from)
+    tab.press(x, y, .Left, false, 10 * NEXT_CLICK_NS)
+    let (x2, y2) = tab.over(to)
+    tab.drag_to(x2, y2)
+    tab.release()
+}
+
+priv fn Tab.clicks(mut tab: Tab, at: u64, times: u64, button: ui.Button) {
+    let (x, y) = tab.over(at)
+    tab.mouse.last = .None
+    for i in 0..times {
+        tab.press(x, y, button, false, NEXT_CLICK_NS + i)
+        tab.release()
+    }
+}
+
+test "mouse: what is dragged over is copied, and leaves no cursor behind" {
+    let tab = pointing()
+    tab.drag(0, 5)
+    assert tab.session.lent && tab.chosen_with_mouse() is .Some(_)
+    assert tab.session.type_keys("y") == "One is"
+    assert tab.session.cursor is .None && tab.session.selection is .None && !tab.session.lent
+    // backwards, and then a click elsewhere
+    tab.drag(5, 0)
+    assert tab.session.selected_on(0) == [(0, 6)]
+    tab.clicks(8, 1, .Left)
+    assert tab.session.cursor is .None && tab.session.selection is .None
+}
+
+test "mouse: more clicks take a word and a paragraph, and the right button a word" {
+    let tab = pointing()
+    tab.clicks(5, 2, .Left)
+    assert tab.session.type_keys("y") == "is"
+    tab.clicks(5, 3, .Left)
+    assert tab.session.type_keys("y").starts_with("One is here. Two goes on to the end.")
+    tab.clicks(5, 1, .Right)
+    assert tab.session.type_keys("y") == "is"
+    // what is asked about a place selects nothing
+    let (x, y) = tab.over(5)
+    assert !tab.is_bare(x, y) && tab.is_bare(x, y + 100.0) && tab.mouse.press is .None
+}
+
+test "mouse: a highlight or a note without a cursor, and a click finds it again" {
+    let tab = pointing()
+    tab.drag(0, 5)
+    tab.session.perform(Command { action: .AddNote })
+    assert tab.session.notebook.draft is .Some(_) && tab.session.cursor is .None
+    tab.session.write_note("mine")
+    tab.session.accept_note()
+    tab.clicks(14, 1, .Left)
+    assert tab.session.notebook.chosen is .None
+    tab.clicks(1, 1, .Left)
+    assert tab.session.note_to_read() is .Some((_, n)) && n.contents == "mine" && tab.tools().contains(.Edit) && tab.tools().contains(.Delete)
+    tab.use_tool(.Delete)
+    assert tab.session.notebook.on_page(0).len() == 0
+}
+
+test "mouse: a highlight is yellow at once, and takes another colour later" {
+    let tab = pointing()
+    tab.drag(0, 5)
+    assert tab.tools() == [.Copy, .Highlight, .Note]
+    tab.use_tool(.Highlight)
+    // the tools go on with what was highlighted
+    assert tab.session.notebook.on_page(0)[0].color == .Some(INK) && tab.chosen_with_mouse() is .Some(_) && tab.tools().contains(.AddNote)
+    tab.use_tool(Tool.Ink { ink: 3 })
+    assert tab.session.notebook.on_page(0)[0].color == .Some(INKS[3])
+}
+
+test "mouse: a motion after a selection of the mouse goes on with it, and a cursor that was there stays" {
+    let tab = pointing()
+    tab.drag(0, 5)
+    assert tab.session.type_keys("ey") == "One is here"
+    assert tab.session.cursor == .Some(Cursor { page: 0, at: 0 })
+    tab.drag(4, 5)
+    assert !tab.session.lent && tab.session.type_keys("y") == "is"
+    tab.clicks(8, 1, .Left)
+    assert tab.session.cursor == .Some(Cursor { page: 0, at: 8 })
+}
+
+test "mouse: what is under the pointer stays there while the pages grow" {
+    let tab = pointing()
+    tab.mouse.x = 150.0
+    tab.mouse.y = 60.0
+    let _ = tab.pointer()
+    tab.pinch(0.5)
+    assert tab.session.view.zoom == 1.5 && tab.point_at(150.0, 60.0) is .Some((page, x, y)) && page == 0 && std.f32.abs(x - 150.0) < 1.0 && std.f32.abs(y - 60.0) < 1.0
+}
+
+test "mouse: what is under the pointer is known as soon as the page is there, and is left again" {
+    let tab = pointing()
+    let _ = tab.session.guide.links.remove(0)
+    let (x, y) = tab.over(5)
+    tab.mouse.x = x
+    tab.mouse.y = y
+    assert !(tab.pointer() is .Pointer) && tab.sign_under_pointer() is .None
+    tab.session.guide.links.insert(0, [PageLink { box: [50.0, 0.0, 60.0, 10.0], to: LinkGoal.Refused, boxed: true }])
+    tab.changed = false
+    assert tab.pointer() is .Pointer && tab.changed && tab.sign_under_pointer() is .Some(_)
+    // the page moves under it
+    tab.session.view.offset = 50.0
+    assert tab.sign_under_pointer() is .None
+    tab.session.view.offset = 0.0
+    // as when the pointer leaves the window
+    tab.mouse.x = -16.0
+    tab.changed = false
+    assert !(tab.pointer() is .Pointer) && tab.changed
+}

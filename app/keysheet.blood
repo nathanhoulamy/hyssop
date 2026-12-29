@@ -1,0 +1,466 @@
+/// The sheet over the pages with everything there is to do and its keys: what it shows while something is looked for, how it
+/// is laid out in columns, and how it opens and closes.
+///
+/// Typing looks for something at once, as in the lists to choose from, so that it is learned once and nobody has to know of a
+/// key to begin with. That is why `j` is a letter here, and the arrows, Ctrl-j and Ctrl-k move, as in the lists.
+namespace reader
+
+const SHEET_FOOT: f32 = 28.0
+/// Of the lines that say that there is more above and below.
+const SHEET_EDGE: f32 = 1.0
+/// A column is as wide as its longest line needs, or wider if there is room. More columns than the usual ones only come where
+/// the window is too low for all lines.
+const COLUMN_LEAST: f32 = 280.0
+const COLUMN_MOST: f32 = 330.0
+const COLUMN_GAP: f32 = 32.0
+const USUAL_COLUMNS: u64 = 3
+const KEY_LINE: f32 = 20.0
+const TITLE_LINE: f32 = 22.0
+/// Under the last line of a group.
+const GROUP_GAP: f32 = 12.0
+/// Around the group to begin with, which has a paper of its own.
+const START_EDGE: f32 = INSET - PANEL_PAD
+const CAP_HEIGHT: f32 = 17.0
+/// About how wide a letter is.
+const LETTER: f32 = 6.4
+const CAP_GAP: f32 = 4.0
+const CAP_PAD: f32 = 5.0
+/// A sheet with room for more than what is needed in the line of its field and in the last one.
+const WIDE_SHEET: f32 = 600.0
+/// Lines that an arrow moves.
+const LINES_AT_A_TIME: f32 = 3.0
+
+/// Where it is stored that the reader knows of the sheet.
+const KNOWS_KEYS: str = "knowsKeys"
+
+struct KeySheet {
+    /// The line that was open when the sheet came over it, and what it said.
+    under: Option<(PromptKind, str)> = .None
+    /// Points that have gone out at the top.
+    top: f32 = 0.0
+    /// The reader's own file of keys, as it is told.
+    file: str = ""
+    /// The reader has never seen the sheet, nor been told of it.
+    unknown: bool = false
+}
+
+/// Opens the sheet, or closes it if it is open.
+fn App.switch_keys(mut a: App) {
+    a.changed = true
+    if a.prompt.open is .Some(.Keys) {
+        a.close_keys()
+        return
+    }
+    a.key_sheet.under = if a.prompt.open is .Some(kind) { .Some((kind, a.prompt.text.clone())) } else { .None }
+    a.key_sheet.top = 0.0
+    a.prompt.open = .Some(.Keys)
+    a.prompt.text = ""
+}
+
+/// Everything is as it was before.
+fn App.close_keys(mut a: App) {
+    a.changed = true
+    a.prompt.open = .None
+    a.prompt.text = ""
+    if a.key_sheet.under.clone() is .Some((kind, text)) {
+        a.prompt.open = .Some(kind)
+        a.prompt.text = move text
+    }
+    a.key_sheet.under = .None
+}
+
+/// Keys that the sheet keeps from its text field. False if it is closed, and for those that the field has to get.
+fn App.sheet_key(mut a: App, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if !(a.prompt.open is .Some(.Keys)) || mods.cmd { return false }
+    let code = code_of(key, mods)
+    // letters come by way of the field
+    if (code < ' ' || code >= UP_KEY) && a.opens_keys([code]) {
+        a.close_keys()
+        return true
+    }
+    let page = a.sheet().1.room
+    match arrow_of(key, mods) {
+        .Escape => a.close_keys()
+        .Backspace => {
+            if a.prompt.text.len > 0 { return false }
+            a.close_keys()
+        }
+        .Down => a.turn_sheet(KEY_LINE * LINES_AT_A_TIME)
+        .Up => a.turn_sheet(KEY_LINE * -LINES_AT_A_TIME)
+        .PageDown => a.turn_sheet(page)
+        .PageUp => a.turn_sheet(0.0 - page)
+        .Enter | .Tab => {}
+        .Char { ch } => {
+            if !mods.ctrl || ch != 'd' && ch != 'u' { return false }
+            a.turn_sheet(if ch == 'd' { page * 0.5 } else { page * -0.5 })
+        }
+        _ => { return false }
+    }
+    a.changed = true
+    true
+}
+
+fn App.opens_keys(a: App, keys: [u32]) -> bool {
+    for b in a.keymap.bindings { if b.action is .ShowKeys && b.keys.view_of() == keys { return true } }
+    false
+}
+
+/// The field says something else. The key that opened the sheet closes it again, though it is made of letters.
+fn App.look_for_keys(mut a: App) {
+    a.key_sheet.top = 0.0
+    if a.opens_keys(letters_of(a.prompt.text).view_of()) { a.close_keys() }
+}
+
+fn App.turn_sheet(mut a: App, by: f32) {
+    let plan = a.sheet().1
+    a.key_sheet.top = std.f32.clamp(a.key_sheet.top + by, 0.0, std.f32.max(plan.height - plan.room, 0.0))
+    a.changed = true
+}
+
+/// Tells who has never opened the sheet how to do so, once.
+fn App.tell_of_keys(mut a: App) needs { Defaults } {
+    if !a.key_sheet.unknown || a.tabs[a.at].session.view.pages.len() == 0 { return }
+    if a.prompt.open is .None && a.tabs[a.at].session.message is .None {
+        let keys = keys_for(.ShowKeys, a.keymap.bindings)
+        a.tabs[a.at].session.message = .Some("Press ${if keys.len() > 0 { shown_keys(keys[0]) } else { "\u{2318}/" }} to show all keyboard shortcuts")
+        a.changed = true
+    } else if !(a.prompt.open is .Some(.Keys)) { return }
+    a.key_sheet.unknown = false
+    Defaults.write(std.bytes.of_str(KNOWS_KEYS), b"1")
+}
+
+/// The lines that have what is looked for in their words, their keys or the names of their actions, in the groups where they
+/// always are. What is no word, such as one letter or `ctrl-d`, is a key if there is such a key.
+fn sought_in(move all: Vec<HelpGroup>, query: str) -> Vec<HelpGroup> {
+    let said = query.trim().clone()
+    if said.len() == 0 { return move all }
+    // its lines are all in the other groups
+    all.retain { (g: HelpGroup) -> bool => g.title != START }
+    let lines: Vec<str> = []
+    let same: Vec<u64> = []
+    for g in all { for r in g.rows {
+        for w in r.ways { for key in w.keys { if is_key(said, typed_name(key)) { same.push(lines.len()) } } }
+        lines.push(r.line())
+    } }
+    let keep = if same.len() > 0 { same } else { best_of(lines, said) }
+    let at: u64 = 0
+    let out: Vec<HelpGroup> = []
+    for g in all {
+        let rows: Vec<HelpRow> = []
+        for r in g.rows {
+            if keep.contains(at) { rows.push(r.clone()) }
+            at += 1
+        }
+        if rows.len() > 0 { out.push(HelpGroup { title: g.title.clone(), rows }) }
+    }
+    out
+}
+
+/// About how wide a text is, in points: the lines are laid out before anything can be measured.
+/// ponytail: a guess that is a little too wide; where it is not, the words are cut, and never the keys.
+priv fn width_about(text: str) -> f32 {
+    let sum: f32 = 0.0
+    for c in text.chars() { sum += if "il.,:;'|!()[]{} ".contains(string_of([c.to_u64().to_u32()])) { LETTER * 0.6 } else { LETTER } }
+    sum
+}
+
+/// Whether a line has room for its words and all its keys.
+priv fn HelpRow.fits(r: HelpRow, width: f32) -> bool {
+    let sum = width_about(r.words)
+    for cap in r.caps() { sum += std.f32.max(width_about(cap.keys) + CAP_PAD * 2.0, CAP_HEIGHT) + CAP_GAP }
+    sum <= width
+}
+
+/// A line for each way where all of them do not fit in one, as with many keys of the reader's own, and if need be for each key.
+priv fn HelpRow.with_room(r: HelpRow, width: f32) -> Vec<HelpRow> {
+    if r.fits(width) { return [r.clone()] }
+    let out: Vec<HelpRow> = []
+    for w in r.ways {
+        let alone = HelpRow { words: w.words.clone(), ways: [w.clone()] }
+        if w.keys.len() < 2 || alone.fits(width) { out.push(alone) } else { for key in w.keys { out.push(HelpRow { words: w.words.clone(), ways: [HelpWay { keys: [key.clone()], ..w.clone() }] }) } }
+    }
+    out
+}
+
+priv fn with_room(all: Vec<HelpGroup>, width: f32) -> Vec<HelpGroup> {
+    let out: Vec<HelpGroup> = []
+    for g in all {
+        let rows: Vec<HelpRow> = []
+        for r in g.rows { for line in r.with_room(width) { rows.push(line.clone()) } }
+        out.push(HelpGroup { title: g.title.clone(), rows })
+    }
+    out
+}
+
+/// How somebody who looks for a key types it: nobody can type the sign for Cmd.
+priv fn typed_name(key: str) -> str { shown_keys(key).replace("\u{2318}", "Cmd-") }
+
+priv fn is_key(said: str, key: str) -> bool {
+    if said.len() == 1 { return said == key }
+    let is_word = true
+    for c in said.chars() { if !std.text.is_alphabetic(c) { is_word = false } }
+    !is_word && std.text.ascii_lower_str(said) == std.text.ascii_lower_str(key)
+}
+
+/// Where something is looked for.
+priv fn HelpRow.line(r: HelpRow) -> str {
+    let out = r.words.clone()
+    for w in r.ways { for part in [std.text.join([typed_name(k) for k in w.keys], " "), w.action.clone()] { out.push(" $part") } }
+    out
+}
+
+/// The lines that match well. They stay in their order, so those that only have the letters somewhere cannot stand at the end,
+/// as they do in a list, and are left out.
+priv fn best_of(lines: Vec<str>, query: str) -> Vec<u64> {
+    let picker = Picker.new(lines, lines.len())
+    picker.look_for(query)
+    let _ = picker.advance(std.u64.MAX)
+    [c.line for c in picker.best if c.score * 7 >= picker.best[0].score * 6]
+}
+
+/// How the groups are laid out: the last one of each column and one more, the width of a column, and in points how high they
+/// are and how much of that is seen.
+struct SheetPlan { ends: Vec<u64>, columns: u64, column: f32, height: f32, room: f32 }
+
+priv fn HelpGroup.height(g: HelpGroup) -> f32 { TITLE_LINE + KEY_LINE * g.rows.len().to_f32() + GROUP_GAP }
+
+/// The groups in their order, each column filled up to a height.
+priv fn filled(heights: Vec<f32>, most: f32) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    let sum: f32 = 0.0
+    for k in 0..heights.len() {
+        if k > 0 && sum + heights[k] > most {
+            ends.push(k)
+            sum = 0.0
+        }
+        sum += heights[k]
+    }
+    ends.push(heights.len())
+    ends
+}
+
+/// The groups in at most so many columns, none of them cut in two, so that the highest is as low as it can be. With its height.
+fn in_columns(heights: Vec<f32>, columns: u64) -> (Vec<u64>, f32) {
+    let highest: f32 = 0.0
+    let best: f32 = 0.0
+    for h in heights {
+        highest = std.f32.max(highest, h)
+        best += h
+    }
+    // the highest column is some groups in a row
+    for first in 0..heights.len() {
+        let sum: f32 = 0.0
+        for h in heights.view_of()[first..] {
+            sum += h
+            if sum >= highest && sum < best && filled(heights, sum).len() <= columns { best = sum }
+        }
+    }
+    (filled(heights, best), best)
+}
+
+/// The size of the sheet is that of all its lines, whatever is looked for, so that it stays where it is.
+fn SheetPlan.of(all: Vec<HelpGroup>, shown: Vec<HelpGroup>, across: f32, height: f32) -> SheetPlan {
+    let down = std.f32.max(height - PANEL_MARGIN * 2.0 - FIELD_HEIGHT - SHEET_FOOT - SHEET_EDGE * 2.0, KEY_LINE)
+    let most = std.num.max(((across + COLUMN_GAP) / (COLUMN_LEAST + COLUMN_GAP)).to_u64(), 1)
+    let columns = std.num.min(USUAL_COLUMNS, most)
+    let heights: Vec<f32> = [g.height() for g in all]
+    while columns < most && in_columns(heights, columns).1 + PANEL_PAD > down { columns += 1 }
+    let whole = in_columns(heights, columns).1
+    let (ends, tall) = in_columns([g.height() for g in shown], columns)
+    SheetPlan { ends, columns, height: tall + PANEL_PAD, room: std.f32.min(whole + PANEL_PAD, down), column: std.f32.min((across - COLUMN_GAP * (columns - 1).to_f32()) / columns.to_f32(), COLUMN_MOST) }
+}
+
+/// What the sheet shows now, and how.
+priv fn App.sheet(a: App) -> (Vec<HelpGroup>, SheetPlan) {
+    let view = a.tabs[a.at].session.view
+    let across = std.f32.max((view.width / view.scale).to_f32() - (PANEL_MARGIN + INSET) * 2.0, 0.0)
+    let all = with_room(help_of(a.keymap.bindings), std.f32.min(across, COLUMN_LEAST))
+    let shown = sought_in(all.clone(), a.prompt.text)
+    let plan = SheetPlan.of(all, shown, across, (view.height / view.scale).to_f32())
+    (shown, plan)
+}
+
+@derive(Copy)
+struct SheetStyles { panel: ui.StyleId, title: ui.StyleId, words: ui.StyleId, dim: ui.StyleId, cap: ui.StyleId, own: ui.StyleId, letters: ui.StyleId, own_letters: ui.StyleId, start: ui.StyleId, lacking: ui.StyleId, clip: ui.StyleId }
+
+priv fn cap_font() -> ui.Font { ui.Font { size_pt: 11.0, face: ui.FACE_MEDIUM } }
+
+fn SheetStyles.of(t: Theme, mut v: ui.View<Msg>) -> SheetStyles {
+    let start = mixed(t.raised, t.bar_text, 0.05)
+    let (words, dim) = (colour(read_on(t.bar_text, start)), colour(read_on(t.bar_dim, start)))
+    let cap = ui.Style { bg: colour(mixed(t.raised, t.bar_text, 0.08)), border: t.edge(), border_w: HAIRLINE, radius: 4.5 }
+    SheetStyles {
+        panel: v.style(raised(t))
+        title: v.style(ui.Style { color: dim, font: ui.Font { size_pt: 11.0, face: ui.FACE_SEMIBOLD } })
+        words: v.style(ui.Style { color: words, font: small_font() })
+        dim: v.style(ui.Style { color: dim, font: small_font() })
+        cap: v.style(cap)
+        own: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(t.cursor.rgb, t.cursor.alpha)), border: .Some(ui.Color.from_rgb(t.cursor.rgb, 0.7)), ..cap })
+        letters: v.style(ui.Style { color: colour(read_on(t.text, mixed(t.raised, t.bar_text, 0.08))), font: cap_font() })
+        own_letters: v.style(ui.Style { color: colour(read_on(t.text, t.cursor.over(start))), font: cap_font() })
+        start: v.style(ui.Style { bg: colour(start), radius: FILL_RADIUS, corners: .Squircle })
+        lacking: v.style(ui.Style { color: dim, font: ui.Font { align: .Right, ..cap_font() } })
+        clip: v.style(ui.Style { clip_children: true })
+    }
+}
+
+fn draw_keys(a: App, mut v: ui.View<Msg>) {
+    let styles = SheetStyles.of(a.theme, mut v)
+    let (groups, plan) = a.sheet()
+    let view = a.tabs[a.at].session.view
+    let (window, tall) = ((view.width / view.scale).to_f32(), (view.height / view.scale).to_f32())
+    let width = plan.column * plan.columns.to_f32() + COLUMN_GAP * (plan.columns - 1).to_f32() + INSET * 2.0
+    let height = FIELD_HEIGHT + plan.room + SHEET_FOOT + SHEET_EDGE * 2.0
+    let pad = ui.Insets { left: std.f32.max((window - width) * 0.5, 0.0), top: std.f32.max((tall - height) * 0.5, 0.0) }
+    v.col("keys", ui.Box { w: .Fill, h: .Fill, pad }) { v =>
+        v.col("panel", ui.Box { style: styles.panel, w: .Fixed { pt: width }, h: .Fixed { pt: height } }) { v =>
+            draw_field(mut v, a.theme, a.theme.raised, a.prompt.text, FieldWords { empty: PromptKind.Keys.name(), end: if width > WIDE_SHEET { "gd means g, then d. Press Esc to close" } else { "Esc to close" } }, true)
+            v.stack("top", ui.Box { w: .Fill, h: .Fixed { pt: SHEET_EDGE } }) { v => draw_hairline(mut v, a.theme, "hairline") }
+            let at = ui.ListAt { first: 0, end: 1, anchor: 0, top: 0.0 - std.f32.min(a.key_sheet.top, std.f32.max(plan.height - plan.room, 0.0)), sticky: .None, count: 1 }
+            v.list("lines", ui.Box { style: styles.clip, w: .Fill, h: .Fixed { pt: plan.room } }, at) { v =>
+                v.stack_ix(0, ui.Box { h: .Fixed { pt: std.f32.max(plan.height, plan.room) } }) { v =>
+                    if groups.len() > 0 && groups[0].title == START { draw_box(mut v, "start", styles.start, [INSET - START_EDGE, PANEL_PAD, INSET + plan.column + START_EDGE, PANEL_PAD + groups[0].height() - GROUP_GAP * 0.5], 1.0) }
+                    v.row("columns", ui.Box { h: .Fill, gap: COLUMN_GAP, pad: ui.Insets { left: INSET, right: INSET, top: PANEL_PAD } }) { v =>
+                        if groups.len() == 0 { v.text("nothing", "No matches", styles.dim) }
+                        for k in 0..plan.ends.len() {
+                            let first = if k == 0 { 0 } else { plan.ends[k - 1] }
+                            v.col("column $k", ui.Box { w: .Fixed { pt: plan.column } }) { v => for g in groups.view_of()[first..plan.ends[k]] { draw_group(mut v, styles, g, plan.column) } }
+                        }
+                    }
+                }
+            }
+            v.stack("end", ui.Box { w: .Fill, h: .Fixed { pt: SHEET_EDGE } }) { v => if plan.height > plan.room { draw_hairline(mut v, a.theme, "hairline") } }
+            draw_sheet_foot(a, mut v, styles, width)
+        }
+    }
+}
+
+priv fn draw_sheet_foot(a: App, mut v: ui.View<Msg>, styles: SheetStyles, width: f32) {
+    v.row("foot", ui.Box { h: .Fixed { pt: SHEET_FOOT }, align: .Center, gap: 6.0, pad: ui.Insets { left: INSET, right: INSET } }) { v =>
+        v.stack("where", ui.Box { style: styles.clip, w: .Fill, h: .Fixed { pt: CAP_HEIGHT } }) { v => v.text_box("text", "Change shortcuts in Settings (\u{2318},)${if width > WIDE_SHEET { " or in ${a.key_sheet.file}" } else { "" }}", .Hug, .Fixed { pt: CAP_HEIGHT }, styles.dim) }
+        if has_own_keys(a.keymap.bindings) {
+            v.rect("sign", ui.Box { style: styles.own, w: .Fixed { pt: CAP_PAD * 2.0 }, h: .Fixed { pt: CAP_PAD * 2.0 } })
+            v.text("own", "Customized", styles.dim)
+        }
+    }
+}
+
+/// Whether there is a key that is drawn as the reader's own.
+priv fn has_own_keys(bindings: Vec<Binding>) -> bool {
+    for g in help_of(bindings) { for r in g.rows { for w in r.ways { for key in w.keys { if !w.usual.contains(key) { return true } } } } }
+    false
+}
+
+priv fn draw_group(mut v: ui.View<Msg>, styles: SheetStyles, g: HelpGroup, width: f32) {
+    v.col(g.title, ui.Box { h: .Fixed { pt: g.height() } }) { v =>
+        v.row("title", ui.Box { h: .Fixed { pt: TITLE_LINE }, align: .Center }) { v => v.text("text", g.title, styles.title) }
+        for k in 0..g.rows.len() { v.row_ix(k, ui.Box { h: .Fixed { pt: KEY_LINE }, align: .Center }) { v => draw_help_row(mut v, styles, g.rows[k], width) } }
+    }
+}
+
+/// A key as it is drawn, and whether the reader has added it. Without a key there is only the word for that.
+struct Cap { keys: str, own: bool, lacking: bool }
+
+/// The keys of a line: the first of each way, then the second ones, so that those that belong together stand together. What
+/// is no action of the file comes after them.
+priv fn HelpRow.caps(r: HelpRow) -> Vec<Cap> {
+    let out: Vec<Cap> = []
+    let most: u64 = 1
+    // what has a key in the menus does not lack one
+    let fixed = false
+    for w in r.ways {
+        most = std.num.max(most, w.keys.len())
+        fixed = fixed || w.action.len() == 0 && w.keys.len() > 0
+    }
+    for named in [true, false] { for k in 0..most { for w in r.ways {
+        if named != (w.action.len() > 0) { continue }
+        if k < w.keys.len() { out.push(Cap { keys: shown_keys(w.keys[k]), own: !w.usual.contains(w.keys[k]), lacking: false }) }
+        else if k == 0 && !fixed { out.push(Cap { keys: "None", own: false, lacking: true }) }
+    } } }
+    out
+}
+
+/// The words, and the keys at the right.
+priv fn draw_help_row(mut v: ui.View<Msg>, styles: SheetStyles, r: HelpRow, width: f32) {
+    let caps = r.caps()
+    let wide = [std.f32.max(std.f32.ceil(v.measure_text(c.keys, cap_font())) + CAP_PAD * 2.0, CAP_HEIGHT) for c in caps]
+    let left = width
+    for one in wide { left -= one + CAP_GAP }
+    v.text_box("words", r.words, .Fixed { pt: std.f32.max(left, 0.0) }, .Hug, styles.words)
+    for k in 0..caps.len() {
+        v.rect("gap $k", ui.Box { w: .Fixed { pt: CAP_GAP }, h: .Fixed { pt: 1.0 } })
+        if caps[k].lacking { v.text_box("lacking $k", caps[k].keys, .Fixed { pt: wide[k] }, .Hug, styles.lacking) } else {
+            v.row("key $k", ui.Box { style: if caps[k].own { styles.own } else { styles.cap }, w: .Fixed { pt: wide[k] }, h: .Fixed { pt: CAP_HEIGHT }, align: .Center, justify: .Center }) { v => v.text_box("text", caps[k].keys, .Hug, .Hug, if caps[k].own { styles.own_letters } else { styles.letters }) }
+        }
+    }
+}
+
+/// The words of the lines that a query keeps, in all groups.
+priv fn found_for(query: str) -> str {
+    let out: Vec<str> = []
+    for g in sought_in(help_of(default_bindings()), query) { for r in g.rows { out.push(r.words.clone()) } }
+    std.text.join(out, "|")
+}
+
+test "keysheet: lines are found by their words, by a key, and by the name of an action" {
+    assert found_for("gd") == "Follow or preview link at cursor" && found_for("]h") == "Next or previous highlight or note"
+    assert found_for("go-to-mark") == "Set or visit a mark, then its letter"
+    assert found_for("ctrl-d") == "Half a page down or up" && found_for("cmd-s") == "Save highlights and notes"
+    assert found_for("zoom") == "Zoom in or out|Zoom" && found_for("chapter prev") == "Next or previous chapter"
+    assert found_for("xyz") == "" && found_for(" ").starts_with("Scroll down or up|")
+}
+
+test "keysheet: columns are as even as whole groups allow, and more only where the window is low" {
+    assert in_columns([5.0, 1.0, 1.0, 4.0, 3.0], 2) == ([3, 5], 7.0)
+    assert in_columns([5.0, 1.0], 4) == ([1, 2], 5.0) && in_columns([], 3).1 == 0.0
+    let all = help_of(default_bindings())
+    let usual = SheetPlan.of(all, all, 920.0, 800.0)
+    assert usual.columns == 3 && usual.height <= usual.room && usual.ends.len() == 3
+    assert SheetPlan.of(all, all, 1700.0, 1000.0).columns == 3 && SheetPlan.of(all, all, 1700.0, 600.0).columns > 3
+    let narrow = SheetPlan.of(all, all, 260.0, 500.0)
+    assert narrow.columns == 1 && narrow.column == 260.0 && narrow.height > narrow.room
+    // the sheet stays as it is while something is looked for
+    assert SheetPlan.of(all, sought_in(all.clone(), "gd"), 920.0, 800.0).room == usual.room
+}
+
+test "keysheet: keys are not left out: a line with too many of them becomes one for each way" {
+    let all = with_room(help_of(bindings_with("map <C-f> half-page-down\nmap <C-b> half-page-up\nunmap N\nunmap #").0), COLUMN_LEAST)
+    let seen: Vec<str> = []
+    for g in all { for r in g.rows {
+        assert r.fits(COLUMN_LEAST)
+        if r.words.starts_with("Half") || r.words.ends_with("match") || r.words.ends_with("this word") { seen.push("${r.words}: ${std.text.join([if c.own { "[${c.keys}]" } else { c.keys.clone() } for c in r.caps()], " ")}") }
+    } }
+    assert seen == ["Half a page down: Ctrl-d [Ctrl-f]", "Half a page up: Ctrl-u [Ctrl-b]", "Next or previous match: n ⌘G ⇧⌘G", "Next or previous use of this word: * None"]
+}
+
+test "keysheet: it opens over what is there and leaves it as it was, by Escape, by its own keys and by its command" {
+    let a = with_tabs(["/paper.pdf"])
+    let _ = a.tabs[a.at].session.view.resize(2000.0, 1600.0, 2.0, 1.0)
+    let _ = a.tabs[a.at].session.type_keys("wve")
+    a.tabs[a.at].session.message = .Some("told")
+    let (place, selection) = (a.tabs[a.at].session.here(), a.tabs[a.at].session.selected_on(0))
+    for close in ["\u{1b}", "g?", "help"] {
+        for key in "g?".chars() { a.key(.Char { ch: key.to_u64().to_u32() }, ui.Mods {}) }
+        assert a.prompt.open == .Some(PromptKind.Keys)
+        assert !a.sheet_key(.Char { ch: 'j' }, ui.Mods {}) && a.sheet_key(.Down, ui.Mods {})
+        if close == "\u{1b}" { assert a.sheet_key(.Escape, ui.Mods {}) } else if close == "g?" {
+            a.type_prompt("g")
+            assert a.prompt.open == .Some(PromptKind.Keys)
+            a.type_prompt("g?")
+        } else { a.obey(order_of(close)) }
+        assert a.prompt.open is .None && a.prompt.text == "" && a.tabs[a.at].session.message == .Some("told")
+        assert a.tabs[a.at].session.here() == place && a.tabs[a.at].session.selected_on(0) == selection
+    }
+    // nothing behind it moves
+    a.obey(.Keys)
+    a.wheel(Turn { by: Travel { down: 50.0 } }, true)
+    assert a.tabs[a.at].session.here() == place
+    a.close_keys()
+    // over a search that is being typed
+    a.key(.Char { ch: '/' }, ui.Mods {})
+    a.type_prompt("on")
+    a.obey(.Keys)
+    a.type_prompt("zoom")
+    a.close_keys()
+    assert a.prompt.open == .Some(PromptKind.SearchForward) && a.prompt.text == "on"
+}

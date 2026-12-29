@@ -1,0 +1,146 @@
+/// What floats beside the text for the mouse: the tools for a selection or a highlight, and the card of a note.
+namespace reader
+
+/// Of a card, and over and under its text, where the lines have some room of their own.
+const CARD_WIDTH: f32 = 320.0
+const CARD_PAD: f32 = 12.0
+/// Of the tools, and between them and the edge of what they are in.
+const TOOL_HEIGHT: f32 = 26.0
+const TOOL_PAD: f32 = 4.0
+const TOOL_SIDE: f32 = 9.0
+const TOOL_ICON: f32 = 16.0
+const TOOL_GAP: f32 = 5.0
+/// Of a colour, with the ring around the one in use.
+const RING: f32 = 22.0
+const DOT: f32 = 14.0
+
+/// A button, or the space between two groups of them.
+@derive(Copy, Eq)
+enum Tool { Copy, Highlight, Note, AddNote, Edit, Done, Delete, Ink { ink: u64 }, Space }
+
+/// What it says, and its symbol.
+fn Tool.face(t: Tool) -> (str, str) {
+    match t {
+        .Copy => ("Copy", "doc.on.doc")
+        .Highlight => ("Highlight", "highlighter")
+        .Note => ("Note", "text.bubble")
+        .AddNote => ("Add Note", "text.bubble")
+        .Edit => ("Edit", "pencil")
+        .Done => ("Done", "checkmark")
+        .Delete => ("", "trash")
+        .Ink { .. } | .Space => ("", "")
+    }
+}
+
+fn Tab.use_tool(mut tab: Tab, t: Tool) {
+    match t {
+        .Copy => tab.session.perform(Command { action: Action.Operate { operator: .Copy } })
+        .Highlight => tab.session.paint(0)
+        .Note | .AddNote => tab.session.perform(Command { action: if tab.session.selection is .Some(_) { .AddNote } else { .EditNote } })
+        .Edit => tab.session.perform(Command { action: .EditNote })
+        .Done => tab.session.accept_note()
+        .Delete => tab.session.perform(Command { action: .DeleteNote })
+        .Ink { ink } => tab.session.paint(ink)
+        .Space => {}
+    }
+}
+
+/// The tools for what the mouse has selected or chosen, or for the note that is written.
+fn Tab.tools(tab: Tab) -> Vec<Tool> {
+    if tab.session.notebook.draft is .None && tab.session.selection is .Some(_) { return [.Copy, .Highlight, .Note] }
+    let inks: Vec<Tool> = [Tool.Ink { ink } for ink in 0..INKS.len]
+    let last: [Tool; 3] = [.Space, if tab.session.notebook.draft is .Some(_) { .Done } else if tab.session.note_to_read() is .Some(_) { .Edit } else { .AddNote }, .Delete]
+    for t in last { inks.push(t) }
+    inks
+}
+
+/// The colour of the highlight or note that the tools are about.
+priv fn Tab.ink_here(tab: Tab) -> Option<Rgb> {
+    if tab.session.notebook.draft is .Some(d) { return d.annotation.color }
+    if tab.session.selection is .Some(_) { return .None }
+    (tab.session.notebook.find(tab.session.notebook.chosen ?? return .None) ?? return .None).color
+}
+
+@derive(Copy)
+struct ToolStyles { button: ui.StyleId, label: ui.StyleId, ring: ui.StyleId, ring_here: ui.StyleId }
+
+/// A trace of the ink on whatever is there.
+priv fn Theme.shade(t: Theme, alpha: f32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(t.bar_text, alpha)) }
+
+fn ToolStyles.of(t: Theme, mut v: ui.View<Msg>) -> ToolStyles {
+    ToolStyles {
+        button: v.style(ui.Style { color: colour(t.bar_text), hover_bg: t.shade(0.09), pressed_bg: t.shade(0.16), corners: .Capsule })
+        label: v.style(ui.Style { color: colour(read_on(t.bar_text, t.raised)), font: tool_font() })
+        ring: v.style(ui.Style { corners: .Circle, border_w: 1.5, border: t.shade(0.0), hover_border: t.shade(0.35), pressed_border: t.shade(0.5) })
+        ring_here: v.style(ui.Style { corners: .Circle, border_w: 1.5, border: t.shade(0.8), hover_border: t.shade(0.8), pressed_border: t.shade(0.8) })
+    }
+}
+
+priv fn tool_font() -> ui.Font { ui.Font.sized(13.0, ui.FACE_MEDIUM) }
+
+priv fn width_of_tool(mut v: ui.View<Msg>, t: Tool) -> f32 {
+    if t is .Ink { .. } { return RING + 2.0 }
+    if t is .Space { return TOOL_SIDE }
+    let label = t.face().0
+    TOOL_SIDE * 2.0 + TOOL_ICON + if label.len > 0 { TOOL_GAP + std.f32.ceil(v.measure_text(label, tool_font())) } else { 0.0 }
+}
+
+/// In a row that is as wide as they are, or wider: then the space takes the rest.
+priv fn draw_tools(a: App, tab: Tab, mut v: ui.View<Msg>) {
+    let styles = ToolStyles.of(a.theme, mut v)
+    let here = tab.ink_here()
+    v.row("tools", ui.Box { w: .Fill, h: .Fixed { pt: TOOL_HEIGHT }, align: .Center }) { v =>
+        let k: u64 = 0
+        for t in tab.tools() {
+            k += 1
+            if t is .Space { v.rect("space", ui.Box { w: .Fill, h: .Fill }) } else if t is .Ink { ink } {
+                let dot = v.style(ui.Style { corners: .Circle, bg: colour(packed([INKS[ink].red, INKS[ink].green, INKS[ink].blue])), border_w: 0.5, border: .Some(ui.Color.from_rgb(0, 0.18)) })
+                let used = if here is .Some(c) { c.is_like(INKS[ink]) } else { false }
+                v.row("ink $ink", ui.Box { w: .Fixed { pt: RING + 2.0 }, h: .Fill, align: .Center, justify: .Center }) { v =>
+                    v.row("ring", ui.Box { style: if used { styles.ring_here } else { styles.ring }, w: .Fixed { pt: RING }, h: .Fixed { pt: RING }, align: .Center, justify: .Center }) { v =>
+                        v.on_click(Msg.Use { tool: t })
+                        v.rect("dot", ui.Box { style: dot, w: .Fixed { pt: DOT }, h: .Fixed { pt: DOT } })
+                    }
+                }
+            } else {
+                let (label, symbol) = t.face()
+                v.row("tool $k", ui.Box { style: styles.button, w: .Fixed { pt: width_of_tool(mut v, t) }, h: .Fill, align: .Center, justify: .Center, gap: TOOL_GAP }) { v =>
+                    v.on_click(Msg.Use { tool: t })
+                    v.system_symbol("symbol", symbol, TOOL_ICON, 13.0, 1, ui.IconTint.Color { color: ui.Color.from_rgb(a.theme.bar_text, 1.0) })
+                    if label.len > 0 { v.text_box("label", label, .Hug, .Hug, styles.label) }
+                }
+            }
+        }
+    }
+}
+
+/// The tools alone, centred on what they are about.
+fn draw_bar_of_tools(a: App, tab: Tab, mut v: ui.View<Msg>) {
+    if a.prompt.open is .Some(_) || tab.session.note_to_read() is .Some(_) { return }
+    let (page, box) = tab.chosen_with_mouse() ?? return
+    let at = tab.beside(page, box) ?? return
+    let width = TOOL_PAD * 2.0
+    for t in tab.tools() { width += width_of_tool(mut v, t) }
+    let middle = at.left + (wide(box).to_f64() * tab.session.view.page_scale(page) / tab.session.view.scale * 0.5).to_f32()
+    let style = v.style(ui.Style { corners: .Capsule, ..raised(a.theme) })
+    draw_panel(tab, mut v, "actions", Beside { left: middle - width * 0.5, ..at }, width, style, ui.Insets.all(TOOL_PAD)) { v => draw_tools(a, tab, mut v) }
+}
+
+/// The text of the note that is here, or the place where it is written.
+/// ponytail: a text longer than the window goes out of it; to scroll there if anyone writes such notes
+fn draw_card(a: App, tab: Tab, mut v: ui.View<Msg>, styles: Styles) {
+    let (page, note) = tab.session.note_to_read() ?? return
+    let at = tab.beside(page, note.text_box()) ?? return
+    let writing = tab.writing
+    let tools = writing is .Some(_) || a.prompt.open is .None && tab.chosen_with_mouse() is .Some(_)
+    let pad = ui.Insets { left: INSET, right: INSET, top: CARD_PAD, bottom: if tools { TOOL_PAD * 2.0 } else { CARD_PAD } }
+    draw_panel(tab, mut v, "reading", at, CARD_WIDTH, styles.panel, pad) { v =>
+        if writing is .Some(height) {
+            v.col("writing", ui.Box { w: .Fill, h: .Fixed { pt: height } }) { v => if note.contents.len == 0 { v.text("hint", "Write a note", styles.dim) } }
+        } else { v.text("text", if note.contents.len > 0 { note.contents } else { " " }, styles.note) }
+        if tools {
+            v.rect("gap", ui.Box { w: .Fill, h: .Fixed { pt: CARD_PAD * 0.75 } })
+            draw_tools(a, tab, mut v)
+        }
+    }
+}

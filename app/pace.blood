@@ -1,0 +1,82 @@
+/// The part of `bench` that says what the program costs: a picture while a key is held down, and a while in which nothing happens and
+/// the loop waits as it does for a reader. It counts work and turns, which hardly change with how busy the Mac is.
+namespace reader
+
+const PRESSES: u64 = 240
+/// How long nothing happens. An event of ours ends it, which is one turn more.
+const STILL_MS: u32 = 4000
+/// The graphics driver takes 50 MB or so while there are pictures to make, and gives them back a second after the last one. But while another
+/// program draws it took up to twelve seconds, so whoever asks for less than there is waits for so long.
+const DRIVER_NS: u64 = 30_000_000_000
+const LOOKING_MS: u32 = 500
+/// Before that, for what fades and for engines that go on.
+const CALMING_NS: u64 = 700_000_000
+
+/// What the process has used so far.
+@derive(Copy)
+struct Used { instructions: u64 = 0, nanoseconds: u64 = 0, wakeups: u64 = 0 }
+
+priv fn used_now() -> Used needs { Probe } { Used { instructions: Probe.used(0), nanoseconds: Probe.used(1), wakeups: Probe.used(2) } }
+
+struct Pace {
+    on: bool = false
+    pressed: u64 = 0
+    /// Since `before`.
+    turns: u64 = 0
+    pictures: u64 = 0
+    before: Used = Used {}
+    calm_since: u64 = 0
+    /// Nothing happens now, and looking must not make anything happen.
+    still: bool = false
+    /// What this cost has been said, and only the memory is still to go down, to so many bytes.
+    told: bool = false
+    enough: u64 = std.u64.MAX
+}
+
+priv fn Pace.begin(mut p: Pace) needs { Probe } {
+    p.turns = 0
+    p.pictures = 0
+    p.before = used_now()
+}
+
+/// Holds `j` down, with a press for each turn of the loop, and then once more: a short document has come to its end by then, so that its
+/// pages are all there and only the picture is left. False once it has told what the pictures of both cost.
+fn Pace.scroll(mut p: Pace) -> bool needs { Probe, std.sys.Stdio } {
+    if p.pressed > PRESSES * 2 { return false }
+    if p.pressed > 0 && p.pressed % PRESSES == 0 {
+        std.sys.Stdio.eprintln("holding a key: ${(Probe.used(0) - p.before.instructions) / std.num.max(p.pictures, 1) / 1000} thousand instructions for each of ${p.pictures} pictures")
+    }
+    if p.pressed % PRESSES == 0 { p.begin() }
+    if p.pressed < PRESSES * 2 { Probe.press('j') }
+    p.pressed += 1
+    true
+}
+
+/// Lets nothing happen for a while. False once it has told what that cost.
+fn Pace.rest(mut p: Pace, now: u64) -> bool needs { Probe, std.sys.Stdio } {
+    if p.calm_since == 0 { p.calm_since = now }
+    if now < p.calm_since + CALMING_NS { return true }
+    if !p.still {
+        p.still = true
+        p.begin()
+        Probe.wake_later(STILL_MS)
+        return true
+    }
+    p.turns += 1
+    let over = p.calm_since + CALMING_NS + STILL_MS.to_u64() * 1_000_000
+    if now < over { return true }
+    if !p.told { p.tell() }
+    let (window, engines) = (Probe.used(3), Probe.used(4))
+    if window + engines > p.enough && now < over + DRIVER_NS {
+        Probe.wake_later(LOOKING_MS)
+        return true
+    }
+    std.sys.Stdio.eprintln("memory at rest: ${window / 100_000} and ${engines / 100_000} for the engines, in tenths of a MB")
+    false
+}
+
+priv fn Pace.tell(mut p: Pace) needs { Probe, std.sys.Stdio } {
+    p.told = true
+    let u = used_now()
+    std.sys.Stdio.eprintln("at rest: ${p.turns} turns, ${p.pictures} pictures, ${u.wakeups - p.before.wakeups} wakeups, ${(u.nanoseconds - p.before.nanoseconds) / 1000} us, ${(u.instructions - p.before.instructions) / 1000} thousand instructions in ${STILL_MS} ms")
+}

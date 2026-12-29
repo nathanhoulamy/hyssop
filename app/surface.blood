@@ -1,0 +1,79 @@
+/// What the surfaces over the pages are made of, and the start page with them: one material, one text field, and the distances that
+/// they share. They belong to the tabs: calm fills, round ends, and few lines.
+namespace reader
+
+/// Points, as everything here. Of a panel, and of what lies in it with the same distance to its edge all around.
+const PANEL_RADIUS: f32 = 16.0
+const PANEL_PAD: f32 = 6.0
+const FILL_RADIUS: f32 = 10.0
+/// Between the edge of a panel and its text.
+const INSET: f32 = 16.0
+/// Between a panel and the edges of the window.
+const PANEL_MARGIN: f32 = 20.0
+/// As wide as a panel with a list is where the window has room for it.
+const PANEL_WIDTH: f32 = 620.0
+/// A line of one pixel on most screens.
+const HAIRLINE: f32 = 0.5
+/// Of what lies side by side in a line, such as a sign and its text.
+const LINE_GAP: f32 = 8.0
+const FIELD_HEIGHT: f32 = 44.0
+const FIELD_TEXT: f32 = 15.0
+/// High enough for the text and its caret.
+const FIELD_BOX: f32 = 20.0
+/// The room for the sign before a field, so that the text begins at the same place in all of them.
+const FIELD_SIGN: f32 = 16.0
+const LIST_TEXT: f32 = 13.0
+const SMALL_TEXT: f32 = 12.0
+
+fn colour(rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, 1.0)) }
+fn ink_of(rgb: u32) -> ui.IconTint { ui.IconTint.Color { color: ui.Color.from_rgb(rgb, 1.0) } }
+
+/// The edge of a surface and the lines in it, seen on dark ground too, where a shadow is not. It is no translucent ink: the graphics
+/// card mixes that in linear light, where the same part is faint on white and glares on black.
+fn Theme.edge(t: Theme) -> Option<ui.Color> { colour(mixed(t.raised, t.bar_text, 0.18)) }
+
+/// What lies over the page.
+fn raised(t: Theme) -> ui.Style { ui.Style { bg: colour(t.raised), color: colour(read_on(t.bar_text, t.raised)), border: t.edge(), border_w: HAIRLINE, radius: PANEL_RADIUS, corners: .Squircle, shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.28 } }
+
+fn draw_hairline(mut v: ui.View<Msg>, t: Theme, key: str) { v.rect(key, ui.Box { style: v.style(ui.Style { bg: t.edge() }), w: .Fill, h: .Fixed { pt: HAIRLINE } }) }
+
+fn small_font() -> ui.Font { ui.Font.sized(SMALL_TEXT, ui.FACE_REGULAR) }
+
+/// For numbers that stand below each other or change: all digits are as wide.
+fn number_font() -> ui.Font { ui.Font.sized(SMALL_TEXT, ui.FACE_TABULAR_MONO) }
+
+/// What a field says beside what is typed: before it, a symbol or the sign of a command, in it while it is empty, and at its end.
+struct FieldWords { sign: str = "", symbol: str = "magnifyingglass", empty: str, end: str = "" }
+
+/// The text field of all surfaces: the first line of a panel on `ground`, or a panel of its own. It has no box, since the panel is
+/// one. Its place is that of `prompt_field`. Without `has_keys` it only looks so.
+fn draw_field(mut v: ui.View<Msg>, t: Theme, ground: u32, said: str, words: FieldWords, has_keys: bool) {
+    let (ink, dim) = (read_on(t.text, ground), read_on(t.bar_dim, ground))
+    let font = ui.Font.sized(FIELD_TEXT, ui.FACE_REGULAR)
+    // what it says while it is empty has its colour too
+    // what it says then keeps away from the caret by a narrow space, and what is typed by as much, so that it stands in the same place
+    let empty = "\u{2005}${words.empty}"
+    let aside = if said.len > 0 { v.measure_text("\u{2005}", font) } else { 0.0 }
+    let text = v.style(ui.Style { bg: colour(ground), color: colour(if said.len > 0 { ink } else { dim }), caret_ink: colour(ink), font, pad: ui.Insets { left: aside, ..ui.Insets.all(0.0) } })
+    let sign = v.style(ui.Style { color: colour(dim), font })
+    let end = v.style(ui.Style { color: colour(dim), font: number_font() })
+    v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: FIELD_HEIGHT }, align: .Center, gap: LINE_GAP, pad: ui.Insets { left: INSET, right: INSET } }) { v =>
+        v.row("sign", ui.Box { w: .Fixed { pt: FIELD_SIGN }, h: .Fill, align: .Center, justify: .Center }) { v => if words.sign.len > 0 { v.text("text", words.sign, sign) } else { v.system_symbol("symbol", words.symbol, FIELD_SIGN, 14.0, 1, ink_of(dim)) } }
+        if has_keys { v.field("prompt", empty, said, ui.FieldSpec { h: .Fixed { pt: FIELD_BOX }, style: text }) { move text => Msg.Typed { text } } } else { v.text_box("said", if said.len > 0 { said } else { empty }, .Fill, .Hug, text) }
+        if words.end.len > 0 { v.text("end", words.end, end) }
+    }
+}
+
+/// A text on one line that is no wider than this, without its end if it has to be, and how wide it is then.
+fn fitted(mut v: ui.View<Msg>, text: str, width: f32, font: ui.Font) -> (str, f32) {
+    let whole = std.f32.ceil(v.measure_text(text, font))
+    if whole <= width { return (text.clone(), whole) }
+    let (fits, most): (u64, u64) = (0, std.text.char_count(text))
+    while fits + 1 < most {
+        let middle = (fits + most) / 2
+        if v.measure_text("${cut(text, middle)}\u{2026}", font) <= width { fits = middle } else { most = middle }
+    }
+    let part = "${cut(text, fits).trim()}\u{2026}"
+    let left = std.f32.ceil(v.measure_text(part, font))
+    (part, left)
+}

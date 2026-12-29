@@ -1,0 +1,668 @@
+/// The tabs of the window: their order, which one is seen, what opens where, and how they go without losing changes.
+namespace reader
+
+/// A document that was closed, and what it takes to open it again where it was.
+struct Closed { path: str, at: u64, place: Option<Bookmark> }
+
+/// Where a document that is to be opened goes.
+@derive(Copy, Eq)
+enum Where {
+    /// It is open already.
+    There { at: u64 }
+    /// Into the empty tab that is seen.
+    Here
+    Beside
+    /// In place of the document that is seen.
+    Instead
+    Window
+}
+
+fn Opening.other(o: Opening) -> Opening { if o is .Tab { .Replace } else { .Tab } }
+
+fn App.place_for(a: App, path: str, how: Opening) -> Where {
+    for at in 0..a.tabs.len() { if a.tabs[at].path == path || a.tabs[at].next == path { return Where.There { at } } }
+    if a.tabs[a.at].is_empty() { return .Here }
+    match how {
+        .Tab => .Beside
+        .Replace => .Instead
+        .Window => .Window
+    }
+}
+
+/// Opens documents, of which the first is seen then. `how` is for that one, as only one can replace another.
+fn App.open_all(mut a: App, paths: Vec<str>, how: Opening) needs { Documents } {
+    if paths.len() == 0 { return }
+    a.open_first(paths[0], how)
+    let last = a.at
+    for path in paths.view_of()[1..] {
+        match a.place_for(path, how) {
+            .There { .. } => {}
+            .Window => Documents.open(std.bytes.of_str(path))
+            .Here | .Beside | .Instead => {
+                last += 1
+                a.put(last, Tab { path: path.clone() })
+            }
+        }
+    }
+    a.changed = true
+}
+
+priv fn App.open_first(mut a: App, path: str, how: Opening) needs { Documents } {
+    match a.place_for(path, how) {
+        .There { at } => a.leave_empty_for(at)
+        .Here => a.fill(a.at, path)
+        .Beside => {
+            a.put(a.at + 1, Tab { path: path.clone() })
+            a.go_to(a.at + 1)
+        }
+        .Instead => {
+            a.tabs[a.at].next = path.clone()
+            a.leave(a.at, false)
+        }
+        .Window => Documents.open(std.bytes.of_str(path))
+    }
+}
+
+/// Goes to a tab, and does not leave an empty one behind.
+priv fn App.leave_empty_for(mut a: App, at: u64) {
+    let from = a.at
+    a.go_to(at)
+    if from != at && a.tabs[from].is_empty() { a.take_out(from) }
+}
+
+/// Where the tab with this number is.
+fn tab_with(tabs: Vec<Tab>, id: u64) -> Option<u64> { tabs.find_index { (tab: Tab) -> bool => tab.id == id } }
+
+/// Puts a tab at a place, with a number that no other one had.
+fn App.put(mut a: App, at: u64, move tab: Tab) {
+    a.last_id += 1
+    tab.id = a.last_id
+    let place = std.num.min(at, a.tabs.len())
+    a.tabs.insert(place, move tab) ?? ()
+    if place <= a.at && a.tabs.len() > 1 { a.at += 1 }
+    a.name_tabs()
+}
+
+/// Another document takes the place of the one in a tab.
+priv fn App.fill(mut a: App, at: u64, path: str) {
+    a.last_id += 1
+    a.gone.push(std.mem.replace(mut a.tabs[at], Tab { id: a.last_id, path: path.clone() }))
+    a.name_tabs()
+    if at == a.at { a.arrive() }
+}
+
+fn App.open_empty(mut a: App) {
+    a.put(a.at + 1, Tab.blank())
+    a.go_to(a.at + 1)
+}
+
+/// Opens the document that was closed last, where it was.
+fn App.reopen(mut a: App) {
+    let last = a.closed.pop() ?? {
+        a.say("No recently closed tabs")
+        return
+    }
+    if a.place_for(last.path, .Tab) is .There { at } {
+        a.leave_empty_for(at)
+        return
+    }
+    if a.tabs[a.at].is_empty() { a.fill(a.at, last.path) } else {
+        let at = std.num.min(last.at, a.tabs.len())
+        a.put(at, Tab { path: last.path.clone() })
+        a.go_to(at)
+    }
+    a.tabs[a.at].bookmark = last.place
+}
+
+fn App.go_to(mut a: App, at: u64) {
+    if at == a.at || at >= a.tabs.len() { return }
+    a.end_talk()
+    a.tabs[a.at].session.accept_note()
+    a.tabs[a.at].mouse.press = .None
+    a.tabs[a.at].session.view.stop()
+    a.close_prompt()
+    let (x, y) = (a.tabs[a.at].mouse.x, a.tabs[a.at].mouse.y)
+    a.at = at
+    a.tabs[at].mouse.x = x
+    a.tabs[at].mouse.y = y
+    a.arrive()
+}
+
+/// Another tab is seen now, or another document in it.
+fn App.arrive(mut a: App) {
+    a.shown += 1
+    a.tabs[a.at].shown = a.shown
+    a.keymap.forget()
+    a.prompt.open = .None
+    if a.tabs[a.at].is_empty() { a.choose_document() }
+    a.changed = true
+}
+
+/// Moves the tab that is seen to another place among them.
+fn App.move_to(mut a: App, at: u64) {
+    let tab = a.tabs.remove(a.at) ?? return
+    // there is always this place, as it is one of those that the strip has
+    a.tabs.insert(at, move tab) ?? ()
+    a.at = at
+    a.changed = true
+}
+
+/// To another tab, by `gt`, `3gt` and `gT`.
+fn App.turn_to(mut a: App, forward: bool, count: u64) {
+    let all = a.tabs.len()
+    if forward && count > all { a.say("There is no tab $count") } else if forward { a.go_to(if count > 0 { count - 1 } else { (a.at + 1) % all }) } else { a.go_to((a.at + all - std.num.max(count, 1) % all) % all) }
+}
+
+/// The reader wants a tab closed, or replaced. `anyway` leaves out what is not saved.
+fn App.leave(mut a: App, at: u64, anyway: bool) {
+    // what is being written is a change too, whichever way the tab is closed
+    a.tabs[at].session.accept_note()
+    a.tabs[at].leaving = true
+    a.tabs[at].given_up = anyway
+    a.changed = true
+}
+
+/// The same for all of them, and then the window.
+fn App.leave_all(mut a: App, anyway: bool) {
+    a.quitting = true
+    for i in 0..a.tabs.len() { a.leave(i, anyway || a.tabs[i].given_up) }
+}
+
+/// Nothing is closed after all: the reader has thought better of it, or a save has failed.
+fn App.stay(mut a: App) {
+    a.quitting = false
+    a.asking = .None
+    a.to_ask = false
+    for i in 0..a.tabs.len() {
+        a.tabs[i].leaving = false
+        a.tabs[i].given_up = false
+        a.tabs[i].copied = .None
+        a.tabs[i].next = ""
+    }
+}
+
+/// Whether nothing is lost by closing it.
+priv fn Tab.can_go(tab: Tab, closing: Closing) -> bool {
+    if tab.to_save || tab.copies() { return false }
+    let is_in_copy = tab.copied is .Some(changes) && changes == tab.session.notebook.changes
+    tab.given_up || is_in_copy || !tab.session.notebook.unsaved() || closing is .Discard && !tab.session.notebook.saving
+}
+
+/// Asks about a tab, which is seen then: whether to write into what is signed, or first of all whether to save.
+priv fn App.ask_about(mut a: App, at: u64, seal: bool) {
+    a.go_to(at)
+    a.asking = .Some(a.tabs[at].id)
+    a.about_seal = seal
+    a.to_ask = true
+}
+
+/// Saves a document, but asks before the first save into one that is signed.
+fn App.save(mut a: App, at: u64) {
+    let notes = a.tabs[at].session.notebook
+    if notes.seal is .None || !notes.unsaved() || notes.saving {
+        a.tabs[at].save()
+        return
+    }
+    // a question that is open has to be answered first
+    if a.asking is .None { a.ask_about(at, true) }
+}
+
+/// Closes what can go, and saves or asks about the next one that cannot. When all are to go they go together at the end, so
+/// that until then nothing is lost by staying.
+fn App.see_off(mut a: App) {
+    if !a.quitting {
+        let i: u64 = 0
+        while i < a.tabs.len() { if a.tabs[i].leaving && a.tabs[i].can_go(a.preferences.closing) && !a.quit { a.take_out(i) } else { i += 1 } }
+        // the one that is left stays for its bookmark
+        if a.quit { return }
+    }
+    // one question at a time, as the answer is for the tab that is asked about, and so is the place of a copy
+    if a.asking is .Some(_) || a.to_place { return }
+    for i in 0..a.tabs.len() {
+        if !a.tabs[i].leaving || a.tabs[i].can_go(a.preferences.closing) { continue }
+        if a.tabs[i].session.notebook.saving || a.tabs[i].copies() { return }
+        if a.preferences.closing is .Save {
+            a.save(i)
+            return
+        }
+        a.ask_about(i, false)
+        return
+    }
+    if a.quitting { a.quit = true }
+}
+
+/// What the reader has answered to the question whether to save, or whether to do so in a signed document.
+fn App.take_answer(mut a: App, answer: u32) {
+    let id = a.asking ?? return
+    if answer == 0 { return }
+    a.asking = .None
+    a.to_ask = false
+    if answer == ANSWER_CANCEL { a.stay() }
+    for i in 0..a.tabs.len() {
+        if a.tabs[i].id != id { continue }
+        if answer == ANSWER_SAVE { a.save(i) }
+        if answer == ANSWER_DISCARD { a.tabs[i].given_up = true }
+        if answer == ANSWER_SAVE_ANYWAY { a.tabs[i].save_anyway() }
+        if answer == ANSWER_COPY {
+            a.go_to(i)
+            a.to_place = true
+        }
+    }
+}
+
+/// Takes a tab away, or puts the document that replaces it in its place. The window goes with the last one.
+priv fn App.take_out(mut a: App, at: u64) {
+    if !a.tabs[at].is_empty() { a.closed.push(Closed { path: a.tabs[at].path.clone(), at, place: a.tabs[at].place() }) }
+    let next = a.tabs[at].next.clone()
+    if next.len > 0 {
+        a.fill(at, next)
+        return
+    }
+    if a.tabs.len() == 1 {
+        a.quit = true
+        return
+    }
+    let seen = at == a.at
+    if (try a.tabs.remove(at)) is .Ok(tab) { a.gone.push(move tab) }
+    // the one on the right comes to where it was
+    if at < a.at || a.at == a.tabs.len() { a.at -= 1 }
+    a.name_tabs()
+    if seen { a.arrive() }
+    a.changed = true
+}
+
+/// Says what each tab is called: by its file, and if others have the same name, by as many of its folders as it takes.
+fn App.name_tabs(mut a: App) {
+    let paths = [tab.path.clone() for tab in a.tabs]
+    for i in 0..a.tabs.len() {
+        let (name, folder) = title_among(paths, i)
+        a.tabs[i].name = name
+        a.tabs[i].folder = folder
+    }
+}
+
+fn title_among(paths: Vec<str>, at: u64) -> (str, str) {
+    if paths[at].len == 0 { return ("New Tab", "") }
+    let own = [part.clone() for part in paths[at].split("/")]
+    let same: Vec<Vec<str>> = []
+    for i in 0..paths.len() {
+        let parts = [part.clone() for part in paths[i].split("/")]
+        if i != at && parts[parts.len() - 1] == own[own.len() - 1] { same.push(parts) }
+    }
+    let folders: u64 = 0
+    // the first one is the empty name before the first `/`
+    while folders + 2 < own.len() {
+        let end = tail(own, folders + 1)
+        let alone = true
+        for other in same { if tail(other, folders + 1) == end { alone = false } }
+        if alone { break }
+        folders += 1
+    }
+    let file = own[own.len() - 1]
+    let name = if std.text.ascii_lower_str(file).ends_with(".pdf") && file.len > 4 { file[0..file.len - 4].clone() } else { file.clone() }
+    (name, std.text.join(own.view_of()[own.len() - 1 - folders..own.len() - 1].to_vec(), "/"))
+}
+
+/// The last parts of a path, as one text.
+priv fn tail(parts: Vec<str>, most: u64) -> str { std.text.join(parts.view_of()[parts.len().saturating_sub(most)..].to_vec(), "/") }
+
+/// The ones before these keep nothing sharp that takes much memory. Two, as one goes back and forth between two or three papers.
+const KEPT_READY: u64 = 2
+/// The ones before these keep nothing drawn.
+const KEPT_LIGHT: u64 = 20
+
+/// Lets go of what tabs that are not seen can draw again: of the last ones all but what was seen, so that they are there at
+/// once, and of the others only a small picture of that if it takes much memory.
+fn App.rest_tabs(mut a: App, mut sh: ui.Window) needs { ui.WindowHost } {
+    for i in 0..a.tabs.len() {
+        if i == a.at { continue }
+        let later: u64 = 0
+        for tab in a.tabs { if tab.shown > a.tabs[i].shown { later += 1 } }
+        a.tabs[i].rest(mut sh, if later <= KEPT_READY { .All } else if later <= KEPT_LIGHT { .Light } else { .Nothing })
+    }
+}
+
+/// The names of the tabs in their order, with a star at the one that is seen.
+fn App.row(a: App) -> str {
+    let out: Vec<str> = []
+    for i in 0..a.tabs.len() { out.push("${if i == a.at { "*" } else { "" }}${if a.tabs[i].is_empty() { "-" } else { a.tabs[i].name.clone() }}") }
+    std.text.join(out, " ")
+}
+
+priv fn App.change(mut a: App, at: u64) { let _ = a.tabs[at].session.type_keys("wss") }
+
+priv fn App.open_one(mut a: App, path: str, how: Opening) -> str needs { Documents } {
+    a.open_all([path.clone()], how)
+    a.see_off()
+    a.row()
+}
+
+test "tabs: a document opens beside the one that is seen, or in its place, or fills an empty tab" {
+    provide { Documents } {
+        let a = with_tabs(["/a", "/b"])
+        assert a.open_one("/c", .Tab) == "a *c b" && a.open_one("/d", .Replace) == "a *d b"
+        // what is open is not opened twice
+        assert a.open_one("/a", .Replace) == "*a d b"
+        a.open_empty()
+        assert a.row() == "a *- d b" && a.prompt.open == .Some(PromptKind.Choice)
+        for how in [Opening.Window, .Replace, .Tab] {
+            let b = with_tabs(["/a", ""])
+            b.go_to(1)
+            assert b.open_one("/e", how) == "a *e"
+        }
+        // nor is an empty one left behind
+        assert a.open_one("/b", .Tab) == "a d *b"
+        a.open_all(["/x", "/a", "/y", "/z"], .Tab)
+        assert a.row() == "a d b *x y z"
+        a.go_to(0)
+        a.open_all(["/p", "/q"], .Replace)
+        a.see_off()
+        assert a.row() == "*p q d b x y z"
+        // nor twice while it waits to take the place of another one
+        a.open_all(["/r", "/r"], .Replace)
+        a.see_off()
+        assert a.row() == "*r q d b x y z" && Opening.Tab.other() is .Replace && Opening.Window.other() is .Tab
+    }
+}
+
+test "tabs: after closing comes the one on the right, and what was closed comes back where it was" {
+    let a = with_tabs(["/a", "/b", "/c"])
+    a.go_to(1)
+    a.leave(1, false)
+    a.see_off()
+    assert a.row() == "a *c"
+    a.leave(1, false)
+    a.see_off()
+    assert a.row() == "*a"
+    a.reopen()
+    a.reopen()
+    assert a.row() == "a *b c" && a.gone.len() == 2
+    a.go_to(2)
+    a.leave(0, false)
+    a.see_off()
+    assert a.row() == "b *c"
+    // an empty one is not remembered, but filled
+    a.open_empty()
+    a.leave(2, false)
+    a.see_off()
+    a.open_empty()
+    a.reopen()
+    assert a.row() == "b c *a" && a.closed.len() == 0
+    a.reopen()
+    assert a.tabs[2].session.message is .Some(_)
+    for i in 0..3 {
+        a.leave(0, false)
+        a.see_off()
+    }
+    assert a.quit
+}
+
+test "tabs: going through them" {
+    let a = with_tabs(["/a", "/b", "/c"])
+    a.turn_to(true, 0)
+    assert a.at == 1
+    a.turn_to(true, 3)
+    a.turn_to(true, 0)
+    assert a.at == 0
+    a.turn_to(false, 0)
+    assert a.at == 2
+    a.turn_to(false, 4)
+    assert a.at == 1
+    a.turn_to(true, 9)
+    assert a.at == 1 && a.tabs[1].session.message is .Some(_)
+    a.move_to(0)
+    assert a.row() == "*b a c"
+}
+
+test "tabs: closing asks about what is not saved, or saves it and stays if that fails, or leaves it" {
+    let a = with_tabs(["/a", "/b"])
+    a.change(0)
+    a.go_to(1)
+    a.leave(0, false)
+    a.see_off()
+    assert a.row() == "*a b" && a.to_ask && a.asking == .Some(a.tabs[0].id)
+    a.to_ask = false
+    a.see_off()
+    assert !a.to_ask
+    a.take_answer(ANSWER_CANCEL)
+    a.see_off()
+    assert a.row() == "*a b" && !a.to_ask && a.asking is .None
+    a.leave(0, false)
+    a.see_off()
+    a.take_answer(ANSWER_SAVE)
+    a.see_off()
+    assert a.tabs[0].to_save && a.tabs.len() == 2
+    // once more while it is being saved, as people do: nothing is saved twice
+    a.tabs[0].to_save = false
+    a.leave(0, false)
+    a.see_off()
+    assert !a.tabs[0].to_save && a.tabs.len() == 2 && !a.to_ask
+    a.tabs[0].session.notebook.saving = false
+    a.stay()
+    a.preferences.closing = .Save
+    a.leave(0, false)
+    a.see_off()
+    assert a.tabs[0].to_save
+    a.stay()
+    a.preferences.closing = .Discard
+    a.tabs[0].to_save = false
+    a.tabs[0].session.notebook.saving = false
+    a.leave(0, false)
+    a.see_off()
+    assert a.row() == "*b" && !a.quit
+    a.change(0)
+    a.preferences.closing = .Ask
+    a.leave(0, true)
+    a.see_off()
+    assert a.quit
+}
+
+test "tabs: a copy waits for a save, and its tab for the copy, also when that fails" {
+    provide { Documents, Printing, ui.WindowHost } {
+        let (a, sh) = (with_tabs(["/a", "/b"]), ui.Window.headless(.Dark))
+        let work = std.sync.Channel.unbounded<Work>()
+        a.tabs[0].session.notebook.saving = true
+        a.tabs[0].copy_to("~/c", .New)
+        a.tabs[0].send_copy(work, "/h")
+        assert !a.tabs[0].copying && a.tabs[0].copies()
+        a.tabs[0].session.notebook.saving = false
+        a.tabs[0].send_copy(work, "/h")
+        assert a.tabs[0].copying && work.try_recv().ok() is .Some(.Errand { errand: .Copy { to, kind: .New, .. }, .. }) && to == "/h/c"
+        a.leave(0, true)
+        a.see_off()
+        assert a.row() == "*a b" && !a.to_ask
+        a.take_reply(mut sh, "/h", Told { tab: a.tabs[0].id, reply: Reply.NotCopied { to: "/h/c", kind: .New, why: .There } })
+        a.see_off()
+        assert a.row() == "*a b" && !a.tabs[0].leaving && (a.tabs[0].session.message.clone() ?? "").contains(":w! ~/c ")
+        a.leave(0, true)
+        a.see_off()
+        assert a.row() == "*b"
+        std.sync.Channel.release(move work)
+    }
+}
+
+test "tabs: a note that is being written is not lost with its tab" {
+    provide { Documents } {
+        for replaced in [true, false] {
+            let a = with_tabs(["/a", "/b"])
+            a.tabs[0].session.notebook.draft = .Some(Draft { page: 0, annotation: Annotation.note(PagePoint { x: 0.0, y: 0.0 }, "so far", INK, "", 0), fresh: true })
+            a.fit_strip(ui.Rect.new(0.0, 0.0, 1000.0, 800.0))
+            if replaced { a.open_all(["/c"], .Replace) } else { a.press_strip(100.0, 20.0, .Middle) }
+            a.see_off()
+            assert a.row() == "*a b" && a.to_ask && a.tabs[0].session.notebook.unsaved()
+        }
+    }
+}
+
+test "tabs: quitting asks about one after the other, and to cancel the last question loses nothing" {
+    let a = with_tabs(["/a", "/b", "/c"])
+    a.change(0)
+    a.change(2)
+    a.go_to(1)
+    a.leave_all(false)
+    a.see_off()
+    assert a.at == 0 && a.to_ask
+    a.take_answer(ANSWER_DISCARD)
+    a.see_off()
+    assert a.at == 2 && a.asking == .Some(a.tabs[2].id) && !a.quit
+    a.take_answer(ANSWER_CANCEL)
+    a.see_off()
+    assert a.row() == "a b *c" && !a.quit && a.tabs[0].session.notebook.unsaved()
+    // and it is asked about again
+    a.leave_all(false)
+    a.see_off()
+    a.take_answer(ANSWER_DISCARD)
+    a.see_off()
+    a.take_answer(ANSWER_DISCARD)
+    a.see_off()
+    assert a.quit
+}
+
+test "tabs: an answer is for the tab that was asked about, and only the reader gives one" {
+    let a = with_tabs(["/a", "/b"])
+    a.change(0)
+    a.change(1)
+    a.go_to(1)
+    a.obey(Order.Close { anyway: false })
+    a.see_off()
+    assert a.at == 1 && a.to_ask
+    a.to_ask = false
+    // another document that comes in its place meanwhile is no answer
+    provide { Documents } { let _ = a.open_one("/c", .Replace) }
+    assert !a.to_ask && a.asking == .Some(a.tabs[1].id)
+    // to quit then answers with Save, for the one whose name is in the question
+    a.obey(Order.Quit { anyway: false })
+    a.see_off()
+    assert a.to_ask && a.at == 1
+    a.take_answer(ANSWER_SAVE)
+    assert a.tabs[1].to_save && !a.tabs[0].to_save
+    a.tabs[1].to_save = false
+    a.tabs[1].finish_save()
+    a.see_off()
+    assert a.at == 0 && a.to_ask && a.asking == .Some(a.tabs[0].id)
+}
+
+/// Two tabs with changes that are not saved, of which the first is signed.
+priv fn with_signed() -> App {
+    let a = with_tabs(["/a", "/b"])
+    a.change(0)
+    a.change(1)
+    a.tabs[0].session.notebook.seal = .Some(.Signed)
+    a
+}
+
+test "tabs: the first save into a signed document is asked about, and saving anyway or `:w!` settles it" {
+    for said in ["w", "w!", "wq"] {
+        let a = with_signed()
+        a.obey(order_of(said))
+        a.see_off()
+        if said != "w!" {
+            assert !a.tabs[0].to_save && a.to_ask && a.about_seal && a.asking == .Some(a.tabs[0].id) && a.tabs.len() == 2
+            // the same key again asks nothing new, and to cancel leaves all as it was
+            a.to_ask = false
+            a.obey(.Save)
+            assert !a.to_ask && !a.tabs[0].to_save
+            a.take_answer(ANSWER_CANCEL)
+            a.see_off()
+            assert a.asking is .None && !a.tabs[0].to_save && !a.tabs[0].leaving && a.tabs[0].session.notebook.unsaved()
+            a.obey(order_of(said))
+            a.see_off()
+            a.take_answer(ANSWER_SAVE_ANYWAY)
+        }
+        assert a.tabs[0].to_save && a.asking is .None && a.tabs[0].session.notebook.seal is .None
+        a.tabs[0].to_save = false
+        a.tabs[0].finish_save()
+        a.see_off()
+        assert a.tabs.len() == (if said == "wq" { 1 } else { 2 })
+        if said == "wq" { continue }
+        a.change(0)
+        a.obey(.Save)
+        assert a.tabs[0].to_save && a.asking is .None
+    }
+    // one without changes, or without a signature, is not asked about
+    let a = with_signed()
+    a.tabs[0].session.notebook.changes = Changes {}
+    for said in ["w", "w!"] {
+        a.obey(order_of(said))
+        assert a.asking is .None && a.tabs[0].session.notebook.seal is .Some(_) && a.tabs[0].session.message is .Some(_)
+    }
+    a.go_to(1)
+    a.obey(.Save)
+    assert a.asking is .None && a.tabs[1].to_save
+}
+
+test "tabs: a signed document that is to be saved while it closes is asked about, and goes once a copy has all of it" {
+    provide { Documents, Printing, ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let work = std.sync.Channel.unbounded<Work>()
+        for closing in [Closing.Ask, .Save] {
+            // cancelled in the panel, failed, changed meanwhile, copied
+            for way in 0..4 {
+                let a = with_signed()
+                a.preferences.closing = closing
+                a.go_to(1)
+                a.leave(0, false)
+                a.see_off()
+                if closing is .Ask {
+                    assert a.to_ask && !a.about_seal
+                    a.take_answer(ANSWER_SAVE)
+                }
+                assert a.at == 0 && a.to_ask && a.about_seal && !a.tabs[0].to_save
+                a.take_answer(ANSWER_COPY)
+                assert a.to_place && a.asking is .None
+                // nothing is asked while the panel is still to come
+                a.see_off()
+                assert a.tabs.len() == 2 && a.asking is .None
+                a.to_place = false
+                if way == 0 { a.stay() } else {
+                    a.copy_seen("/c.pdf")
+                    a.see_off()
+                    assert a.tabs.len() == 2 && a.asking is .None
+                    a.tabs[0].send_copy(work, "/h")
+                    if way == 2 { a.change(0) }
+                    let reply = if way == 1 { Reply.NotCopied { to: "/c.pdf", kind: .Over, why: .DiskFull } } else { Reply.Copied { to: "/c.pdf", kind: .Over, password: [] } }
+                    a.take_reply(mut sh, "/h", Told { tab: a.tabs[0].id, reply: move reply })
+                }
+                a.see_off()
+                assert a.row() == (if way == 3 { "*b" } else { "*a b" }) && !a.quit && (a.asking is .Some(_)) == (way == 2)
+                if way < 3 { assert a.tabs[0].session.notebook.unsaved() && a.tabs[0].session.notebook.seal is .Some(_) && a.tabs[0].leaving == (way == 2) }
+            }
+        }
+        // a copy that was not made for closing leaves the question
+        let a = with_signed()
+        a.obey(.Save)
+        a.take_answer(ANSWER_COPY)
+        a.to_place = false
+        a.copy_seen("/c.pdf")
+        a.tabs[0].send_copy(work, "/h")
+        a.take_reply(mut sh, "/h", Told { tab: a.tabs[0].id, reply: Reply.Copied { to: "/c.pdf", kind: .Over, password: [] } })
+        a.leave(0, false)
+        a.see_off()
+        assert a.tabs.len() == 2 && a.to_ask && !a.about_seal
+        std.sync.Channel.release(move work)
+    }
+}
+
+test "tabs: quitting asks about each signed document in turn, and to cancel the last one closes nothing" {
+    for answer in [ANSWER_SAVE_ANYWAY, ANSWER_CANCEL] {
+        let a = with_signed()
+        a.tabs[1].session.notebook.seal = .Some(.Certified)
+        a.preferences.closing = .Save
+        a.obey(Order.Quit { anyway: false })
+        for i in 0..2 {
+            a.see_off()
+            assert a.at == i && a.about_seal && a.asking == .Some(a.tabs[i].id)
+            a.take_answer(if i == 0 { ANSWER_SAVE_ANYWAY } else { answer })
+            if !a.tabs[i].to_save { break }
+            a.tabs[i].to_save = false
+            a.tabs[i].finish_save()
+        }
+        a.see_off()
+        assert a.tabs.len() == 2 && a.quit == (answer == ANSWER_SAVE_ANYWAY) && a.tabs[1].session.notebook.unsaved() != a.quit
+    }
+}
+
+test "tabs: two of the same name are told apart by their folders" {
+    let paths: Vec<str> = ["/x/paper.pdf", "/y/paper.pdf", "/y/z.PDF", "/m/n/notes.pdf", "/k/n/notes.pdf", ""]
+    assert [title_among(paths, i) for i in 0..6u64] == [("paper", "x"), ("paper", "y"), ("z", ""), ("notes", "m/n"), ("notes", "k/n"), ("New Tab", "")]
+}

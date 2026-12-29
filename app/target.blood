@@ -1,0 +1,808 @@
+/// The things of a page that text can refer to: captions, numbered equations, headings, statements and the items of a
+/// bibliography. They are found by how they are written and where they stand, since a page does not say what is what.
+namespace reader
+
+struct Target {
+    kind: Kind
+    /// How a `Mention` calls it. Empty for a heading without a number.
+    name: str
+    page: u64 = 0
+    /// The letters that are its label, `a..b`; all of its letters for an item of a bibliography.
+    a: u64
+    b: u64
+    /// Its first line, to put the cursor or the top of the window there.
+    head: [f32; 4]
+    /// All of it, for a preview. Of a figure the page only says where the text around it ends.
+    box: [f32; 4]
+    /// Words of the names of who wrote it, in small letters: the first author, and the others.
+    first: Vec<str> = []
+    others: Vec<str> = []
+    /// Of a heading, and the size of its letters over the size of the page.
+    title: str = ""
+    size: f32 = 1.0
+}
+
+/// Points at the top of a page where nothing is printed.
+const PAGE_EDGE: f32 = 36.0
+/// Points above a caption that are enough for a figure.
+const LEAST_FIGURE: f32 = 30.0
+/// How much of what follows a heading or a statement is shown, in points.
+const PREVIEW: f32 = 170.0
+
+/// Width that two boxes share.
+fn shared(a: [f32; 4], b: [f32; 4]) -> f32 { std.f32.min(a[2], b[2]) - std.f32.max(a[0], b[0]) }
+fn same_size(p: Line, l: Line) -> bool { std.f32.abs(p.em / l.em - 1.0) < 0.1 }
+
+/// Words of three letters or more.
+fn Text.words(t: Text, l: Line) -> u64 {
+    let n: u64 = 0
+    let run: u64 = 0
+    for i in l.a..l.b {
+        run = if letter(t.letters[i].u) { run + 1 } else { 0 }
+        if run == 3 { n += 1 }
+    }
+    n
+}
+
+/// Whether line `j` goes on from line `i` without a gap, with letters of its size.
+fn Text.follows(t: Text, i: u64, j: u64) -> bool {
+    let (p, l) = (t.lines[i], t.lines[j])
+    below(p, l) && same_size(p, l) && l.box[1] - p.box[3] < l.em * 0.6
+}
+
+/// Whether line `k` is in the middle of a paragraph: it begins nothing, and there is a line just above it.
+fn Text.goes_on(t: Text, k: u64) -> bool {
+    if t.lines[k].fresh { return false }
+    for i in 0..t.lines.len() { if i != k && t.follows(i, k) { return true } }
+    false
+}
+
+/// The letters where targets say their own name, for `Text.mentions`.
+fn labels_of_targets(targets: [Target]) -> Vec<(u64, u64)> { [(g.a, g.b) for g in targets] }
+
+/// What is known of a page before looking for things in it.
+struct Layout {
+    /// The lines of running text.
+    prose: Vec<bool> = []
+    /// The lines of the bibliography.
+    cited: Vec<bool> = []
+    /// A page with a table of contents.
+    lists: bool = false
+    /// Where the running title ends.
+    title: f32 = 0.0
+}
+
+fn Text.layout(t: Text) -> Layout {
+    let y = Layout {}
+    for k in 0..t.lines.len() {
+        let l = t.lines[k]
+        let much = t.words(l) >= 5 && !t.is_row(l) && l.em > t.body * 0.8 && !t.formula(k)
+        // the last line of a paragraph
+        let rest = k > 0 && y.prose[k - 1] && t.follows(k - 1, k) && std.f32.abs(l.box[0] - t.lines[k - 1].box[0]) < l.em * 2.0 && t.words(l) > 0
+        y.prose.push(much || rest)
+        y.cited.push(false)
+    }
+    y.lists = t.lists_pages()
+    y.title = t.running_title()
+    y
+}
+
+/// Whether a line is part of the running title; the title of a chapter is there too, in large letters.
+fn Layout.is_running(y: Layout, t: Text, l: Line) -> bool { l.box[3] <= y.title && l.em < t.body * 1.15 }
+
+/// Whether a line is a row of a table: there are wide holes between its words.
+fn Text.is_row(t: Text, l: Line) -> bool {
+    let holes: u64 = 0
+    for i in l.a..l.b { if t.letters[i].u == 32 && wide(t.letters[i].box) > l.em * 0.9 { holes += 1 } }
+    holes > 1
+}
+
+/// Whether many lines end with the number of a page.
+fn Text.lists_pages(t: Text) -> bool {
+    let n: u64 = 0
+    for l in t.lines { if t.ends_in_page(l) && (digit(t.letters[l.a].u) || t.words(l) > 0) { n += 1 } }
+    n >= 5 && n * 3 > t.lines.len()
+}
+
+fn Text.ends_in_page(t: Text, l: Line) -> bool {
+    let i = l.b
+    while i > l.a && digit(t.letters[i - 1].u) { i -= 1 }
+    i < l.b && l.b - i <= 4 && i > l.a + 3 && (t.letters[i - 1].u == 32 || t.letters[i - 1].u == '.')
+}
+
+/// The union of lines `a..=b` that are in one column.
+fn Text.box_of(t: Text, a: u64, b: u64) -> [f32; 4] {
+    let box = t.lines[a].box
+    for k in a + 1..b + 1 {
+        if t.lines[k].box[1] < box[1] - t.lines[a].em { break }
+        box = joined(box, t.lines[k].box)
+    }
+    box
+}
+
+/// The last line of what begins with line `k`: until a gap, or something else begins. A label alone takes what is under it.
+fn Text.last_line(t: Text, k: u64, alone: bool) -> u64 {
+    let j = k
+    while j + 1 < t.lines.len() && t.follows(j, j + 1) && (!t.lines[j + 1].fresh || alone && j == k) { j += 1 }
+    j
+}
+
+fn Text.target(t: Text, k: u64, kind: Kind, move name: str, s: Stream, end: u64) -> Target {
+    let l = t.lines[k]
+    Target { kind, name, a: l.a, b: s.at[end - 1] + 1, head: l.box, box: l.box }
+}
+
+/// What may come after "Figure 3" in its caption, and not in a sentence that begins so.
+fn Stream.ends_label(s: Stream, i: u64) -> bool {
+    let u = s.look(i)
+    if u == 0 || u == ':' || u == '|' { return true }
+    let v = s.look(i + 1)
+    if u == '.' { return v == 0 || v == 32 || capital(v) }
+    u == 32 && (v == 0 || capital(v) || v == '-' || v == '|')
+}
+
+/// The caption that begins at line `k`, without its box.
+fn Text.caption(t: Text, k: u64, s: Stream) -> Option<Target> {
+    if !capital(s.look(0)) { return .None }
+    let (f, i) = s.family_at(0) ?? return .None
+    if f.many || !(f.kind is .Figure | .Table | .Algorithm) { return .None }
+    let r = s.number(i) ?? return .None
+    if !s.ends_label(r.end) || t.goes_on(k) { return .None }
+    .Some(t.target(k, f.kind, r.name, s, r.end))
+}
+
+/// The sides of the column of the caption `k..=end`. A caption of one line may be short, and then the text nearest to it tells.
+fn Text.caption_column(t: Text, y: Layout, k: u64, end: u64, cap: [f32; 4]) -> (f32, f32) {
+    let (x0, x1) = (cap[0], cap[2])
+    if end > k { return (x0, x1) }
+    let near: f32 = 3e38
+    for j in 0..t.lines.len() {
+        let b = t.lines[j].box
+        let far = std.f32.max(cap[1] - b[3], b[1] - cap[3])
+        if j == k || !y.prose[j] || b[3] <= y.title || b[0] > center(cap) || b[2] < center(cap) || far > near { continue }
+        near = far
+        x0 = std.f32.min(cap[0], b[0])
+        x1 = std.f32.max(cap[2], b[2])
+    }
+    (x0, x1)
+}
+
+/// The box of the figure or the table whose caption is lines `k..=end`: up or down to the text around it.
+fn Text.figure_box(t: Text, y: Layout, captions: Vec<u64>, k: u64, end: u64, kind: Kind) -> [f32; 4] {
+    let cap = t.box_of(k, end)
+    let em = t.lines[k].em
+    let (x0, x1) = t.caption_column(y, k, end, cap)
+    let column: [f32; 4] = [x0, cap[1], x1, cap[3]]
+    // where the text above ends, and where the one below begins
+    let top = std.f32.min(std.f32.max(y.title, PAGE_EDGE), cap[1])
+    let foot: f32 = 3e38
+    let bottom = cap[3]
+    // the nearest things above and below that are not text
+    let (over, under): (f32, f32) = (0.0, 3e38)
+    for j in 0..t.lines.len() {
+        let b = t.lines[j].box
+        if j >= k && j <= end || shared(b, column) < em || b[3] <= y.title { continue }
+        bottom = std.f32.max(bottom, b[3])
+        // the writing inside a figure is smaller than its caption or further in, the text around it is not
+        let flush = std.f32.abs(b[0] - x0) < em * 0.5 || std.f32.abs(b[2] - x1) < em * 0.5 || b[0] < x0 && b[2] > x1
+        let around = captions.contains(j) || y.prose[j] && flush && t.lines[j].em > em * 0.92
+        if b[3] <= cap[1] + 2.0 { if around { top = std.f32.max(top, b[3]) } else { over = std.f32.max(over, b[3]) } }
+        else if b[1] >= cap[3] - 2.0 { if around { foot = std.f32.min(foot, b[1]) } else { under = std.f32.min(under, b[1]) } }
+    }
+    foot = std.f32.min(foot, bottom)
+    let (up, down) = (cap[1] - top, foot - cap[3])
+    let above = match kind {
+        .Figure => up >= LEAST_FIGURE || up >= down
+        _ => {
+            // a table is nearer to its own caption than to the one of another
+            let (gap_up, gap_down) = (if over > top { cap[1] - over } else { 1000.0 }, if under < foot { under - cap[3] } else { 1000.0 })
+            if std.f32.abs(gap_up - gap_down) > em * 0.5 { gap_up < gap_down } else { up >= down }
+        }
+    }
+    let box: [f32; 4] = if above { [x0, top, x1, cap[3]] } else { [x0, cap[1], x1, foot] }
+    // the drawing may be wider than its caption, as far as the text goes, if there is nothing beside it
+    let (left, right) = (x0, x1)
+    let beside = false
+    for j in 0..t.lines.len() {
+        let b = t.lines[j].box
+        if (j < k || j > end) && (y.prose[j] || captions.contains(j)) && b[3] > box[1] + em && b[1] < box[3] - em { beside = true }
+        if y.prose[j] && b[3] > y.title && b[0] < x0 + em * 0.5 && b[2] > x1 - em * 0.5 && t.lines[j].em > em * 0.92 {
+            left = std.f32.min(left, b[0])
+            right = std.f32.max(right, b[2])
+        }
+    }
+    if !beside { box = [left, box[1], right, box[3]] }
+    // what is written in the figure may be wider than the text
+    for l in t.lines { if l.box[1] >= box[1] && l.box[3] <= box[3] && shared(l.box, column) > em { box = joined(box, l.box) } }
+    box
+}
+
+/// The box of the algorithm whose title begins at line `k`: the lines under it until a gap.
+fn Text.algorithm_box(t: Text, captions: Vec<u64>, k: u64) -> [f32; 4] {
+    let box = t.lines[k].box
+    let em = t.lines[k].em
+    let grown = true
+    while grown {
+        grown = false
+        for j in 0..t.lines.len() {
+            let b = t.lines[j].box
+            if j == k || captions.contains(j) || b[1] < t.lines[k].box[1] || b[1] - box[3] > em * 1.2 || shared(b, box) <= 0.0 { continue }
+            let next = joined(box, b)
+            if next == box { continue }
+            box = next
+            grown = true
+        }
+    }
+    box
+}
+
+/// Whether lines enough end at `x`, or none goes further: the right side of a column.
+fn Text.is_right_side(t: Text, x: f32, em: f32) -> bool {
+    let n: u64 = 0
+    let most: f32 = 0.0
+    for l in t.lines {
+        most = std.f32.max(most, l.box[2])
+        if l.b - l.a >= 20 && std.f32.abs(l.box[2] - x) <= em * 0.6 { n += 1 }
+    }
+    n >= 2 || x >= most - em * 0.6
+}
+
+fn Text.is_left_side(t: Text, x: f32, em: f32) -> bool {
+    let n: u64 = 0
+    for l in t.lines { if l.b - l.a >= 20 && std.f32.abs(l.box[0] - x) <= em * 0.6 { n += 1 } }
+    n >= 2
+}
+
+/// The number of the equation in brackets at `i` of a line.
+fn Stream.equation_number(s: Stream, i: u64) -> Option<Read> {
+    if s.look(i) != '(' { return .None }
+    let r = s.entry(i) ?? return .None
+    let digits = false
+    for c in r.name.chars() { digits = digits || digit(c.to_u64().to_u32()) }
+    // (1997) is a year, and nothing is called (0)
+    if !digits || year(r.name) || r.name.starts_with("0") { .None } else { .Some(r) }
+}
+
+/// The equation numbered at one side of line `k`, without its box.
+fn Text.equation(t: Text, k: u64, s: Stream) -> Option<Target> {
+    let l = t.lines[k]
+    let n = s.len()
+    while n > 0 && s.look(n - 1) == 32 { n -= 1 }
+    if n < 3 { return .None }
+    let few = t.words(l) < 3
+    if s.look(n - 1) == ')' {
+        let i = n - 1
+        while i > 0 && n - i < 12 && s.look(i) != '(' { i -= 1 }
+        if s.equation_number(i) is .Some(r) {
+            let gap = if i < 2 || s.look(i - 1) != 32 { 0.0 } else { t.letters[s.at[i]].box[0] - t.letters[s.at[i - 2]].box[2] }
+            if r.end == n && t.is_right_side(l.box[2], l.em) && (i == 0 || gap > l.em * (if few { 0.6 } else { 1.2 })) {
+                return .Some(Target { kind: .Equation, name: r.name, a: s.at[i], b: s.at[n - 1] + 1, head: l.box, box: l.box })
+            }
+        }
+    }
+    let r = s.equation_number(0) ?? return .None
+    if !few || !t.is_left_side(l.box[0], l.em) { return .None }
+    if r.end == n {
+        // the formula is another line, beside it
+        let beside = false
+        for j in 0..t.lines.len() { beside = beside || j != k && level(t.lines[j].box, l.box) && t.lines[j].box[0] > l.box[2] + l.em && t.formula(j) }
+        if !beside { return .None }
+    } else if s.look(r.end) != 32 || !t.formula(k) || t.letters[s.at[r.end + 1]].box[0] - t.letters[s.at[r.end - 1]].box[2] < l.em * 1.2 { return .None }
+    .Some(Target { kind: .Equation, name: r.name, a: s.at[0], b: s.at[r.end - 1] + 1, head: l.box, box: l.box })
+}
+
+/// The box of the equation numbered in line `k`: the lines of formulas around it, until some text or another number.
+fn Text.equation_box(t: Text, y: Layout, numbered: Vec<u64>, k: u64) -> [f32; 4] {
+    let l = t.lines[k]
+    let (x0, x1) = (l.box[0], l.box[2])
+    for p in t.lines {
+        if p.b - p.a < 20 || shared(p.box, l.box) <= 0.0 && std.f32.abs(p.box[2] - l.box[2]) > l.em && std.f32.abs(p.box[0] - l.box[0]) > l.em { continue }
+        x0 = std.f32.min(x0, p.box[0])
+        x1 = std.f32.max(x1, p.box[2])
+    }
+    let box = l.box
+    let grown = true
+    while grown {
+        grown = false
+        for j in 0..t.lines.len() {
+            let b = t.lines[j].box
+            if y.prose[j] || j != k && numbered.contains(j) || b[0] < x0 - 1.0 || b[2] > x1 + 1.0 { continue }
+            if b[1] > box[3] + l.em * 0.35 || b[3] < box[1] - l.em * 0.35 { continue }
+            let next = joined(box, b)
+            if height(next) > PREVIEW || next == box { continue }
+            box = next
+            grown = true
+        }
+    }
+    [x0, box[1] - 2.0, x1, box[3] + 2.0]
+}
+
+/// The number at the beginning of a heading, and where its title begins: "3.2 Title", "II. TITLE", "Appendix B: Title".
+fn Stream.heading_number(s: Stream) -> Option<(str, u64)> {
+    let from: u64 = 0
+    let named = false
+    if s.family_at(0) is .Some((f, i)) {
+        if !(f.kind is .Section) || f.many { return .None }
+        from = i
+        named = true
+    }
+    let r = s.number(from) ?? return .None
+    let i = r.end
+    // "A room" is no heading, and "I am" neither
+    let stop = s.look(i) == '.' || s.look(i) == ':'
+    if stop { i += 1 }
+    if s.look(i) == 0 { return if named { .Some((r.name, i)) } else { .None } }
+    if s.look(i) != 32 { return .None }
+    if s.look(i + 1) == '-' && s.look(i + 2) == 32 { i += 2 }
+    .Some((r.name, i + 1))
+}
+
+fn is_bibliography(title: str) -> bool { is_among(title, ["references", "bibliography", "references and notes", "literature cited", "works cited"]) }
+
+/// Headings that have no number.
+fn is_known_heading(title: str) -> bool { is_bibliography(title) || is_among(title, ["abstract", "introduction", "acknowledgments", "acknowledgements", "acknowledgment", "acknowledgement", "conclusion", "conclusions", "discussion", "appendix", "appendices", "preface", "index", "contributions", "supplementary material"]) }
+
+/// Whether line `k` stands out as a heading does: larger, or with room around it and ending before its column.
+fn Text.stands_out(t: Text, y: Layout, k: u64) -> bool {
+    let l = t.lines[k]
+    if l.em < t.body * 0.95 || l.box[3] <= y.title { return false }
+    let last = true
+    let room_up: f32 = 1000.0
+    let room_down: f32 = 1000.0
+    for j in 0..t.lines.len() {
+        let p = t.lines[j]
+        if j == k || shared(p.box, l.box) <= 0.0 && !level(p.box, l.box) { continue }
+        if level(p.box, l.box) || p.box[3] <= y.title { continue }
+        if p.base < l.base {
+            room_up = std.f32.min(room_up, l.box[1] - p.box[3])
+        } else {
+            last = false
+            room_down = std.f32.min(room_down, p.box[1] - l.box[3])
+        }
+    }
+    // something at the foot of the page
+    if last { return false }
+    if l.em > t.body * 1.08 { return true }
+    let (x0, x1) = t.column(k)
+    room_up > l.em * 0.35 && (room_down > l.em * 0.25 || l.box[2] < x0 + (x1 - x0) * 0.85)
+}
+
+/// Whether line `k` is the beginning of a paragraph or of an item of a list, in the size of the text, and not a title.
+fn Text.is_sentence(t: Text, k: u64, s: Stream) -> bool {
+    let l = t.lines[k]
+    if k + 1 >= t.lines.len() || l.em > t.body * 1.15 { return false }
+    // the sizes that the reading of a scan gives are not the same from line to line
+    let n = t.lines[k + 1]
+    if !below(l, n) || n.box[1] - l.box[3] > l.em * 0.6 { return false }
+    let (x0, x1) = t.column(k)
+    let small = s.len() > 0 && lower(s.look(s.len() - 1)) && l.box[2] > x0 + (x1 - x0) * 0.93
+    lower(t.letters[n.a].u) || small
+}
+
+/// Whether a heading is in larger letters than the text.
+fn Target.is_large(g: Target) -> bool { g.size > 1.15 }
+
+/// The heading that begins at line `k`.
+fn Text.heading(t: Text, y: Layout, k: u64, s: Stream) -> Option<Target> {
+    let l = t.lines[k]
+    let first = s.look(0)
+    if !(digit(first) || capital(first)) || s.len() > 140 || t.goes_on(k) { return .None }
+    if t.ends_in_page(l) && y.lists || y.is_running(t, l) { return .None }
+    if t.numbered_apart(y, k, s) is .Some(g) { return .Some(g) }
+    let (name, from): (str, u64) = s.heading_number() ?? ("", 0)
+    let end = s.len()
+    while end > from && (s.look(end - 1) == 32 || s.look(end - 1) == '.') { end -= 1 }
+    let title = s.part(from, end)
+    if name.len() == 0 {
+        // without a number it takes a word that only headings are, or much larger letters
+        let known = is_known_heading(s.small_part(0, end))
+        if !known && (l.em < t.body * 1.15 || t.words(l) == 0) || !t.stands_out(y, k) { return .None }
+    } else {
+        let named = s.family_at(0) is .Some(_)
+        // "Chap. 2" is in the text or in a running title
+        if named && s.small_part(0, from).contains(". ") && end <= from { return .None }
+        if !named || end > from {
+            if !capital(s.look(from)) || t.words(l) == 0 || !t.stands_out(y, k) { return .None }
+            // the items of a list are sentences
+            let u = s.look(s.len() - 1)
+            if u == '.' || u == '?' || u == '!' || u == ',' || u == ';' || u == ':' || t.is_sentence(k, s) { return .None }
+        }
+        if t.formula(k) { return .None }
+    }
+    // the rest of a long title
+    let j = k
+    while j + 1 < t.lines.len() && t.follows(j, j + 1) && t.lines[j].em > t.body * 1.08 && j < k + 3 { j += 1 }
+    if j > k { title = "$title${t.rest_of(k, j)}" }
+    let label = if name.len() > 0 { std.num.max(from, 1) } else { s.len() }
+    let g = t.target(k, .Section, name, s, label)
+    g.title = title
+    g.size = l.em / t.body
+    g.box = t.shown_from(k)
+    .Some(g)
+}
+
+/// What lines `k + 1..=j` add to the title in line `k`.
+fn Text.rest_of(t: Text, k: u64, j: u64) -> str {
+    let s = t.stream(t.lines[k].a, t.lines[j].b)
+    let first = t.stream(t.lines[k].a, t.lines[k].b).len()
+    let from = std.num.min(first, s.len())
+    // a word cut by the end of the line has lost its hyphen
+    s.part(from, s.len())
+}
+
+/// A heading whose number is large and stands alone, with the title in the next line.
+fn Text.numbered_apart(t: Text, y: Layout, k: u64, s: Stream) -> Option<Target> {
+    let l = t.lines[k]
+    if l.em < t.body * 1.3 || k + 1 >= t.lines.len() || y.lists { return .None }
+    let from: u64 = if s.family_at(0) is .Some((f, i)) && f.kind is .Section && !f.many { i } else { 0 }
+    let r = s.number(from) ?? return .None
+    let n = t.lines[k + 1]
+    if r.end != s.len() || !digit(s.look(from)) || t.words(n) == 0 || n.em < t.body * 1.05 || n.box[1] > l.box[3] + l.em * 3.0 { return .None }
+    let title = t.stream(n.a, n.b)
+    let g = t.target(k, .Section, r.name, s, s.len())
+    g.title = title.part(0, title.len())
+    g.size = l.em / t.body
+    g.box = t.shown_from(k)
+    .Some(g)
+}
+
+/// Line `k` and what follows it in its column, as much as a preview shows.
+fn Text.shown_from(t: Text, k: u64) -> [f32; 4] {
+    let l = t.lines[k]
+    let (x0, x1) = (l.box[0], l.box[2])
+    let box = l.box
+    for j in k + 1..t.lines.len() {
+        let b = t.lines[j].box
+        if b[1] < box[1] || b[3] > l.box[1] + PREVIEW || b[0] > x1 + l.em && j > k + 1 { break }
+        x0 = std.f32.min(x0, b[0])
+        x1 = std.f32.max(x1, b[2])
+        box = joined(box, b)
+    }
+    box
+}
+
+/// Whether line `k`, which begins with a number, is a sentence and not a title.
+fn Text.is_exercise(t: Text, k: u64, s: Stream) -> bool {
+    let u = s.look(s.len() - 1)
+    k + 1 < t.lines.len() && t.follows(k, k + 1) || u == '.' || u == '?' || u == ':'
+}
+
+/// The statement that begins at line `k`: "Theorem 2.1 (Name).", "2.1. Theorem.", or an exercise that is only a number.
+fn Text.statement(t: Text, k: u64, s: Stream) -> Option<Target> {
+    let l = t.lines[k]
+    let first = s.look(0)
+    if !(capital(first) || digit(first)) || t.goes_on(k) { return .None }
+    let word = ""
+    let number = ""
+    let end: u64 = 0
+    if capital(first) {
+        let (f, i) = s.family_at(0) ?? return .None
+        if !(f.kind is .Statement) || f.many { return .None }
+        let r = s.number(i) ?? return .None
+        if !s.ends_label(r.end) && !s.has(r.end, " (") && !s.has(r.end, " [") { return .None }
+        word = f.word.clone()
+        number = r.name.clone()
+        end = r.end
+    } else {
+        let r = s.number(0) ?? return .None
+        let i = s.skip_blank(if s.look(r.end) == '.' { r.end + 1 } else { r.end })
+        if i == r.end || !capital(s.look(i)) { return .None }
+        number = r.name.clone()
+        end = s.word_end(i)
+        let f = family(s.small_part(i, end))
+        if f is .Some(g) && g.kind is .Statement && !g.many && (s.ends_label(end) || s.has(end, " (")) { word = g.word.clone() }
+        else if number.contains(".") && t.is_exercise(k, s) {
+            word = "exercise"
+            end = r.end
+        } else { return .None }
+    }
+    let g = t.target(k, .Statement, "$word $number", s, end)
+    let alone = end + 1 >= s.len()
+    let last = t.last_line(k, alone)
+    // the label is on a line of its own, with a gap after it
+    if alone && last == k && k + 1 < t.lines.len() && below(l, t.lines[k + 1]) && t.lines[k + 1].box[1] - l.box[3] < l.em * 2.0 { last = t.last_line(k + 1, true) }
+    while last > k && t.lines[last].box[3] > t.lines[k].box[1] + PREVIEW { last -= 1 }
+    g.box = t.box_of(k, last)
+    .Some(g)
+}
+
+/// Finds everything on the page.
+fn Text.targets(t: Text) -> Vec<Target> {
+    let out: Vec<Target> = []
+    if t.lines.len() == 0 { return out }
+    let y = t.layout()
+    t.bibliography(mut y, mut out)
+    let captions: Vec<u64> = []
+    let numbered: Vec<u64> = []
+    let from = out.len()
+    for k in 0..t.lines.len() {
+        if y.cited[k] { continue }
+        let l = t.lines[k]
+        let s = t.stream(l.a, l.b)
+        if s.len() == 0 { continue }
+        if t.caption(k, s) is .Some(g) {
+            if y.lists && t.ends_in_page(l) { continue }
+            captions.push(k)
+            out.push(g)
+        } else if t.equation(k, s) is .Some(g) {
+            numbered.push(k)
+            out.push(g)
+        } else if t.heading(y, k, s) is .Some(g) {
+            out.push(g)
+        } else if !y.lists {
+            if !y.is_running(t, l) { if t.statement(k, s) is .Some(g) { out.push(g) } }
+        }
+    }
+    for i in from..out.len() {
+        let kind = out[i].kind
+        let k = t.line_of(out[i].a)
+        if kind is .Equation { out[i].box = t.equation_box(y, numbered, k) }
+        if kind is .Algorithm { out[i].box = t.algorithm_box(captions, k) }
+        if kind is .Figure | .Table {
+            let last = t.last_line(k, out[i].b + 2 >= t.lines[k].b)
+            out[i].box = t.figure_box(y, captions, k, last, kind)
+        }
+    }
+    out.sort_by { (g: Target, h: Target) -> Ordering => g.a.cmp(h.a) }
+    out
+}
+
+// ---------------------------------------------------------------- bibliography
+
+/// How the items of a bibliography begin: "[12]" or "[HZRS16]", "12.", or with the names of the authors.
+@derive(Copy, Eq)
+enum Style { Bracket, Number, Authors }
+
+/// An item of a bibliography: its first line, and how it is called.
+struct Item { k: u64, name: str }
+
+/// The heading of the bibliography, if it is on this page.
+fn Text.bibliography_heading(t: Text) -> Option<u64> {
+    for k in 0..t.lines.len() {
+        let l = t.lines[k]
+        if l.b - l.a > 40 || !letter(t.letters[l.b - 1].u) { continue }
+        let s = t.stream(l.a, l.b)
+        let from: u64 = if s.heading_number() is .Some((_, i)) { i } else { 0 }
+        if is_bibliography(s.small_part(from, s.len())) && !t.goes_on(k) { return .Some(k) }
+    }
+    .None
+}
+
+/// The label of the item that begins at line `k`, in one of the two styles that have labels, and where its text begins.
+fn Text.item_label(t: Text, k: u64, style: Style) -> Option<Read> {
+    let l = t.lines[k]
+    let s = t.stream(l.a, std.num.min(l.b, l.a + 32))
+    if style is .Bracket {
+        if s.look(0) != '[' { return .None }
+        let b: u64 = 1
+        while b < s.len() && s.look(b) != ']' { b += 1 }
+        let plain = s.digits_end(1) is .Some(e) && e == b
+        if s.look(b) != ']' || !plain && !s.is_label(1, b) || s.look(b + 1) != 32 && s.look(b + 1) != 0 { return .None }
+        return .Some(Read { name: s.part(1, b), end: b + 1 })
+    }
+    let e = s.digits_end(0) ?? return .None
+    if s.look(e) != '.' || e > 3 || s.look(e + 1) != 32 && !capital(s.look(e + 1)) { return .None }
+    .Some(Read { name: s.part(0, e), end: e + 1 })
+}
+
+/// The labels from line `from` on. Numbers have to go up, one by one if there is nothing else to trust.
+fn Text.labelled_items(t: Text, from: u64, style: Style) -> Vec<Item> {
+    let best: Vec<Item> = []
+    let run: Vec<Item> = []
+    let last: u64 = 0
+    for k in from..t.lines.len() {
+        let r = t.item_label(k, style) ?? continue
+        let n = std.num.parse_u64(r.name) ?? 0
+        if n > 0 {
+            if run.len() > 0 && n != last + 1 {
+                // something in an item looks like a label
+                if n <= last || n > last + 3 {
+                    if best.len() < run.len() { best = std.mem.take(mut run) } else { run.clear() }
+                }
+            }
+            last = n
+        }
+        run.push(Item { k, name: r.name })
+    }
+    if best.len() < run.len() { run } else { best }
+}
+
+/// The years written in `s`, and whether in brackets.
+fn Stream.years(s: Stream) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if !digit(s.look(i)) || i > 0 && kind(s.look(i - 1)) == 2 {
+            i += 1
+            continue
+        }
+        let e = i
+        while digit(s.look(e)) { e += 1 }
+        let end = if lower(s.look(e)) { e + 1 } else { e }
+        let before = if i > 0 { s.look(i - 1) } else { 32u32 }
+        let after = s.look(end)
+        // not the pages "1907-1919", nor "arXiv:1907.05019"
+        let apart = (before == 32 || before == '(' || before == ',' || before == 39) && kind(after) != 2 && !((after == '-' || after == '.' || after == ':') && digit(s.look(end + 1)))
+        if e == i + 4 && apart && year(s.part(i, e)) { out.push((s.part(i, end), before == '(' && after == ')')) }
+        i = std.num.max(end, i + 1)
+    }
+    out
+}
+
+/// The year that an item is cited by: the one in brackets, or one with a letter, or the last.
+fn Stream.cited_year(s: Stream) -> Option<str> {
+    let all = s.years()
+    for (y, round) in all { if round { return .Some(y.clone()) } }
+    for (y, _) in all { if y.len() == 5 { return .Some(y.clone()) } }
+    if all.len() == 0 { .None } else { .Some(all[all.len() - 1].0.clone()) }
+}
+
+/// The words of the names at the beginning of an item: those of the first author, and those of the others. They end with a
+/// full stop that is not the one of an initial, or with the year.
+fn Stream.authors(s: Stream) -> (Vec<str>, Vec<str>) {
+    let first: Vec<str> = []
+    let others: Vec<str> = []
+    let one = true
+    let i: u64 = 0
+    while i < s.len() && i < 3000 {
+        let u = s.look(i)
+        if letter(u) {
+            let e = i
+            while letter(s.look(e)) || (s.look(e) == '-' || s.look(e) == 39) && letter(s.look(e + 1)) { e += 1 }
+            let word = s.small_part(i, e)
+            let stops = s.look(e) == '.' && e > i + 1 && word != "jr" && word != "al" && !(e == i + 3 && s.look(i + 1) == '-')
+            if word == "and" { one = false } else if one { first.push(word) } else { others.push(word) }
+            if stops { break }
+            i = e
+            continue
+        }
+        if u == ',' || u == '&' || u == ';' { one = false }
+        if digit(u) || u == '(' && digit(s.look(i + 1)) { break }
+        i += 1
+    }
+    (first, others)
+}
+
+/// The items without labels from line `from` on: they begin at the left of the column, and what follows is further in or
+/// after a gap.
+fn Text.unlabelled_items(t: Text, from: u64) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for k in from..t.lines.len() {
+        let l = t.lines[k]
+        let (x0, _) = t.column(k)
+        if l.box[0] > x0 + l.em * 0.4 || !letter(t.letters[l.a].u) || t.words(l) == 0 { continue }
+        if t.is_hanging(k) || l.fresh { out.push(Item { k, name: "" }) }
+    }
+    out
+}
+
+/// Whether what begins at line `k` ends the bibliography that is before it.
+fn Text.ends_bibliography(t: Text, y: Layout, k: u64) -> bool {
+    let l = t.lines[k]
+    if l.em < t.body * 1.08 || t.goes_on(k) || !capital(t.letters[l.a].u) && !digit(t.letters[l.a].u) { return false }
+    t.words(l) > 0 && t.stands_out(y, k)
+}
+
+/// The last line of the item that begins at line `k`, before line `next`.
+fn Text.item_end(t: Text, k: u64, next: u64) -> u64 {
+    let j = k
+    while j + 1 < next {
+        let (p, l) = (t.lines[j], t.lines[j + 1])
+        // the top of another column, or a line of the same item
+        let turned = l.base < p.base && t.words(l) > 0
+        if std.f32.abs(l.em / t.lines[k].em - 1.0) > 0.15 || !turned && l.box[1] - p.box[3] > l.em * 0.8 { break }
+        j += 1
+    }
+    j
+}
+
+/// Finds the items of a bibliography, on the page where it begins or on one where it goes on.
+fn Text.bibliography(t: Text, mut y: Layout, mut out: Vec<Target>) {
+    if y.lists { return }
+    let heading = t.bibliography_heading()
+    let from: u64 = if heading is .Some(h) { h + 1 } else { 0 }
+    let titled = heading is .Some(_)
+    for style in [Style.Bracket, .Number, .Authors] {
+        let all = if style is .Authors { t.unlabelled_items(from) } else { t.labelled_items(from, style) }
+        if all.len() == 0 { continue }
+        let until = all[0].k + 1
+        while until < t.lines.len() && !t.ends_bibliography(y, until) { until += 1 }
+        all.retain { i => i.k < until }
+        let found: Vec<Target> = []
+        let dated: u64 = 0
+        for i in 0..all.len() {
+            let k = all[i].k
+            let end = t.item_end(k, if i + 1 < all.len() { all[i + 1].k } else { until })
+            let s = t.stream(t.lines[k].a, t.lines[end].b)
+            let when = s.cited_year()
+            let box = t.box_of(k, end)
+            let g = Target { kind: .Citation, name: all[i].name.clone(), a: t.lines[k].a, b: t.lines[end].b, head: t.lines[k].box, box }
+            if when is .Some(_) { dated += 1 }
+            if style is .Authors {
+                g.name = when ?? continue
+                let (first, others) = s.authors()
+                g.first = first
+                g.others = others
+            }
+            found.push(g)
+        }
+        // how much of it has to look like a bibliography depends on what else says that it is one
+        let enough = match style {
+            .Bracket => titled || dated * 2 >= all.len() && (all.len() > 1 || t.goes_on_from_before(all[0].k))
+            .Number => all.len() > 1 && dated * 2 >= all.len() && (titled || all.len() > 2)
+            .Authors => dated * 3 >= all.len() * 2 && (titled || all.len() > 3 && t.hangs(all))
+        }
+        if !enough { continue }
+        for g in move found {
+            for k in t.line_of(g.a)..t.line_of(g.b - 1) + 1 { y.cited[k] = true }
+            out.push(move g)
+        }
+        return
+    }
+}
+
+/// Whether line `k` begins further out than the one before or after it.
+fn Text.is_hanging(t: Text, k: u64) -> bool {
+    let l = t.lines[k]
+    k > 0 && t.lines[k - 1].box[0] > l.box[0] + l.em * 0.4 && t.lines[k - 1].box[1] < l.box[1] || k + 1 < t.lines.len() && t.follows(k, k + 1) && t.lines[k + 1].box[0] > l.box[0] + l.em * 0.4
+}
+
+/// Whether line `k` is an item alone at the top of a page: nothing begins before it, and it stands further out than what is
+/// around it.
+fn Text.goes_on_from_before(t: Text, k: u64) -> bool {
+    let title = t.running_title()
+    for j in 0..k { if t.lines[j].fresh && t.lines[j].box[3] > title { return false } }
+    t.is_hanging(k)
+}
+
+/// Whether most items go on further in than they begin, as in no other text.
+fn Text.hangs(t: Text, all: [Item]) -> bool {
+    let long: u64 = 0
+    let n: u64 = 0
+    for i in all {
+        if i.k + 1 >= t.lines.len() || !t.follows(i.k, i.k + 1) { continue }
+        long += 1
+        if t.lines[i.k + 1].box[0] > t.lines[i.k].box[0] + t.lines[i.k].em * 0.4 { n += 1 }
+    }
+    long > 2 && n * 3 >= long * 2
+}
+
+priv fn Text.told(t: Text) -> str {
+    let out = ""
+    for g in t.targets() { out.push("${g.name}|") }
+    out
+}
+
+const PROSE: str = "some words of a text that goes on and on here."
+
+test "target: a caption, and not a sentence that begins like one" {
+    let t = said([(PROSE, 0.0, 100.0), ("Figure 3: What it shows", 0.0, 200.0), ("and more of it.", 0.0, 212.0), (PROSE, 0.0, 250.0), ("Figure 4 shows more.", 0.0, 280.0)])
+    let all = t.targets()
+    assert all.len() == 1 && all[0].name == "3" && all[0].kind is .Figure
+    // the figure is between the text and its caption
+    assert all[0].box == [0.0, 110.0, 230.0, 222.0]
+}
+
+test "target: the number of an equation at the side, not one in the text" {
+    let long = "words of the text that end with (2.1) and by (2.2)"
+    let t = said([(long.clone(), 0.0, 100.0), (long.clone(), 0.0, 112.0), ("a = b + c", 80.0, 140.0), ("(2.3)", 225.0, 140.0), (long, 0.0, 170.0)])
+    let all = t.targets()
+    assert all.len() == 1 && all[0].name == "2.3" && all[0].kind is .Equation
+    assert all[0].box == [0.0, 138.0, 250.0, 152.0]
+}
+
+test "target: headings, statements, and no items of lists" {
+    let t = said([(PROSE, 0.0, 80.0), ("2.1 The Method", 0.0, 110.0), (PROSE, 0.0, 130.0), (PROSE, 0.0, 142.0), ("Theorem 2.2 (Name). It is so.", 0.0, 170.0), ("Theorem 2.3 says", 0.0, 200.0), ("1. This is an item.", 0.0, 230.0), (PROSE, 0.0, 260.0)])
+    assert t.told() == "2.1|theorem 2.2|"
+    assert t.targets()[0].title == "The Method"
+}
+
+test "target: the items of a bibliography in three styles" {
+    assert said([("References", 0.0, 80.0), ("[1] A. Bee. A title. 1999.", 0.0, 100.0), ("[2] C. Dee, The long title", 0.0, 120.0), ("of a paper, 2001.", 20.0, 132.0), ("[Fee16] F. Fee. More.", 0.0, 152.0)]).told() == "|1|2|Fee16|"
+    assert said([("1. Bee, A.: A title (1999)", 0.0, 100.0), ("2. Dee, C.: Another (2001)", 0.0, 120.0), ("3. Fee, F.: More (2003)", 0.0, 140.0)]).told() == "1|2|3|"
+    let t = said([("References", 0.0, 80.0), ("Ann Bee, Carl Dee, and Al Fee-Gee. A title of the", 0.0, 100.0), ("year 2000. arXiv:1907.0501, 2019b.", 20.0, 112.0), ("Hee, H. (2001). Another title, 1999.", 0.0, 130.0)])
+    let all = t.targets()
+    assert t.told() == "|2019b|2001|"
+    assert std.text.join(all[1].first, " ") == "ann bee" && std.text.join(all[1].others, " ") == "carl dee al fee-gee"
+    assert std.text.join(all[2].first, " ") == "hee"
+}

@@ -1,0 +1,75 @@
+/// What the tests of several modules share: a small document, the keys typed into it, a window with tabs, a text written by hand, and lines of commands.
+namespace reader
+
+/// Two pages of three lines, 12 points each. The sentence at the end of the first goes on in the second.
+priv fn reading() -> Session {
+    let s = Session { view: Viewport { pages: [(200.0, 200.0), (200.0, 200.0)], width: 200.0, height: 200.0, scale: 1.0 } }
+    s.take_text(0, said([("One is here. Two goes", 30.0, 0.0), ("on to the end.", 30.0, 12.0), ("Three be-", 30.0, 24.0)]))
+    s.take_text(1, said([("gins here. Four", 30.0, 0.0), ("is the last.", 30.0, 12.0)]))
+    s
+}
+
+/// A trait, as `blood lint` takes any other method that only tests call for one that was forgotten.
+trait Typist { fn type_keys(mut s: Self, keys: str) -> str }
+impl Typist for Session {
+    fn type_keys(mut s: Session, keys: str) -> str {
+        let map = Keymap {}
+        s.copied = .None
+        for c in keys.chars() { if map.press(c.to_u64().to_u32(), s.selection is .Some(_)) is .Some(command) { s.perform(command) } }
+        s.copied.clone() ?? ""
+    }
+}
+
+/// Some tabs, with the first one seen. An empty path is an empty tab.
+priv fn with_tabs(paths: [str]) -> App {
+    let a = App {}
+    for path in paths { a.put(a.tabs.len(), if path.len > 0 { Tab { path: path.clone(), session: reading() } } else { Tab.blank() }) }
+    a.tabs.try_remove(0)
+    a.at = 0
+    a
+}
+
+/// Presses these keys in the window, letters as they are typed.
+trait Presser { fn types(mut a: Self, keys: str) }
+impl Presser for App {
+    fn types(mut a: App, keys: str) { for c in keys.chars() { a.key(.Char { ch: c.to_u64().to_u32() }, ui.Mods {}) } }
+}
+
+/// A text written by hand: lines of letters of 5 by 10 points, from (x, y).
+priv fn said(all: [(str, f32, f32)]) -> Text {
+    let raw: Vec<Letter> = []
+    let from: Vec<u32> = []
+    for (s, x, y) in all {
+        let at = x
+        for c in s.chars() {
+            raw.push(Letter { u: c.to_u64().to_u32(), box: [at, y, at + 5.0, y + 10.0] })
+            from.push(from.len().to_u32())
+            at += 5.0
+        }
+        raw.push(Letter { u: 10, box: [at, y, at, y + 10.0] })
+        from.push(from.len().to_u32())
+    }
+    Text.of(raw, from)
+}
+
+/// One that comes with the application, in its light or its dark part.
+priv fn theme_named(name: str, dark: bool) -> Theme { (Themes {}).worn(name, dark) }
+
+/// The words of a line as a shell gives them, for examples: parts in quotes stay together, and `>` and what follows is not ours.
+priv fn shell_words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = line.split("'")
+    for i in 0..parts.len() {
+        if i % 2 == 1 { out.push(parts[i].clone()) } else { for w in std.text.split_whitespace(parts[i]) { out.push(w.clone()) } }
+    }
+    if out.find_index({ (w: str) -> bool => w == ">" }) is .Some(end) { out.truncate(end) }
+    out
+}
+
+priv fn refusal(line: str) -> str { match try asked_by(shell_words(line)) { .Ok(_) => "", .Err(refused) => refused.why.clone() } }
+
+/// Why an example is not understood, or an empty text.
+priv fn wrong_example(line: str) -> str {
+    let why = refusal(line.replace("hyssop ", ""))
+    if line.starts_with("hyssop ") && why.len() > 0 { "$line: $why; " } else { "" }
+}

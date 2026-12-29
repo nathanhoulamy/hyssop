@@ -1,0 +1,615 @@
+/// The themes to choose from: those that come with the application, and the reader's own, one in a file. What a file says:
+///     paper = #191724
+///     text = #e0def4
+///     accent = #c4a7e7
+/// and, if it wants, any of the other colours of a `Theme`. A colour that is laid on a page says how thick: `selection = #c4a7e7 30%`.
+/// Under the headings `[light]` and `[dark]` it says what holds for one appearance, and above them what holds for both.
+namespace reader
+
+/// Bytes of a file. The longest of ours has some 500.
+const MOST_THEME_FILE: u64 = 8192
+/// Files in the folder that are looked at.
+const MOST_THEMES: u64 = 200
+/// What the text of a theme needs on its paper, as WCAG 2 asks for.
+const LEAST_CONTRAST: f64 = 4.5
+/// The system tells when a file in the folder changes, so that one that is being written shows what it does. A disk of another machine
+/// may tell nothing: the folder is looked at so often in any case.
+const THEMES_LOOKED_AT_NS: u64 = 10_000_000_000
+
+/// Everything that is wrong with a theme, the worst first. A line of 0 is none.
+struct WrongTheme { faults: Vec<WrongLine> }
+
+fn WrongLine.told(w: WrongLine) -> str { if w.number > 0 { "line ${w.number}: ${w.why}" } else { w.why.clone() } }
+fn all_told(faults: Vec<WrongLine>) -> str { std.text.join([f.told() for f in faults], "; ") }
+
+struct Themes {
+    /// By name, with whether it is for the dark appearance. One with both parts is there twice.
+    all: Vec<(str, bool, Theme)> = bundled_themes()
+    /// What is wrong with a file, by its name.
+    wrong: Vec<(str, Vec<WrongLine>)> = []
+    /// What the folder was like when it was read, and when it was last looked at.
+    seen: str = ""
+    looked: u64 = 0
+}
+
+/// The colour that a file calls so, or none.
+priv fn Theme.colour_named(mut t: Theme, name: str, rgb: u32) -> bool {
+    match name {
+        "surround" => t.surround = rgb
+        "bar" => t.bar = rgb
+        "bar-text" => t.bar_text = rgb
+        "raised" => t.raised = rgb
+        "bar-dim" => t.bar_dim = rgb
+        "chosen" => t.chosen = rgb
+        "chosen-text" => t.chosen_text = rgb
+        "hint" => t.hint = rgb
+        "hint-text" => t.hint_text = rgb
+        _ => { return false }
+    }
+    true
+}
+
+priv fn Theme.tint_named(mut t: Theme, name: str, rgb: u32, alpha: Option<f32>) -> bool {
+    match name {
+        "selection" => t.selection = Tint { rgb, alpha: alpha ?? t.selection.alpha }
+        "cursor" => t.cursor = Tint { rgb, alpha: alpha ?? t.cursor.alpha }
+        "found" => t.found = Tint { rgb, alpha: alpha ?? t.found.alpha }
+        "found-here" => t.found_here = Tint { rgb, alpha: alpha ?? t.found_here.alpha }
+        _ => { return false }
+    }
+    true
+}
+
+/// `#rrggbb`, or without the `#`.
+fn rgb_of(said: str) -> Option<u32> {
+    let digits = if said.starts_with("#") { said[1..] } else { said[0..] }
+    if digits.len() != 6 { return .None }
+    let out: u32 = 0
+    for i in 0..6 {
+        let c = digits.byte(i)
+        let v = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        out = out << 4 | v.to_u32()
+    }
+    .Some(out)
+}
+
+/// `30%` as a part of 1.
+priv fn percent_of(said: str) -> Option<f32> {
+    if !said.ends_with("%") { return .None }
+    let v = std.num.parse_u64(said[0..said.len() - 1]) ?? return .None
+    if v <= 100 { .Some(v.to_f32() / 100.0) } else { .None }
+}
+
+struct Said { line: u64, name: str, rgb: u32, alpha: Option<f32> }
+
+/// What a line of a file says that is no heading.
+priv fn said_in(plain: str, line: u64) -> Said fails { BadLine } {
+    let at = plain.find("=") ?? fail BadLine { why: "missing `=`, as in `name = #rrggbb`" }
+    let words = std.text.split_whitespace(plain[at + 1..])
+    let rgb = rgb_of(if words.len() > 0 { words[0] } else { "" }) ?? fail BadLine { why: "invalid color. Write it like #1d2021" }
+    let alpha: Option<f32> = .None
+    if words.len() > 1 && !words[1].starts_with("#") {
+        alpha = .Some(percent_of(words[1]) ?? fail BadLine { why: "invalid opacity. Write it like 30%" })
+    }
+    Said { line, name: plain[0..at].trim().clone(), rgb, alpha }
+}
+
+/// The headings of a file, for the light appearance and for the dark.
+const HEADINGS: [str; 2] = ["[light]", "[dark]"]
+
+/// What stands under a heading, or without one, above the first.
+struct Part {
+    heading: str = ""
+    line: u64 = 0
+    empty: bool = true
+    /// With what stands above the first heading, which comes first, as the later line counts.
+    said: Vec<Said> = []
+    /// The names that a line is about, though it may be wrong.
+    meant: Vec<str> = []
+}
+
+/// A heading without its spaces and capitals, or none if the line is something else.
+priv fn heading_in(plain: str) -> Option<str> {
+    if !plain.starts_with("[") { return .None }
+    .Some(std.text.ascii_lower_str(std.text.join(std.text.split_whitespace(plain[0..plain.find("#") ?? plain.len()]), "")))
+}
+
+/// Why a heading is none of ours. Day and night are words that people think of too.
+priv fn unknown_heading(said: str) -> str {
+    let guess = match nearest(said, ["[light]", "[day]", "[dark]", "[night]"]) {
+        .Some(word) => ". Did you mean `${if word == "[light]" || word == "[day]" { HEADINGS[0] } else { HEADINGS[1] }}`?"
+        .None => ". Use `${HEADINGS[0]}` or `${HEADINGS[1]}`"
+    }
+    "unknown heading `$said`$guess"
+}
+
+/// The parts of a file, the one above the headings first, and what is wrong with its lines: the names that are not known, and the rest.
+priv fn parts_of(file: str) -> (Vec<Part>, Vec<WrongLine>, Vec<WrongLine>) {
+    let parts: Vec<Part> = [Part {}]
+    let (unknown, others): (Vec<WrongLine>, Vec<WrongLine>) = ([], [])
+    let names = [name.clone() for (name, _) in COLOURS]
+    let (at, number): (u64, u64) = (0, 0)
+    for line in file.split("\n") {
+        number += 1
+        let plain = line.trim()
+        if plain.len() == 0 || plain.starts_with("#") { continue }
+        if heading_in(plain) is .Some(heading) {
+            if parts.find_index({ (p: Part) -> bool => p.heading == heading }) is .Some(before) {
+                others.push(WrongLine { number, why: "duplicate heading `$heading`, first used in line ${parts[before].line}" })
+                at = before
+                continue
+            }
+            if !is_among(heading, HEADINGS) { unknown.push(WrongLine { number, why: unknown_heading(heading) }) }
+            at = parts.len()
+            parts.push(Part { heading, line: number, said: parts[0].said.clone(), meant: parts[0].meant.clone() })
+            continue
+        }
+        parts[at].empty = false
+        try {
+            let one = said_in(plain, number)?
+            if names.contains(one.name) { parts[at].said.push(one) } else { unknown.push(WrongLine { number, why: "unknown color `${one.name}`${if nearest(one.name, names) is .Some(word) { ". Did you mean `$word`?" } else { "" }}" }) }
+        } catch { BadLine { why } => others.push(WrongLine { number, why }) }
+        if colour_meant(plain) is .Some(name) { parts[at].meant.push(name) }
+    }
+    (parts, unknown, others)
+}
+
+/// The theme that a part describes. What it lacks is told in `faults`.
+priv fn Part.theme(p: Part, mut faults: Vec<WrongLine>) -> Theme {
+    let place = if p.heading.len() > 0 { " in `${p.heading}`" } else { "" }
+    let three: [Option<u32>; 3] = [.None, .None, .None]
+    for one in p.said { for i in 0..3 { if one.name == BASE_COLOURS[i] { three[i] = .Some(one.rgb) } } }
+    for name in BASE_COLOURS { if !p.meant.contains(name) { faults.push(WrongLine { number: 0, why: "missing color `$name`$place" }) } }
+    let t = Theme.of(three[0] ?? 0, three[1] ?? 0, three[2] ?? 0)
+    for one in p.said { let _ = t.colour_named(one.name, one.rgb) || t.tint_named(one.name, one.rgb, one.alpha) }
+    if three[0] is .Some(_) && three[1] is .Some(_) && contrast(t.page, t.text) < LEAST_CONTRAST {
+        faults.push(WrongLine { number: 0, why: "`text` is too faint$place: its contrast to `paper` is ${one_decimal(contrast(t.page, t.text))}, but must be at least $LEAST_CONTRAST" })
+    }
+    t
+}
+
+/// The themes that a file describes, each with whether it is for the dark appearance: one for each heading, or without headings
+/// a single one, for which the paper decides.
+fn themes_from(file: str) -> Vec<(bool, Theme)> fails { WrongTheme } {
+    let (parts, faults, others) = parts_of(file)
+    let out: Vec<(bool, Theme)> = []
+    for p in parts {
+        if parts.len() == 1 {
+            let t = p.theme(mut others)
+            out.push((t.look().is_dark(), t))
+        } else if is_among(p.heading, HEADINGS) {
+            if p.empty { others.push(WrongLine { number: p.line, why: "no colors under `${p.heading}`" }) } else { out.push((p.heading == HEADINGS[1], p.theme(mut others))) }
+        }
+    }
+    for one in others { faults.push(one.clone()) }
+    if faults.len() > 0 { fail WrongTheme { faults } }
+    out
+}
+
+const BASE_COLOURS: [str; 3] = ["paper", "text", "accent"]
+
+/// Every colour that a file can give, in the words for people. The three first ones are needed.
+const COLOURS: [(str, str); 16] = [
+    ("paper", "The paper of a page")
+    ("text", "The text of a page")
+    ("accent", "The selection and the cursor")
+    ("surround", "Behind the pages and the tabs")
+    ("bar", "The bar for commands, searches and messages")
+    ("bar-text", "The text in that bar")
+    ("bar-dim", "Less important text in that bar and in lists")
+    ("raised", "Lists, notes and buttons")
+    ("chosen", "The selected row of a list")
+    ("chosen-text", "The text in that row")
+    ("hint", "The background of the letters that `f` shows on links")
+    ("hint-text", "Those letters")
+    ("selection", "On the page: the selection")
+    ("cursor", "On the page: the cursor")
+    ("found", "On the page: search matches")
+    ("found-here", "On the page: the current match")
+]
+
+fn one_decimal(v: f64) -> str {
+    let tenths = (v * 10.0 + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// The colour that a line is about, also if it is written wrongly there or the line lacks its `=`.
+priv fn colour_meant(line: str) -> Option<str> {
+    let words = std.text.split_whitespace(line.replace("=", " "))
+    if words.len() == 0 { return .None }
+    nearest(words[0], [name.clone() for (name, _) in COLOURS])
+}
+
+/// The themes that come with the application, by their names, each written like a file of the reader's own. The names after the
+/// colours are those of the palettes.
+const BUNDLED: [(str, str); 16] = [
+    ("Ayu", """
+# https://github.com/ayu-theme/ayu-colors
+[light]
+paper = #fcfcfc
+text = #5c6166
+accent = #f29718
+# the accent looks like what is found, so this is the selection of the palette, as strong as it looks there, where 15% and 25% are mixed in another way
+selection = #035bd6 25%
+
+[dark]
+paper = #10141c
+text = #bfbdb6
+accent = #e6b450
+selection = #3388ff 9%
+""")
+    ("Catppuccin", """
+# https://catppuccin.com
+[light] # Latte
+paper = #eff1f5
+text = #4c4f69
+accent = #8839ef
+
+[dark] # Mocha
+paper = #1e1e2e
+text = #cdd6f4
+accent = #cba6f7
+""")
+    ("Dracula", """
+# https://draculatheme.com/spec
+[light] # Alucard
+paper = #fffbeb
+text = #1f1f1f
+accent = #644ac9
+
+[dark]
+paper = #282a36
+text = #f8f8f2
+accent = #bd93f9
+""")
+    ("Everforest", """
+# https://github.com/sainnhe/everforest
+[light]
+paper = #fdf6e3
+text = #4f585e # bg4 of the dark one, as its own text cannot be read under a highlight
+accent = #8da101
+
+[dark]
+paper = #2d353b
+text = #d3c6aa
+accent = #a7c080
+""")
+    ("Flexoki", """
+# https://stephango.com/flexoki
+[light]
+paper = #fffcf0
+text = #100f0f
+accent = #205ea6
+surround = #f2f0e5 # base-50
+bar = #e6e4d9 # base-100
+bar-text = #403e3c # base-800
+raised = #fffcf0 # paper
+bar-dim = #575653 # base-700
+chosen = #dad8ce # base-150
+chosen-text = #100f0f # black
+selection = #4385be 35% # blue-400
+cursor = #205ea6 45% # blue-600
+found = #d0a215 40% # yellow-400
+found-here = #da702c 55% # orange-400
+hint = #d0a215 # yellow-400
+hint-text = #100f0f # black
+
+[dark]
+paper = #100f0f
+text = #cecdc3
+accent = #4385be
+""")
+    ("GitHub", """
+# https://github.com/primer/primitives
+[light]
+paper = #ffffff
+text = #1f2328
+accent = #0969da
+
+[dark]
+paper = #0d1117
+text = #f0f6fc
+accent = #4493f8
+""")
+    ("Gruvbox", """
+# https://github.com/morhetz/gruvbox
+[light]
+paper = #fbf1c7
+text = #3c3836
+accent = #076678
+
+[dark]
+paper = #282828
+text = #ebdbb2
+accent = #83a598
+surround = #1d2021 # bg0_h
+bar = #3c3836 # bg1
+bar-text = #d5c4a1 # fg2
+raised = #3c3836 # bg1
+bar-dim = #a89984 # fg4
+chosen = #504945 # bg2
+chosen-text = #fbf1c7 # fg0
+selection = #a89984 15% # fg4
+cursor = #83a598 28% # bright blue
+found = #fabd2f 12% # bright yellow
+found-here = #fe8019 25% # bright orange
+hint = #fabd2f # bright yellow
+hint-text = #282828 # bg0
+""")
+    ("Kanagawa", """
+# https://github.com/rebelot/kanagawa.nvim
+[light] # Lotus
+paper = #f2ecbc
+text = #545464
+accent = #4d699b
+
+[dark] # Wave
+paper = #1f1f28
+text = #dcd7ba
+accent = #7e9cd8
+""")
+    ("Monokai", """
+# By Wimer Hazenberg, https://monokai.com, with the colours of https://github.com/microsoft/vscode
+[dark]
+paper = #272822
+text = #f8f8f2
+accent = #66d9ef
+""")
+    ("Night Owl", """
+# https://github.com/sdras/night-owl-vscode-theme
+[light] # Light Owl
+paper = #fbfbfb
+text = #403f53
+accent = #4876d6
+
+[dark]
+paper = #011627
+text = #d6deeb
+accent = #82aaff
+""")
+    ("Nord", """
+# https://www.nordtheme.com
+[dark]
+paper = #2e3440
+text = #d8dee9
+accent = #88c0d0
+""")
+    ("One", """
+# https://github.com/atom/atom, one-light-syntax and one-dark-syntax
+[light]
+paper = #fafafa
+text = #383a42
+accent = #526fff
+
+[dark]
+paper = #282c34
+text = #abb2bf
+accent = #528bff
+""")
+    ("Ros\u{e9} Pine", """
+# https://rosepinetheme.com
+[light] # Dawn
+paper = #faf4ed
+text = #575279
+accent = #286983
+
+[dark]
+paper = #191724
+text = #e0def4
+accent = #c4a7e7
+""")
+    ("Sepia", """
+# Our own: the warm paper of applications for reading, and its counterpart for the night
+[light]
+paper = #f6ecd9
+text = #4a3726
+accent = #a8582a
+
+[dark]
+paper = #211a14
+text = #e3d5bd
+accent = #d0785a
+""")
+    ("Solarized", """
+# https://ethanschoonover.com/solarized
+[light]
+paper = #fdf6e3
+text = #073642
+accent = #268bd2
+
+[dark]
+paper = #002b36
+text = #93a1a1
+accent = #268bd2
+""")
+    ("Tokyo Night", """
+# https://github.com/folke/tokyonight.nvim
+[light] # Day
+paper = #e1e2e7
+text = #394b70 # blue7 of Night, as the text of Day cannot be read under a highlight
+accent = #2e7de9
+
+[dark]
+paper = #1a1b26
+text = #c0caf5
+accent = #7aa2f7
+""")
+]
+
+fn bundled_themes() -> Vec<(str, bool, Theme)> {
+    let out: Vec<(str, bool, Theme)> = []
+    for (name, file) in BUNDLED { for (dark, t) in (try themes_from(file)).ok() ?? [] { out.push((name.clone(), dark, t)) } }
+    out
+}
+
+/// The theme of a name, for the dark appearance or for the light. If it has only the other one, it is that.
+fn Themes.named(t: Themes, name: str, dark: bool) -> Option<Theme> {
+    let other: Option<Theme> = .None
+    for (known, for_dark, theme) in t.all {
+        if known != name { continue }
+        if for_dark == dark { return .Some(theme) }
+        other = .Some(theme)
+    }
+    other
+}
+
+fn Themes.has(t: Themes, name: str) -> bool { t.named(name, true) is .Some(_) }
+
+/// The colours of the window, by the name of the theme that is chosen. An empty name is none.
+fn Themes.worn(t: Themes, name: str, dark: bool) -> Theme { t.named(name, dark) ?? if dark { PLAIN_DARK } else { PLAIN_LIGHT } }
+
+/// Why the theme of this name cannot be worn, if so.
+fn Themes.complaint(t: Themes, name: str) -> Option<str> {
+    if name.len() == 0 || t.has(name) { return .None }
+    for (file, why) in t.wrong { if file == name { return .Some("Theme $name: ${why[0].told()}${if why.len() > 1 { " (and ${why.len() - 1} more)" } else { "" }}") } }
+    .Some("Theme not found: $name. Choose another in Settings (\u{2318},)")
+}
+
+/// For the settings: a line for each theme, `d` or `l` for dark or light and then its name, in the order of the names. One with both
+/// parts has two.
+fn Themes.listed(t: Themes) -> str {
+    let lines = [if dark { "d$name" } else { "l$name" } for (name, dark, _) in t.all]
+    lines.sort()
+    std.text.join(lines, "\n")
+}
+
+/// Where the reader's own are: beside the file of the keys.
+fn themes_path() -> Option<str> needs { std.sys.Env } { .Some(std.path.join(std.path.parent(keys_path() ?? return .None) ?? return .None, "themes")) }
+
+/// What a new folder has in it.
+const FIRST_THEME: str = """
+# Your own theme for Hyssop. Its name is the name of this file. Choose it in Settings, under Light theme or Dark theme.
+# Changes apply when you save this file.
+
+[light]
+paper = #f4f1ea
+text = #2b2622
+accent = #7a4fd0
+
+[dark]
+paper = #211d1a
+text = #e6dfd3
+accent = #b39ae8
+
+# You can leave out one of the two parts. Colors above the first heading apply to both.
+# Hyssop mixes the other colors from these three. You can also set them yourself, in either part:
+#     surround     behind the pages and the tabs
+#     bar          the bar for commands, searches and messages; also bar-text, bar-dim
+#     raised       lists, notes and buttons
+#     chosen       the selected row of a list; also chosen-text
+#     hint         the letters on links; also hint-text
+# These lie on top of the page and can have an opacity:
+#     selection = #7a4fd0 30%
+#     cursor, found, found-here
+# To find mistakes in this file, run: hyssop check
+"""
+
+/// The folder, made with a first theme if there is none.
+fn themes_folder() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let path = themes_path() ?? fail NotFound {}
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.Fs.write(std.path.join(path, "My Theme"), std.bytes.of_str(FIRST_THEME))?
+    }
+    path
+}
+
+/// The files in the folder, and how each one is now.
+fn themes_in(folder: str) -> (Vec<str>, str) needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let seen = ""
+    for entry in (try std.sys.Fs.list(folder)).ok() ?? [] {
+        if entry.name.starts_with(".") || names.len() == MOST_THEMES { continue }
+        let state = state_of(std.path.join(folder, entry.name))
+        if state.len() == 0 { continue }
+        names.push(entry.name.clone())
+        seen = "$seen${entry.name} $state\n"
+    }
+    (names, seen)
+}
+
+priv fn read_themes(path: str) -> Vec<(bool, Theme)> needs { std.sys.Fs } fails { WrongTheme } {
+    let file = try { std.sys.Fs.read_regular_bounded(path, MOST_THEME_FILE)?.to_str()? } catch { _ => fail WrongTheme { faults: [WrongLine { number: 0, why: "could not be read. A theme must be a text file of up to ${MOST_THEME_FILE / 1024} KB" }] } }
+    themes_from(file)?
+}
+
+/// Reads the folder again if anything in it has changed, for which it is looked at now if the system has `told` of something. True if so. One of the reader's own comes before ours of that name.
+fn Themes.refresh(mut t: Themes, now: u64, told: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !told && t.looked > 0 && now - t.looked < THEMES_LOOKED_AT_NS { return false }
+    let first = t.looked == 0
+    t.looked = now
+    let folder = themes_path() ?? return first
+    let (names, seen) = themes_in(folder)
+    if seen == t.seen { return first }
+    t.seen = seen
+    t.all = bundled_themes()
+    t.wrong = []
+    for name in names {
+        t.all.retain { (one: (str, bool, Theme)) -> bool => one.0 != name }
+        match try read_themes(std.path.join(folder, name)) {
+            .Ok(parts) => for (dark, theme) in parts { t.all.push((name.clone(), dark, theme)) }
+            .Err(wrong) => t.wrong.push((name.clone(), wrong.faults.clone()))
+        }
+    }
+    true
+}
+
+/// What a file without headings says.
+priv fn theme_from(file: str) -> Theme fails { WrongTheme } { themes_from(file)?[0].1 }
+
+priv fn why_not(file: str) -> str { match try themes_from(file) { .Ok(_) => "", .Err(wrong) => all_told(wrong.faults) } }
+
+test "themes: a file says three colours or more, and what is wrong with it is told" {
+    for (name, file) in BUNDLED { assert name.len() > 0 && why_not(file) == "" }
+    let base = "paper = #FFFFFF\ntext=000000  # black\n\n# mine\naccent = #0000ff"
+    assert theme_from(base)? == Theme.of(0xffffff, 0x000000, 0x0000ff)
+    let t = theme_from("$base\nselection = #ff0000 20%\nbar = #eeeeee\r\ncursor = #00ff00 # as thick as before")?
+    assert t.selection == Tint { rgb: 0xff0000, alpha: 0.2 } && t.bar == 0xeeeeee && t.cursor.rgb == 0x00ff00
+    for (name, _) in COLOURS { assert name == "paper" || name == "text" || name == "accent" || t.colour_named(name, 0) || t.tint_named(name, 0, .None) }
+    assert why_not("paper = #ffffff\ntext = #000000") == "missing color `accent`"
+    let rest = "text = #000000\naccent = #0000ff"
+    assert why_not("\npaper #ffffff\n$rest") == "line 2: missing `=`, as in `name = #rrggbb`"
+    assert why_not("paper = #ffffff\ntext = #cccccc\nbar = x\nacent = #0000ff") == "line 4: unknown color `acent`. Did you mean `accent`?; line 3: invalid color. Write it like #1d2021; `text` is too faint: its contrast to `paper` is 1.6, but must be at least 4.5"
+    assert why_not("$base\nfound = #ffffff 200%").starts_with("line 6: invalid opacity")
+}
+
+test "themes: a file has a part for the light, one for the dark, or both, and what stands above holds for both" {
+    let (day, night) = ("paper = #ffffff\ntext = #000000", "paper = #000000\ntext = #ffffff")
+    let (light, dark) = (Theme.of(0xffffff, 0x000000, 0x0000ff), Theme.of(0x000000, 0xffffff, 0xff0000))
+    assert themes_from("$day\naccent = #0000ff")? == [(false, light.clone())] && themes_from("$night\naccent = #ff0000")? == [(true, dark.clone())]
+    // what a part says comes before what stands above, and the spaces and capitals of a heading do not matter
+    assert themes_from("accent = #0000ff\n\n [ Light ]  # by day\n$day\n[DARK]\r\n$night\naccent = #ff0000")? == [(false, light), (true, dark.clone())]
+    assert themes_from("$night\naccent = #ff0000\n[dark]\nbar = #111111")? == [(true, Theme { bar: 0x111111, ..dark.clone() })]
+    // the heading decides what a part is for, and not its paper
+    assert themes_from("[light]\n$night\naccent = #ff0000")? == [(false, dark)]
+    assert [part.0 for part in themes_from(FIRST_THEME)?] == [false, true]
+}
+
+test "themes: what is wrong with a part is told by its line, or by its heading" {
+    let day = "paper = #ffffff\ntext = #000000\naccent = #0000ff"
+    assert why_not("[light]\n$day\n[drak]\npaper = #000000") == "line 5: unknown heading `[drak]`. Did you mean `[dark]`?"
+    assert why_not("[Night]\n$day").ends_with("Did you mean `[dark]`?") && why_not("[sepia]\n$day").ends_with("`[sepia]`. Use `[light]` or `[dark]`")
+    assert why_not("[light] paper = #ffffff\n$day").starts_with("line 1: unknown heading")
+    assert why_not("[light]\n$day\n[ LIGHT ]\nbar = #eeeeee") == "line 5: duplicate heading `[light]`, first used in line 1"
+    assert why_not("$day\n[light]\n# nothing yet\n[dark]\nbar = #eeeeee") == "line 4: no colors under `[light]`"
+    assert why_not("[light]\n[dark]") == "line 1: no colors under `[light]`; line 2: no colors under `[dark]`"
+    assert why_not("[light]\n$day\n[dark]\npaper = #000000\ntext = #333333") == "missing color `accent` in `[dark]`; `text` is too faint in `[dark]`: its contrast to `paper` is 1.7, but must be at least 4.5"
+}
+
+test "themes: the reader's own are found, come before ours, and are read again when they change" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/mine")])?) } {
+        let t = Themes {}
+        assert t.refresh(1, false) && !t.refresh(2, false) && !t.refresh(THEMES_LOOKED_AT_NS * 2, false)
+        assert t.complaint("My Theme") is .Some(_) && t.complaint("") is .None
+        assert themes_folder()? == "/mine/hyssop/themes"
+        std.sys.Fs.write("/mine/hyssop/themes/Nord", std.bytes.of_str("paper = #000000\ntext = #ffffff\naccent = #ff0000"))?
+        std.sys.Fs.write("/mine/hyssop/themes/Bad", std.bytes.of_str("paper"))?
+        assert t.refresh(THEMES_LOOKED_AT_NS * 2 + 1, true)
+        assert t.worn("Nord", true).page == 0 && t.worn("My Theme", false).page == 0xf4f1ea
+        assert t.complaint("Bad") == .Some("Theme Bad: line 1: missing `=`, as in `name = #rrggbb` (and 2 more)") && t.worn("Bad", true) == PLAIN_DARK
+        // the first theme has two parts, and one that has only the other part is worn as it is
+        assert t.worn("My Theme", true).page == 0x211d1a && t.worn("Nord", false).page == 0
+        let lines = t.listed().split("\n")
+        assert lines.contains("lMy Theme") && lines.contains("dMy Theme") && lines.contains("dNord") && !lines.contains("lNord") && t.all.len() == bundled_themes().len() + 2
+    }
+}

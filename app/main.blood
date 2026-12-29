@@ -1,0 +1,151 @@
+namespace reader
+
+fn shown(b: [f32; 4]) -> str { "${b[0]} ${b[1]} ${b[2]} ${b[3]}" }
+
+/// Prints what each page refers to and what was found for it, and the tables of contents, for `tools/check_references.py`:
+/// `--references FILE`. The engine runs apart as always, so its links go through the same checks.
+fn references(path: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let c = start_engine(std.sys.Process.self_path()?, path)?
+    defer std.sys.IoChild.abort(move c)
+    let pages = exchange(mut c, Ask { what: reader.engine.PAGES }, [])?.a
+    let r = References.of(pages)
+    let mentions: Vec<Vec<Mention>> = []
+    let texts: Vec<Text> = []
+    let each: Vec<Vec<Target>> = []
+    let spent: u64 = 0
+    for page in 0..pages {
+        let t = text_of(exchange(mut c, Ask { what: reader.engine.TEXT, page }, [])?, false)
+        let start = std.perf.now_ns()
+        let targets = t.targets()
+        let found = t.mentions(labels_of_targets(targets))
+        each.push(targets.clone())
+        r.take(page, move targets, found)
+        spent += std.perf.now_ns() - start
+        mentions.push(found)
+        texts.push(t)
+    }
+    let o = std.bytes.Bytes.new()
+    for g in r.targets { o.push_str("T\t${g.kind}\t${g.name}\t${g.page}\t${shown(g.head)}\t${shown(g.box)}\t${g.title}\n") }
+    let (asked, other, sample): (u64, u64, u64) = (0, 0, 0)
+    let resolved: u64 = 0
+    let (linked, points, moved): (u64, u64, u64) = (0, 0, 0)
+    let total: u64 = 0
+    for all in mentions { total += all.len() }
+    let step = total / 60 + 1
+    for page in 0..pages {
+        let links = links_of(exchange(mut c, Ask { what: reader.engine.LINKS, page }, [])?, pages)
+        for l in links { o.push_str("L\t$page\t${shown(l.box)}\t${if l.to is .Place { at } { "${at.page} ${at.x} ${at.y}" } else if l.to is .Web { address } { address.clone() } else { "refused" }}\n") }
+        for m in mentions[page] {
+            let t = texts[page]
+            let to = r.resolve(m, page, .None)
+            resolved += 1
+            // sixty are resolved again as the window does it, asking for one page at a time
+            if resolved % step == 0 {
+                let few = References.of(pages)
+                while few.next_page(m, page, .None) is .Some(n) {
+                    few.take(n, each[n].clone(), mentions[n])
+                    asked += 1
+                }
+                sample += 1
+                let again = few.resolve(m, page, .None)
+                if again is .Some(g) && !(to is .Some(h) && g.page == h.page && g.a == h.a) || again is .None && to is .Some(_) { other += 1 }
+            }
+            let link = t.link_under(m, links)
+            if link is .Some(_) { if r.resolve(m, page, link) is .Some(g) {
+                linked += 1
+                if g.b == 0 { points += 1 } else if !(to is .Some(h) && g.page == h.page && g.a == h.a) { moved += 1 }
+            } }
+            let said = t.stream(m.a, m.b)
+            o.push_str("M\t${m.kind}\t${std.text.join(m.authors, "+")} ${m.name}\t$page\t${std.text.join([shown(t.box_around(part)) for part in t.select_range(m.a, m.b - 1, false)], ";")}\t${said.part(0, said.len())}\t${if link is .Some(at) { "${at.page} ${at.x} ${at.y}" } else { "-" }}\t${if to is .Some(g) { "${g.page} ${shown(g.head)} ${shown(g.box)}" } else { "-" }}\n")
+        }
+    }
+    for c in chapters_of(exchange(mut c, Ask { what: reader.engine.CHAPTERS }, [])?, pages) { o.push_str("F\t${c.level}\t${c.title}\t${if c.to is .Place { at } { "${at.page} ${at.y}" } else { "-" }}\n") }
+    for c in r.contents() { o.push_str("C\t${c.level}\t${c.title}\t${if c.to is .Place { at } { "${at.page} ${at.y}" } else { "-" }}\n") }
+    std.sys.Stdio.write_out(o.view_of())?
+    std.sys.Stdio.eprintln("$pages pages, ${spent / 1000 / std.num.max(pages, 1)} us each to find targets and mentions, $resolved mentions resolved, ${asked / std.num.max(sample, 1)} pages asked for each with $other of $sample different, $linked with a link of which $moved to another target and $points to none that is known, ${labels_of(exchange(mut c, Ask { what: reader.engine.LABELS }, [])?).len()} pages with a label")
+}
+
+/// Prints the annotations of a page, as they come out of the pipe: `--annotations FILE PAGE`.
+fn print_annotations(path: str, page: u64) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let engine = start_engine(std.sys.Process.self_path()?, path)?
+    let got = exchange(mut engine, Ask { what: reader.engine.ANNOTATIONS, page }, []) ?? Got {}
+    std.sys.IoChild.abort(move engine)
+    if got.lost { return 1 }
+    let all = annotations_of(got) ?? return 1
+    std.sys.Stdio.write_out(std.json.encode(all))?
+    0
+}
+
+/// Saves the changes that come in the standard input, as `Changes` in JSON: `--annotate FILE < CHANGES`, or into a copy with
+/// `--annotate FILE COPY < CHANGES`.
+fn annotate(path: str, copy: Option<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, FileCopier } fails { std.sys.IoError } {
+    let changes = Changes.from_bytes(std.sys.Stdio.read_all_bytes(std.u64.MAX)?.view_of()) ?? return 2
+    let opened = FileStamp.of(path)?
+    let exe = std.sys.Process.self_path()?
+    try { if copy is .Some(to) { let _ = copy_changes(exe, path, opened, changes, to, .New, [])? } else { let _ = save_changes(exe, path, opened, changes)? } } catch { why => {
+        std.sys.Stdio.eprintln("$why")
+        return 1
+    } }
+    0
+}
+
+/// Such as `one.pdf:two.pdf`, or nothing for the start page.
+fn paths_to_check(said: str) -> Vec<str> { [path.clone() for path in said.split(":") if path.len > 0] }
+
+/// Obeys the command line, and says what came of it. Only a document opens a window.
+fn command_line(words: Vec<str>) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.tasks.Tasks, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock, FileCopier, Mac, Probe, Documents, Menus, Printing, Editor, Defaults } {
+    let answer = try {
+        match move asked_by(words)? {
+            .Document { path } => { return open([path], Bench {}) }
+            .Help { text } => Answer { text, json: "" }
+            .Version => Answer { text: "hyssop $VERSION\n", json: "" }
+            .Work { request } => {
+                Defaults.use_store(std.bytes.of_str(defaults_domain(false) ?? DEFAULTS_DOMAIN))
+                let done = obey_request(request)?
+                if request.has("json") { done.text = done.json.clone() }
+                move done
+            }
+        }
+    } catch { Refused { why, status } => {
+        std.sys.Stdio.eprintln("hyssop: $why${if status == MISUSED { "\nFor help: ${help_line(words)}" } else { "" }}")
+        return status
+    } }
+    if answer.text.len() > 0 && !answer.text.ends_with("\n") { answer.text.push("\n") }
+    if (try std.sys.Stdio.write_out(answer.text)) is .Err(_) || !answer.good { FAILED } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, reader.engine.Shell, Mac, Probe, Documents, Menus, Printing, Editor, Defaults, CopySys, SystemCopier } {
+        Documents.leave_link()
+        let a = std.os.args()
+        if a.len() == 2 && a[0] == "--engine" { return reader.engine.main_with(a[1]) }
+        if a.len() == 6 && a[0] == "--on-paper" { return put_on_paper(a.view_of()[1..]) }
+        if a.len() == 2 && a[0] == "--references" {
+            try { references(a[1])? } catch { std.sys.IoError { .. } => { return 1 } }
+            return 0
+        }
+        if a.len() == 3 && a[0] == "--annotations" { return print_annotations(a[1], std.num.parse_u64(a[2]) ?? 0) ?? 1 }
+        if a.len() == 2 && a[0] == "--annotate" { return annotate(a[1], .None) ?? 1 }
+        if a.len() == 3 && a[0] == "--annotate" { return annotate(a[1], .Some(a[2].clone())) ?? 1 }
+        // the default ones, to begin a file from
+        if a.len() == 1 && a[0] == "--print-keys" {
+            try { std.sys.Stdio.write_out(lines_of(default_bindings()))? } catch { std.sys.IoError { .. } => { return 1 } }
+            return 0
+        }
+        // `--bench FILE PICTURE` holds `j` and then turns pages, and says how the frames went
+        if a.len() >= 3 && a[0] == "--bench" { return open(paths_to_check(a[1]), Bench { on: true, seen: true, picture: a[2].clone() }) }
+        // `--mouse FILE PICTURE KEYS GESTURES` uses the mouse, and then the keys as here under
+        if a.len() >= 5 && a[0] == "--mouse" { return open(paths_to_check(a[1]), Bench { on: true, picture: a[2].clone(), keys: letters_of(a[3]), gestures: gestures_of(a[4]) }) }
+        // `--keys FILE PICTURE KEYS` presses keys one by one, as if they were typed
+        if a.len() >= 4 && a[0] == "--keys" { return open(paths_to_check(a[1]), Bench { on: true, picture: a[2].clone(), keys: letters_of(a[3]) }) }
+        // `--flicker FILE PICTURE SCRIPT` changes the size of the pages quickly, and counts the frames without all of a page
+        if a.len() >= 4 && a[0] == "--flicker" { return open(paths_to_check(a[1]), Bench { on: true, picture: a[2].clone(), flicker: Flicker { script: letters_of(a[3]) } }) }
+        // `--scroll FILE PICTURE GESTURES` uses the trackpad and the wheel, and prints where the page is in every frame
+        if a.len() >= 4 && a[0] == "--scroll" { return open(paths_to_check(a[1]), Bench { on: true, picture: a[2].clone(), swipes: Swipes { script: gestures_of(a[3]) } }) }
+        // `--pace FILE PICTURE KEYS [MB]` holds `j`, then types the keys, and says what a picture and a while at rest cost. For the memory
+        // it waits until there is no more than that, but not for long
+        if a.len() >= 4 && a[0] == "--pace" { return open(paths_to_check(a[1]), Bench { on: true, picture: a[2].clone(), keys: letters_of(a[3]), pace: Pace { on: true, enough: if a.len() > 4 { (std.num.parse_u64(a[4]) ?? return 2) * 1_000_000 } else { std.u64.MAX } } }) }
+        if a.len() == 0 && Documents.started_by_system() { return open(first_documents(), Bench {}) }
+        command_line(a)
+    }
+}

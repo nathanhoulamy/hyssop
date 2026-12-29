@@ -1,0 +1,302 @@
+/// The highlights and notes of a page, and the changes to them that are not saved yet. Nothing here knows about files or
+/// processes. Values cross the pipe as JSON, and what comes from there is checked by `sound`.
+namespace reader
+
+/// In points from the top left corner of the page as it is displayed, like the boxes of the letters.
+@derive(Copy, Eq, std.Json)
+struct Area { left: f32, top: f32, right: f32, bottom: f32 }
+
+@derive(Copy, Eq, std.Json)
+struct PagePoint { x: f32, y: f32 }
+
+/// A piece of marked text, which may be slanted.
+@derive(Copy, Eq, std.Json)
+struct Quad { top_left: PagePoint, top_right: PagePoint, bottom_left: PagePoint, bottom_right: PagePoint }
+
+/// From 0 to 1.
+@derive(Copy, Eq, std.Json)
+struct Rgb { red: f32, green: f32, blue: f32 }
+
+@derive(Copy, Eq, std.Json)
+enum AnnotationKind { Highlight, Underline, StrikeOut, Squiggly, Note, FreeText }
+
+/// Whether it marks text, and so has quads.
+fn AnnotationKind.marks_text(k: AnnotationKind) -> bool { k is .Highlight | .Underline | .StrikeOut | .Squiggly }
+
+/// Which annotation of a page it is. It stays the same until the file is saved.
+@derive(Copy, Eq, std.Json)
+enum AnnotationId {
+    /// An object of the file.
+    Saved { number: u32, generation: u32 }
+    /// Written in the list of the page, without an object of its own: its place there.
+    Inline { place: u32 }
+    /// Not in the file yet.
+    New { serial: u32 }
+}
+
+@derive(Eq, std.Json)
+struct Annotation {
+    id: AnnotationId = .New { serial: 0 }
+    kind: AnnotationKind
+    box: Area
+    /// Only for the kinds that mark text, where they decide and `box` follows.
+    quads: Vec<Quad> = []
+    /// None if the file gives no colour: a highlight is then yellow.
+    color: Option<Rgb> = .None
+    contents: str = ""
+    author: str = ""
+    /// Seconds since 1970.
+    created: Option<i64> = .None
+    modified: Option<i64> = .None
+    /// The annotation that this one is an answer to.
+    answers: Option<AnnotationId> = .None
+}
+
+/// One step of the user. The page is counted from 0.
+@derive(Eq, std.Json)
+enum Change {
+    Add { page: u64, annotation: Annotation }
+    /// The annotation with the same identity becomes this one.
+    Replace { page: u64, annotation: Annotation }
+    Delete { page: u64, id: AnnotationId }
+}
+
+/// All that was done since the last save, in order. What a page has is worked out from the file and the steps each time, so
+/// to undo a step is to forget it.
+@std.Json(deny_unknown_fields: true)
+@derive(Eq, std.Json)
+struct Changes {
+    steps: Vec<Change> = []
+    /// How many annotations have been added, to tell them apart.
+    serial: u32 = 0
+}
+
+/// Why a document, or a change, cannot be saved.
+@derive(Copy, Eq, Show)
+enum Refusal {
+    Encrypted
+    /// Its table of objects is wrong: an update that builds on it could not be read by others.
+    Damaged
+    /// Too long for our 32 bit offsets.
+    TooLarge
+    /// The page or the annotation is not in the file.
+    Unknown
+    /// We do not write this: only highlights and notes can be added, and no annotation changes its kind.
+    Unsupported
+    /// What was written did not read back as it should: a mistake of ours, or a file that is stranger than it looks.
+    Unsound
+}
+
+/// Across the pipe a refusal is its place here, from 1, and 0 is none.
+const REFUSALS: [Refusal; 6] = [.Encrypted, .Damaged, .TooLarge, .Unknown, .Unsupported, .Unsound]
+
+fn Refusal.number(r: Refusal) -> u64 {
+    for i in 0..REFUSALS.len() { if REFUSALS[i] == r { return i + 1 } }
+    0
+}
+
+fn Refusal.of(number: u64) -> Option<Refusal> { if number == 0 || number > REFUSALS.len() { .None } else { .Some(REFUSALS[number - 1]) } }
+
+/// What the reader is told about it.
+fn Refusal.told(r: Refusal) -> str {
+    match r {
+        .Encrypted => "This PDF is encrypted, so you can't save highlights or notes in it"
+        .Damaged => "This PDF is damaged, so you can't save highlights or notes in it"
+        .TooLarge => "This PDF is too large to save highlights or notes in it"
+        .Unknown => "Not saved: a highlight or note you changed is no longer in the file"
+        .Unsupported => "Not saved: Hyssop doesn't support this change in this PDF"
+        .Unsound => "Not saved: the changes could not be verified. The file is unchanged"
+    }
+}
+
+/// What a document loses once something is added to it: other readers say of a signed one that it was changed after signing, and one
+/// that its author has certified loses its certificate.
+@derive(Copy, Eq, Show)
+enum Seal { Signed, Certified }
+
+/// Across the pipe the seal is in the number of the refusal, as so many times this: 0 is none.
+const SEAL_STEP: u64 = 256
+
+fn Seal.number(s: Seal) -> u64 { if s is .Signed { SEAL_STEP } else { 2 * SEAL_STEP } }
+fn Seal.of(number: u64) -> Option<Seal> { if number / SEAL_STEP == 1 { .Some(.Signed) } else if number / SEAL_STEP == 2 { .Some(.Certified) } else { .None } }
+
+/// Points on each side of a sticky note, as in Acrobat.
+const NOTE_SIDE: f32 = 20.0
+/// Pieces of one annotation: more than the lines of any page.
+const MOST_QUADS: u64 = 10_000
+/// UTF-16 units of a text: the engine reads no more.
+const MOST_UNITS: u64 = 99_999
+
+fn Area.covering(q: Quad) -> Area {
+    let all = [q.top_left, q.top_right, q.bottom_left, q.bottom_right]
+    let a = Area { left: all[0].x, top: all[0].y, right: all[0].x, bottom: all[0].y }
+    for p in all { a = Area { left: std.f32.min(a.left, p.x), top: std.f32.min(a.top, p.y), right: std.f32.max(a.right, p.x), bottom: std.f32.max(a.bottom, p.y) } }
+    a
+}
+
+fn Area.joined(a: Area, b: Area) -> Area { Area { left: std.f32.min(a.left, b.left), top: std.f32.min(a.top, b.top), right: std.f32.max(a.right, b.right), bottom: std.f32.max(a.bottom, b.bottom) } }
+
+/// A highlight over boxes of text: left, top, right and bottom of each. There has to be at least one.
+fn Annotation.highlight(boxes: [[f32; 4]], color: Rgb, author: str, now: i64) -> Annotation {
+    let quads: Vec<Quad> = []
+    let box = Area { left: boxes[0][0], top: boxes[0][1], right: boxes[0][2], bottom: boxes[0][3] }
+    for b in boxes {
+        let q = Quad { top_left: PagePoint { x: b[0], y: b[1] }, top_right: PagePoint { x: b[2], y: b[1] }, bottom_left: PagePoint { x: b[0], y: b[3] }, bottom_right: PagePoint { x: b[2], y: b[3] } }
+        box = box.joined(Area.covering(q))
+        quads.push(q)
+    }
+    Annotation { kind: .Highlight, box, quads, color: .Some(color), author: author.clone(), created: .Some(now), modified: .Some(now) }
+}
+
+/// A sticky note with its top left corner there.
+fn Annotation.note(at: PagePoint, contents: str, color: Rgb, author: str, now: i64) -> Annotation {
+    let box = Area { left: at.x, top: at.y, right: at.x + NOTE_SIDE, bottom: at.y + NOTE_SIDE }
+    Annotation { kind: .Note, box, color: .Some(color), contents: contents.clone(), author: author.clone(), created: .Some(now), modified: .Some(now) }
+}
+
+fn finite(all: [f32]) -> bool {
+    for v in all { if !std.f32.is_finite(v) { return false } }
+    true
+}
+
+fn fits(text: str) -> bool { std.utf16.utf8_to_utf16(text).len() <= MOST_UNITS }
+
+/// Whether the numbers and the lengths make sense, wherever it comes from.
+fn Annotation.sound(a: Annotation) -> bool {
+    if !finite([a.box.left, a.box.top, a.box.right, a.box.bottom]) || !fits(a.contents) || !fits(a.author) { return false }
+    if a.quads.len() > MOST_QUADS || a.kind.marks_text() != (a.quads.len() > 0) { return false }
+    for q in a.quads { if !finite([q.top_left.x, q.top_left.y, q.top_right.x, q.top_right.y, q.bottom_left.x, q.bottom_left.y, q.bottom_right.x, q.bottom_right.y]) { return false } }
+    if a.color is .Some(c) { for v in [c.red, c.green, c.blue] { if !(v >= 0.0 && v <= 1.0) { return false } } }
+    true
+}
+
+/// The annotations of a page as the engine sends them, or none if it said nonsense.
+fn annotations_from(bytes: [u8]) -> Option<Vec<Annotation>> {
+    let all = std.json.decode_bytes<Vec<Annotation>>(bytes) ?? return .None
+    for a in all { if !a.sound() { return .None } }
+    .Some(all)
+}
+
+/// The changes as they arrive at the engine, or none if they make no sense.
+fn Changes.from_bytes(bytes: [u8]) -> Option<Changes> {
+    let c = std.json.decode_bytes<Changes>(bytes) ?? return .None
+    for s in c.steps { if s is .Add { annotation, .. } | .Replace { annotation, .. } { if !annotation.sound() { return .None } } }
+    .Some(c)
+}
+
+fn Change.page(c: Change) -> u64 { match c { .Add { page, .. } => page, .Replace { page, .. } => page, .Delete { page, .. } => page } }
+fn Change.id(c: Change) -> AnnotationId { match c { .Add { annotation, .. } => annotation.id, .Replace { annotation, .. } => annotation.id, .Delete { id, .. } => id } }
+
+/// Adds an annotation to a page and tells which one it is from now on.
+fn Changes.add(mut c: Changes, page: u64, move annotation: Annotation) -> AnnotationId {
+    c.serial += 1
+    let id = AnnotationId.New { serial: c.serial }
+    annotation.id = id
+    c.steps.push(.Add { page, annotation })
+    id
+}
+
+fn Changes.replace(mut c: Changes, page: u64, move annotation: Annotation) { c.steps.push(.Replace { page, annotation }) }
+fn Changes.delete(mut c: Changes, page: u64, id: AnnotationId) { c.steps.push(.Delete { page, id }) }
+
+/// The steps without detours: at most one change for each annotation.
+fn Changes.net(c: Changes) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for step in c.steps {
+        let k = out.find_index { (had: Change) -> bool => had.page() == step.page() && had.id() == step.id() }
+        let .Some(k) = k else {
+            out.push(step.clone())
+            continue
+        }
+        let added = out[k] is .Add { .. }
+        match step {
+            .Add { .. } => {}
+            .Replace { page, annotation } => {
+                if out[k] is .Delete { .. } { continue }
+                out[k] = if added { .Add { page, annotation: annotation.clone() } } else { step.clone() }
+            }
+            .Delete { .. } => { if added { let _ = out.try_remove(k) } else { out[k] = step.clone() } }
+        }
+    }
+    out
+}
+
+/// What a page has once the changes are done to what the file has.
+fn Changes.apply(c: Changes, page: u64, move saved: Vec<Annotation>) -> Vec<Annotation> {
+    let all = saved
+    for change in c.net() {
+        if change.page() != page { continue }
+        match change {
+            .Add { annotation, .. } => all.push(annotation.clone())
+            .Replace { annotation, .. } => { for i in 0..all.len() { if all[i].id == annotation.id { all[i] = annotation.clone() } } }
+            .Delete { id, .. } => remove_with_answers(mut all, id)
+        }
+    }
+    all
+}
+
+/// Removes an annotation, the answers to it, and the answers to those.
+fn remove_with_answers(mut all: Vec<Annotation>, id: AnnotationId) {
+    let gone: Vec<AnnotationId> = [id]
+    while gone.try_pop() is .Some(next) {
+        for a in all { if a.answers == .Some(next) && a.id != next { gone.push(a.id) } }
+        all.retain { (a: Annotation) -> bool => a.id != next }
+    }
+}
+
+priv fn sample_highlight(contents: str) -> Annotation { Annotation { contents: contents.clone(), ..Annotation.highlight([[1.0, 2.0, 3.0, 4.0], [0.5, 4.0, 2.0, 6.0]], Rgb { red: 1.0, green: 0.8, blue: 0.0 }, "me", 5) } }
+
+test "annotation: steps on one annotation become one change, and forgetting the last step undoes it" {
+    let c = Changes {}
+    let first = c.add(3, sample_highlight("one"))
+    let second = c.add(3, sample_highlight("two"))
+    c.replace(3, Annotation { id: first, ..sample_highlight("three") })
+    let saved = AnnotationId.Saved { number: 7, generation: 0 }
+    c.replace(3, Annotation { id: saved, ..sample_highlight("seven") })
+    c.delete(3, saved)
+    c.delete(3, second)
+    let net = c.net()
+    assert net.len() == 2
+    assert net[0] is .Add { annotation, .. } && annotation.contents == "three" && annotation.id == first
+    assert net[1] == Change.Delete { page: 3, id: saved }
+    let _ = c.steps.try_pop()
+    assert c.net().len() == 3
+    // the same number on another page is another annotation
+    c.delete(4, AnnotationId.Inline { place: 0 })
+    c.delete(5, AnnotationId.Inline { place: 0 })
+    assert c.net().len() == 5
+}
+
+test "annotation: a page shows what the file has with the changes done, and a deleted one takes its answers along" {
+    let ids: Vec<AnnotationId> = [.Saved { number: 1, generation: 0 }, .Saved { number: 2, generation: 0 }, .Saved { number: 3, generation: 0 }, .Saved { number: 4, generation: 0 }]
+    let file: Vec<Annotation> = [
+        Annotation { id: ids[0], ..sample_highlight("a") }
+        Annotation { id: ids[1], answers: .Some(ids[0]), ..sample_highlight("b") }
+        Annotation { id: ids[2], answers: .Some(ids[1]), ..sample_highlight("c") }
+        Annotation { id: ids[3], ..sample_highlight("d") }
+    ]
+    let c = Changes {}
+    c.delete(0, ids[0])
+    c.replace(0, Annotation { id: ids[3], ..sample_highlight("e") })
+    let _ = c.add(0, sample_highlight("f"))
+    let _ = c.add(1, sample_highlight("other page"))
+    let all = c.apply(0, file)
+    assert [a.contents.clone() for a in all] == ["e", "f"]
+}
+
+test "annotation: what crosses the pipe comes out the same, and nonsense is refused" {
+    let c = Changes {}
+    let _ = c.add(3, sample_highlight("\"\\ \n \u{1d53d} \u{e9}"))
+    assert sample_highlight("").box == Area { left: 0.5, top: 2.0, right: 3.0, bottom: 6.0 }
+    let _ = c.add(4, Annotation.note(PagePoint { x: 0.1, y: 700.3 }, "", Rgb { red: 0.0, green: 0.0, blue: 0.0 }, "", 0))
+    let text = std.json.encode(c)
+    assert Changes.from_bytes(std.bytes.of_str(text)) == .Some(c)
+    for (from, to) in [("0.8", "1.8"), ("0.8", "1e999"), ("Highlight", "Note"), ("Highlight", "Stamp"), ("\"steps\"", "\"stops\""), ("}", "")] { assert Changes.from_bytes(std.bytes.of_str(text.replace(from, to))) is .None }
+    let long = str.from_utf8(Vec.filled(MOST_UNITS + 1, 'a')) ?? ""
+    assert !sample_highlight(long).sound()
+    assert annotations_from(b"[") is .None
+    for r in REFUSALS { assert Refusal.of(r.number()) == .Some(r) }
+    assert Refusal.of(0) is .None && Refusal.of(REFUSALS.len() + 1) is .None
+    for s in [Seal.Signed, .Certified] { assert Seal.of(s.number()) == .Some(s) && Seal.of(s.number() + REFUSALS.len()) == .Some(s) }
+    assert Seal.of(0) is .None && Seal.of(REFUSALS.len()) is .None && Seal.of(3 * SEAL_STEP) is .None
+}

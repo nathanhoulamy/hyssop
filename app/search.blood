@@ -1,0 +1,622 @@
+/// Finding a phrase in a document whose text is still arriving, a page at a time. Nothing here knows about windows or
+/// processes: who uses it brings the text of the page that `wanted_beside` says, and gives `advance` some time in each frame.
+namespace reader
+
+/// Where a phrase was found: letters `a..=b` of a page, and if it goes on at the top of the next page, its letters there.
+@derive(Copy, Eq)
+struct Match { page: u64, a: u64, b: u64, next: Option<(u64, u64)> = .None }
+
+/// One of the ways in which the phrase may be written. With `joint`, a hyphen of the phrase was left out at that byte, and
+/// it only counts where the text has a word cut by the end of a line.
+struct Form { text: Folded, joint: Option<u64> = .None }
+
+struct Phrase {
+    /// The first one is the phrase itself. None if there is nothing to look for.
+    forms: Vec<Form> = []
+    /// Capitals matter.
+    exact: bool = false
+    /// Only whole words.
+    word: bool = false
+}
+
+/// The text of a page, or the place for it.
+struct Leaf {
+    here: bool = false
+    text: Folded = Folded {}
+    /// Bytes of the running text, without what stands above and below it on every page. Nothing if there is no such text.
+    head: u64 = 0
+    tail: u64 = 0
+    /// It begins with a small letter; it ends a sentence; its last word is cut by a hyphen.
+    small: bool = false
+    ended: bool = false
+    cut: bool = false
+    /// Whether `count` says how many times the phrase is there.
+    counted: bool = false
+    count: u64 = 0
+}
+
+struct Search {
+    leaves: Vec<Leaf> = []
+    phrase: Phrase = Phrase {}
+    /// Where to go on reading, and which way.
+    from: u64 = 0
+    forward: bool = true
+}
+
+/// What there is to say about the next match: here it is, or some page before it has to be read or counted, or there is none.
+@derive(Copy, Eq)
+enum Step { Found(Match), Wait, Nowhere }
+
+/// What was typed for `/` or `?`: a capital makes it exact.
+fn Phrase.typed(said: str) -> Phrase { Phrase.of(said, false) }
+
+/// A whole word, for `*`: in any case, like Vim with `ignorecase`.
+fn Phrase.whole_word(said: str) -> Phrase { Phrase.of(said, true) }
+
+priv fn Phrase.of(said: str, word: bool) -> Phrase {
+    let letters = letters_of(said)
+    let whole = folded(letters)
+    let q = Phrase { word }
+    if whole.text.trim().len() == 0 { return q }
+    if !word { for i in 0..whole.text.len() { q.exact = q.exact || whole.capital(i) } }
+    // ponytail: "a-b-c" is not found if both of its hyphens stand at the end of a line
+    for i in 1..letters.len() {
+        if !hyphen(letters[i]) || kind(letters[i - 1]) != 2 { continue }
+        let without: Vec<u32> = [letters[k] for k in 0..letters.len() if k != i]
+        q.forms.push(Form { text: folded(without), joint: .Some(folded(letters[..i]).text.len()) })
+    }
+    q.forms.push(Form { text: whole })
+    q.forms.swap(0, q.forms.len() - 1)
+    q
+}
+
+/// Whether what is there has this one inside, so that it can only be where the other one was.
+fn Phrase.narrows(q: Phrase, old: Phrase) -> bool {
+    if q.forms.len() == 0 || old.forms.len() == 0 || q.word || old.word || old.exact && !q.exact { return false }
+    let before = old.forms[0].text
+    if !q.forms[0].text.text.starts_with(before.text) { return false }
+    // the blank between two pages is on neither
+    if before.text.ends_with(" ") { return false }
+    if !old.exact { return true }
+    for i in 0..before.text.len() { if before.capital(i) != q.forms[0].text.capital(i) { return false } }
+    true
+}
+
+/// Whether the byte `at` is between two words, or a word and a sign.
+fn Folded.edge_of_word(f: Folded, at: u64) -> bool {
+    if at == 0 || at == f.text.len() { return true }
+    let before = std.text.decode_char(f.text, std.text.char_start_before(f.text, at)).c
+    kind(before) != kind(std.text.decode_char(f.text, at).c)
+}
+
+/// Whether what is at `at`, that has the letters of the form, is what was asked for.
+fn Folded.fits(f: Folded, q: Phrase, form: Form, at: u64) -> bool {
+    let long = form.text.text.len()
+    if q.exact { for i in 0..long { if f.capital(at + i) != form.text.capital(i) { return false } } }
+    if form.joint is .Some(j) { if (try f.joints.binary_search((at + j).to_u32())) is .Err(_) { return false } }
+    !q.word || f.edge_of_word(at) && f.edge_of_word(at + long)
+}
+
+fn Folded.find_form(f: Folded, q: Phrase, form: Form, from: u64) -> Option<u64> {
+    let text: [u8] = f.text
+    let sought: [u8] = form.text.text
+    let at = from
+    while at + sought.len <= text.len {
+        at = std.bytes.find(text, at, text.len, sought)
+        if at == text.len { return .None }
+        if f.fits(q, form, at) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// Where the phrase is, in bytes `.0 .. .1`, from the first place on and without two that overlap.
+fn Folded.find_all(f: Folded, q: Phrase) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    loop {
+        let best: Option<(u64, u64)> = .None
+        for form in q.forms {
+            let at = f.find_form(q, form, from) ?? continue
+            if best is .Some(b) { if b.0 <= at { continue } }
+            best = .Some((at, at + form.text.text.len()))
+        }
+        let (a, b) = best ?? return out
+        out.push((a, b))
+        from = b
+    }
+}
+
+/// Whether line `k` is of the running text, by its size.
+fn Text.flows(t: Text, k: u64) -> bool { std.f32.abs(t.lines[k].em / t.body - 1.0) < 0.12 && !t.minor(k) }
+
+fn Text.begins_small(t: Text, k: u64) -> bool { lower(t.letters[t.lines[k].a].u) }
+
+/// The titles at the top of every page, and the line at its foot, are no more than this many rows.
+const MOST_TITLE_ROWS: u64 = 3
+/// How far those rows are from the text, in the distances between its lines.
+const TITLE_GAP: f32 = 1.6
+
+/// How far down line `k` is, or how far up from the foot.
+fn Text.depth(t: Text, k: u64, from_top: bool) -> f32 { if from_top { t.lines[k].base } else { 0.0 - t.lines[k].base } }
+
+/// The depth at which the text itself begins, under the few rows that are set apart from it. If one of those begins with a
+/// small letter or is a formula, they are text too. They are looked for by their place, as in the content they may be first or last.
+fn Text.under_titles(t: Text, lines: [u64], from_top: bool) -> f32 {
+    let depths: Vec<f32> = [t.depth(k, from_top) for k in lines]
+    depths.sort_by { (a: f32, b: f32) -> Ordering => by(a, b) }
+    let far = t.body * t.leading(lines[lines.len() / 2]) * TITLE_GAP
+    let rows: u64 = 0
+    for i in 1..depths.len() {
+        let gap = depths[i] - depths[i - 1]
+        if gap > t.body * 0.5 { rows += 1 }
+        if rows > MOST_TITLE_ROWS { break }
+        if gap <= far { continue }
+        for k in lines { if t.depth(k, from_top) < depths[i] && (t.begins_small(k) || t.formula(k)) { return depths[0] } }
+        return depths[i]
+    }
+    depths[0]
+}
+
+/// Whether line `k` begins the caption of a figure or a table.
+fn Text.captions(t: Text, k: u64) -> bool {
+    let word = t.word_at(t.lines[k].a)
+    word == "Figure" || word == "Fig" || word == "Table" || word == "Algorithm"
+}
+
+/// The first line of the running text and the last one.
+/// ponytail: a figure at the foot of a page, or one with no caption at the top, is taken for text, so what goes on over it is
+/// not found; knowing better needs the boxes of the figures.
+fn Text.running(t: Text) -> Option<(u64, u64)> {
+    let all: Vec<u64> = [k for k in 0..t.lines.len() if t.flows(k)]
+    if all.len() == 0 { return .None }
+    let top = t.under_titles(all, true)
+    let foot = t.under_titles(all, false)
+    let text: Vec<u64> = [k for k in all if t.depth(k, true) >= top && t.depth(k, false) >= foot]
+    if text.len() == 0 { return .None }
+    let last = text[text.len() - 1]
+    if !t.captions(text[0]) { return .Some((text[0], last)) }
+    // under a figure the text goes on with a small letter, not in the line after another one
+    for k in text { if t.begins_small(k) && k > 0 && (!below(t.lines[k - 1], t.lines[k]) || t.lines[k].base - t.lines[k - 1].base > t.lines[k].em * t.leading(k) * 1.3) { return .Some((k, last)) } }
+    .Some((text[0], last))
+}
+
+fn Leaf.of(t: Text) -> Leaf {
+    let leaf = Leaf { here: true, text: t.folded() }
+    let (first, last) = t.running() ?? return leaf
+    let (a, b) = (t.lines[first].a, t.lines[last].b)
+    leaf.head = leaf.text.byte_of(a)
+    leaf.tail = leaf.text.byte_of(b)
+    leaf.small = t.begins_small(first)
+    leaf.ended = t.ends_sentence(b)
+    leaf.cut = b - a > 1 && (hyphen(t.letters[b - 1].u) || t.letters[b - 1].u == 0xad) && kind(t.letters[b - 2].u) == 2
+    leaf
+}
+
+/// Whether the sentence at the end of a page goes on in the next one.
+fn Leaf.goes_on(p: Leaf, q: Leaf) -> bool { p.tail > 0 && q.tail > q.head && (q.small || !p.ended) }
+
+/// The match that begins on page `p` and ends on `q`, in bytes of each one.
+fn Phrase.across(s: Phrase, p: Leaf, q: Leaf) -> Option<((u64, u64), (u64, u64))> {
+    if !p.goes_on(q) { return .None }
+    // two more bytes than needed on each side, to see whether a word ends there
+    let reach = s.forms[0].text.text.len() + 8
+    let whole = p.cut && q.small
+    let end = if whole && p.text.text[..p.tail].ends_with("-") { p.tail - 1 } else { p.tail }
+    let start = std.text.floor_char_boundary(p.text.text, end - std.num.min(reach, end))
+    let stop = std.text.floor_char_boundary(q.text.text, std.num.min(q.head + reach, q.tail))
+    let seam = Folded {}
+    seam.append_part(p.text, start, end)
+    if whole { seam.joints.push(seam.text.len().to_u32()) } else { seam.take(32, seam.text.len()) }
+    let gap = seam.text.len()
+    seam.append_part(q.text, q.head, stop)
+    for (a, b) in seam.find_all(s) { if a < end - start && b > gap { return .Some(((start + a, end), (q.head, q.head + b - gap))) } }
+    .None
+}
+
+fn Search.new(pages: u64) -> Search {
+    let leaves: Vec<Leaf> = []
+    for _n in 0..pages { leaves.push(Leaf {}) }
+    Search { leaves }
+}
+
+/// Looks for a phrase from now on, reading first from `page` on. What the phrase before it ruled out is not looked at again,
+/// so each letter typed costs less than the one before.
+fn Search.look_for(mut s: Search, move phrase: Phrase, page: u64, forward: bool) {
+    let less = phrase.narrows(s.phrase)
+    for i in 0..s.leaves.len() { if !less || s.leaves[i].count > 0 { s.recount(i) } }
+    s.phrase = move phrase
+    s.from = page
+    s.forward = forward
+}
+
+fn Search.recount(mut s: Search, n: u64) {
+    s.leaves[n].counted = false
+    s.leaves[n].count = 0
+}
+
+/// The page that comes `k` pages after `n`, or before it, round the document.
+fn Search.along(s: Search, n: u64, k: u64, forward: bool) -> u64 {
+    let all = s.leaves.len()
+    if forward { (n + k) % all } else { (n + all - k % all) % all }
+}
+
+/// The pages whose texts are needed next, at most so many, besides those that have been asked for.
+fn Search.wanted_beside(s: Search, asked: Vec<u64>, most: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.phrase.forms.len() == 0 { return out }
+    for k in 0..s.leaves.len() {
+        if out.len() >= most { break }
+        let n = s.along(s.from, k, s.forward)
+        if !s.leaves[n].here && !asked.contains(n) { out.push(n) }
+    }
+    out
+}
+
+/// Brings the text of a page, or another one when its order was changed, as the letters are counted in it. A page that
+/// cannot be read is brought empty, or it would be wanted for ever. The text itself is not kept.
+fn Search.add(mut s: Search, n: u64, t: Text) {
+    if n >= s.leaves.len() { return }
+    s.leaves[n] = Leaf.of(t)
+    // a phrase may begin on the page before
+    if n > 0 { s.recount(n - 1) }
+}
+
+/// Counts in the pages that are here, until the time `until`. True if there is more to do.
+fn Search.advance(mut s: Search, until: u64) -> bool {
+    if s.phrase.forms.len() == 0 { return false }
+    for k in 0..s.leaves.len() {
+        let n = s.along(s.from, k, s.forward)
+        if !s.leaves[n].here || s.leaves[n].counted { continue }
+        if std.perf.now_ns() >= until { return true }
+        s.leaves[n].count = s.matches_from(n).len()
+        s.leaves[n].counted = true
+    }
+    false
+}
+
+/// The match that begins on page `n` and ends on the next one.
+fn Search.over_end(s: Search, n: u64) -> Option<Match> {
+    if n + 1 >= s.leaves.len() { return .None }
+    let p = s.leaves[n].text
+    let q = s.leaves[n + 1].text
+    let ((a, end), (head, b)) = s.phrase.across(s.leaves[n], s.leaves[n + 1])?
+    .Some(Match { page: n, a: p.letter_at(a), b: p.letter_at(end - 1), next: .Some((q.letter_at(head), q.letter_at(b - 1))) })
+}
+
+/// The matches that begin on page `n`, in the order in which they are read.
+fn Search.matches_from(s: Search, n: u64) -> Vec<Match> {
+    if n >= s.leaves.len() || s.phrase.forms.len() == 0 { return [] }
+    let f = s.leaves[n].text
+    let out: Vec<Match> = [Match { page: n, a: f.letter_at(a), b: f.letter_at(b - 1) } for (a, b) in f.find_all(s.phrase)]
+    let over = s.over_end(n) ?? return out
+    let k: u64 = 0
+    while k < out.len() && out[k].a < over.a { k += 1 }
+    // what stands under the running text comes after it
+    if k == 0 || out[k - 1].b < over.a { out.insert(k, over) ?? () }
+    out
+}
+
+/// How many matches are known, and in how many pages they were counted.
+fn Search.known(s: Search) -> (u64, u64) {
+    let (matches, pages): (u64, u64) = (0, 0)
+    for leaf in s.leaves {
+        matches += leaf.count
+        if leaf.counted { pages += 1 }
+    }
+    (matches, pages)
+}
+
+/// Which match of the document this one is, from 1, once the pages before it are counted.
+fn Search.number_of(s: Search, m: Match) -> Option<u64> {
+    let before: u64 = 1
+    for n in 0..m.page {
+        if !s.leaves[n].counted { return .None }
+        before += s.leaves[n].count
+    }
+    for other in s.matches_from(m.page) { if other.a < m.a { before += 1 } }
+    .Some(before)
+}
+
+/// The match `count` places after the cursor or before it, round the document, as `n` and `N` do. The cursor is at letter
+/// `at` of `page`, or above the page or below it if there is none. After `.Wait`, `wanted_beside` asks first for what is missing here.
+fn Search.go(mut s: Search, page: u64, at: Option<u64>, count: u64, forward: bool) -> Step {
+    if page >= s.leaves.len() || s.phrase.forms.len() == 0 { return .Nowhere }
+    let left = std.num.max(count, 1)
+    if !s.leaves[page].counted { return s.wait_for(page, forward) }
+    let here = [m for m in s.matches_from(page) if at is .None || (if forward { m.a > (at ?? 0) } else { m.a < (at ?? 0) })]
+    if here.len() >= left { return .Found(if forward { here[left - 1] } else { here[here.len() - left] }) }
+    left -= here.len()
+    for k in 1..=s.leaves.len() {
+        let n = s.along(page, k, forward)
+        if !s.leaves[n].counted { return s.wait_for(n, forward) }
+        if s.leaves[n].count >= left { return .Found(s.pick(n, left, forward)) }
+        left -= s.leaves[n].count
+    }
+    // all round and back at `page`: whole turns change nothing
+    let (all, _) = s.known()
+    if all == 0 { return .Nowhere }
+    left = (left - 1) % all + 1
+    for k in 1..=s.leaves.len() {
+        let n = s.along(page, k, forward)
+        if s.leaves[n].count >= left { return .Found(s.pick(n, left, forward)) }
+        left -= s.leaves[n].count
+    }
+    .Nowhere
+}
+
+/// The match number `left` of a page, from its top or from its end.
+fn Search.pick(s: Search, n: u64, left: u64, forward: bool) -> Match {
+    let all = s.matches_from(n)
+    all[if forward { left - 1 } else { all.len() - left }]
+}
+
+fn Search.wait_for(mut s: Search, n: u64, forward: bool) -> Step {
+    s.from = n
+    s.forward = forward
+    .Wait
+}
+
+/// What to mark on page `n`: letters `.0 .. .1` of each line, as `select_range` gives them.
+fn Match.ranges(m: Match, n: u64, t: Text) -> Vec<(u64, u64)> {
+    if n == m.page { return t.select_marked(m.a, m.b) }
+    if m.next is .Some((a, b)) { if n == m.page + 1 { return t.select_marked(a, b) } }
+    []
+}
+
+/// All that is to be marked on page `n`, also the end of what begins on the page before.
+fn Search.marks(s: Search, n: u64, t: Text) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if n > 0 { if s.over_end(n - 1) is .Some(m) { for r in m.ranges(n, t) { out.push(r) } } }
+    for m in s.matches_from(n) { for r in m.ranges(n, t) { out.push(r) } }
+    out
+}
+
+/// Letters `a..=b` with the accents that belong to them: one on the first letter may stand before it, one on the last after it.
+fn Text.select_marked(t: Text, a: u64, b: u64) -> Vec<(u64, u64)> {
+    let (first, last) = (a, b)
+    while first > 0 && first <= t.letters.len() && loose_accent(t.letters[first - 1].u) { first -= 1 }
+    while last + 1 < t.letters.len() && combining(t.letters[last + 1].u) { last += 1 }
+    t.select_range(first, last, false)
+}
+
+/// The word at letter `i`, or the next one in its line, whole even if the end of the line cuts it: what `*` looks for.
+fn Text.word_at(t: Text, i: u64) -> str {
+    let out = ""
+    if i >= t.letters.len() { return out }
+    let end = t.lines[t.line_of(i)].b
+    let a = i
+    while a < end && t.kind_at(a) != 2 { a += 1 }
+    if a >= end { return out }
+    while a > 0 && t.kind_at(a - 1) == 2 { a -= 1 }
+    while a < t.letters.len() && t.kind_at(a) == 2 {
+        if t.cut(a) { a += 2 } else {
+            std.text.push_scalar(mut out, t.letters[a].u)
+            a += 1
+        }
+    }
+    out
+}
+
+priv fn Search.finish(mut s: Search) { while s.advance(std.u64.MAX) {} }
+
+/// A document with these pages, each one with lines 12 points apart, and the phrase counted in it.
+priv fn searched(pages: Vec<str>, phrase: str) -> Search {
+    let s = Search.new(pages.len())
+    for n in 0..pages.len() { s.add(n, page_of(pages[n])) }
+    s.look_for(Phrase.typed(phrase), 0, true)
+    s.finish()
+    s
+}
+
+priv fn page_of(lines: str) -> Text {
+    let all: Vec<(str, f32, f32)> = []
+    let y: f32 = 0.0
+    for line in lines.lines() {
+        if line.len() > 0 { all.push((line.clone(), 0.0, y)) }
+        y += 12.0
+    }
+    said(all)
+}
+
+priv fn found(page: str, phrase: str) -> u64 { searched([page.clone()], phrase).known().0 }
+
+/// The letters of a match as they are on the page.
+priv fn Text.quote(t: Text, m: Match) -> str {
+    let out = ""
+    for i in m.a..m.b + 1 { std.text.push_scalar(mut out, t.letters[i].u) }
+    out
+}
+
+test "search: small letters ignore case, a capital makes it exact" {
+    let page = "Let LET let outlet. The \u{1d44b} and x"
+    assert found(page, "let") == 4
+    assert found(page, "Let") == 1
+    assert found(page, "LET") == 1
+    assert found(page, "X") == 1
+    assert found(page, "x") == 2
+    assert found(page, "") == 0
+    assert found(page, "  ") == 0
+    assert found(page, "\u{301}") == 0
+}
+
+test "search: a phrase goes over the ends of lines, and over the words cut there" {
+    let page = "an inter-\nnational well-\nknown and well-known\nre-\nsult"
+    assert found(page, "international well") == 1
+    assert found(page, "an international") == 1
+    assert found(page, "and well-known result") == 1
+    // whoever wrote it, only a cut word may be with its hyphen or without
+    assert found(page, "well-known") == 2
+    assert found(page, "wellknown") == 1
+    assert found(page, "inter-national") == 1
+    assert found(page, "inter-") == 1
+    assert found(page, "in-ternational") == 0
+    let t = page_of(page)
+    let s = searched([page.clone()], "international")
+    let m = s.matches_from(0)[0]
+    assert t.quote(m) == "inter-\nnational"
+    assert m.ranges(0, t) == [(3, 9), (10, 18)]
+}
+
+test "search: marks take the accents of their letters" {
+    let page = "Szemer\u{b4}edi e\u{301} \u{fb01}n"
+    let t = page_of(page)
+    assert searched([page.clone()], "edi").marks(0, t) == [(6, 10)]
+    assert searched([page.clone()], "di \u{e9}").marks(0, t) == [(8, 13)]
+    assert searched([page.clone()], "fin").marks(0, t) == [(14, 16)]
+}
+
+test "search: a sentence goes on in the next page, past what stands around the text" {
+    let first = "Running title of it\n\n\n\nsome text that is long enough\nand the last inter-\n\n\n\n12"
+    let second = "Another title of it\n\n\n\nnational line that goes on.\nIt ends here.\n\n\n\n13"
+    let s = searched([first.clone(), second.clone()], "last international line")
+    let all = s.matches_from(0)
+    assert all.len() == 1 && s.known() == (1, 2)
+    assert s.matches_from(1).len() == 0
+    let (p, q) = (page_of(first), page_of(second))
+    let start = p.quote(Match { page: 0, a: all[0].a, b: all[0].b })
+    assert start == "last inter" || start == "last inter-"
+    let (a, b) = all[0].next ?? (0, 0)
+    assert q.quote(Match { page: 1, a, b }) == "national line"
+    assert s.marks(1, q) == [(a, b + 1)] && s.marks(0, p).len() == 1
+    // the title and the number of the page are no part of the sentence
+    assert searched([first.clone(), second.clone()], "inter-12").known().0 == 0
+    assert searched([first.clone(), second.clone()], "international line").known().0 == 1
+    // nor does a match share a letter with the one before it
+    assert searched(["word aa aa aa aa aa aa", "aa goes on"], "aa aa aa").known().0 == 2
+    // one that has ended does not go on
+    assert searched([second.clone(), "Then new text comes.\nMore of it."], "here. Then").known().0 == 0
+    assert searched([second.clone(), "then small text comes.\nMore of it."], "here. then").known().0 == 1
+}
+
+test "search: titles are known by their place, and a figure at the top is gone past" {
+    // some files write the title of the page after its text
+    let text: Vec<(str, f32, f32)> = [("some text that is long enough", 0.0, 60.0), ("and goes on over the", 0.0, 72.0), ("PHYSICAL REVIEW LETTERS", 0.0, 0.0), ("12 February", 0.0, 12.0)]
+    let s = Search.new(2)
+    s.add(0, said(text))
+    s.add(1, page_of("Figure 1: A picture of it\nthat we saw.\n\n\nend of the page."))
+    s.look_for(Phrase.typed("over the end of"), 0, true)
+    s.finish()
+    assert s.known() == (1, 2)
+    // it is found too if the second page comes when the first one was counted
+    let late = Search.new(2)
+    late.look_for(Phrase.typed("over the end of"), 0, true)
+    late.add(0, said(text))
+    late.finish()
+    assert late.known() == (0, 1)
+    late.add(1, page_of("end of the page goes here."))
+    late.finish()
+    assert late.known() == (1, 2)
+    // a formula at the foot is text, and a page of nothing else than one line too
+    let (first, last) = page_of("Some text that is long enough\nand more of it with\n\n\nx = y + z = abc").running() ?? (9, 9)
+    assert first == 0 && last == 2
+    assert page_of("Alone here").running() is .Some(_)
+    assert Text {}.running() is .None
+}
+
+test "search: next and previous count, go round, and wait for what is not here" {
+    let s = Search.new(4)
+    s.look_for(Phrase.typed("cat"), 1, true)
+    assert s.wanted_beside([], 9) == [1, 2, 3, 0]
+    s.add(1, page_of("cat and cat"))
+    s.finish()
+    assert s.go(1, .None, 1, true) == .Found(Match { page: 1, a: 0, b: 2 })
+    assert s.go(1, .Some(0), 1, true) == .Found(Match { page: 1, a: 8, b: 10 })
+    // backwards the page before it is the one missing, and is asked for first
+    assert s.go(1, .Some(0), 1, false) == .Wait
+    assert s.wanted_beside([], 1) == [0]
+    s.add(0, page_of("no such word"))
+    s.finish()
+    assert s.go(1, .Some(0), 1, false) == .Wait
+    assert s.wanted_beside([], 1) == [3]
+    s.add(3, page_of("a cat"))
+    s.add(2, Text {})
+    assert s.wanted_beside([], 1).len() == 0
+    s.finish()
+    assert s.known() == (3, 4)
+    let last = Match { page: 3, a: 2, b: 4 }
+    assert s.go(1, .Some(0), 1, false) == .Found(last)
+    assert s.go(1, .Some(8), 1, true) == .Found(last)
+    assert s.go(1, .Some(0), 2, true) == .Found(last)
+    // three matches: whole turns change nothing
+    assert s.go(1, .Some(0), 3, true) == .Found(Match { page: 1, a: 0, b: 2 })
+    assert s.go(1, .Some(0), 3_000_002, true) == .Found(last)
+    assert s.go(1, .Some(0), 3_000_001, false) == .Found(last)
+    assert s.go(1, .Some(0), 3_000_001, true) == .Found(Match { page: 1, a: 8, b: 10 })
+    assert s.number_of(last) == .Some(3)
+    s.look_for(Phrase.typed("dog"), 0, true)
+    s.finish()
+    assert s.go(0, .None, 1, true) == .Nowhere
+}
+
+test "search: a page read again in another order is counted again" {
+    let s = searched(["cat dog", "cat"], "cat")
+    s.add(0, page_of("dog cat cat"))
+    assert s.go(0, .None, 1, true) == .Wait
+    s.finish()
+    assert s.known() == (3, 2)
+    assert s.go(0, .None, 1, true) == .Found(Match { page: 0, a: 4, b: 6 })
+}
+
+test "search: one more letter looks only where there was something" {
+    let s = searched(["cart", "dog", "carbon"], "car")
+    s.look_for(Phrase.typed("carb"), 0, true)
+    assert [leaf.counted for leaf in s.leaves] == [false, true, false]
+    s.finish()
+    assert s.known() == (1, 3)
+    s.look_for(Phrase.typed("ca"), 0, true)
+    assert s.known() == (0, 0)
+    s.finish()
+    assert s.known() == (2, 3)
+}
+
+test "search: typed letter by letter it finds what it finds at once, also over the end of a page" {
+    let pages: Vec<str> = ["Some text of the first page\nthat goes on and on, inter-", "national and well-known\nto all of the", "people of the World. The\nend of the text"]
+    let s = searched(pages, "")
+    for phrase in ["on, inter-national and", "international AND", "of the people of the World", "The end", "well-known to"] {
+        let typed = ""
+        for c in phrase.chars() {
+            std.text.push_char(mut typed, c)
+            s.look_for(Phrase.typed(typed), 1, false)
+            s.finish()
+            let fresh = searched(pages, typed)
+            for n in 0..3 { assert s.matches_from(n) == fresh.matches_from(n) && s.leaves[n].count == fresh.leaves[n].count }
+        }
+        assert s.known().0 == (if phrase == "international AND" { 0 } else { 1 })
+    }
+}
+
+test "search: the word under the cursor, whole and in any case" {
+    let t = page_of("The (cat) cats inter-\nnational Cat")
+    assert t.word_at(4) == "cat"
+    assert t.word_at(6) == "cat"
+    assert t.word_at(17) == "international"
+    assert t.word_at(24) == "international"
+    assert t.word_at(1000) == ""
+    let s = Search.new(1)
+    s.add(0, t)
+    s.look_for(Phrase.whole_word("Cat"), 0, true)
+    s.finish()
+    assert s.known().0 == 2
+}
+
+test "search: every match says the phrase, and none is missed" (seed: u64) {
+    let signs: [str; 8] = ["a", "b", "B", " ", "-", "\u{e4}", "-\n", "\n"]
+    let state = seed + 1
+    let page = "a"
+    for _n in 0..400 {
+        state = (state * 48271) % 2147483647
+        page.push(signs[state / 1000 % 8])
+    }
+    let t = page_of(page)
+    let bare = t.folded().text
+    for phrase in ["a", "ab", "a b", "ba", "bab", "b a"] {
+        let s = searched([page.clone()], phrase)
+        let all = s.matches_from(0)
+        assert all.len() == bare.split(phrase).len() - 1
+        for m in all {
+            let some: Text = Text { letters: t.letters.slice(m.a, std.num.min(m.b + 1, t.letters.len())) }
+            assert some.folded().text == phrase
+        }
+    }
+}

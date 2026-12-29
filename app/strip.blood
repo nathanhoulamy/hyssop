@@ -1,0 +1,733 @@
+/// The strip with the tabs, along one side of the window: where each of them is, which are in sight, what the pointer does there,
+/// and how it is drawn. With one tab there is none. All of it is said along the strip and across it, so that it holds for a strip
+/// that lies over or under the pages and for one that stands beside them. Where things are changes at once, and what the pointer does
+/// goes by that. What is drawn follows it within a moment.
+namespace reader
+
+/// Between the edges of the strip and what is in it.
+const STRIP_EDGE: f32 = 6.0
+/// How thick the groove is that the tabs of a lying strip lie in, and the button for a new tab, which stands behind it.
+const GROOVE: f32 = 28.0
+/// Between the edge of the groove and the tabs.
+const GROOVE_PAD: f32 = 2.0
+/// Between the groove and that button.
+const TAB_GAP: f32 = 4.0
+/// Of a standing strip.
+const STANDING_WIDTH: f32 = 220.0
+/// Of a tab, along the strip: in one that lies they share the room, and with less than this it scrolls. In one that stands each has
+/// the same height.
+const LEAST_TAB: f32 = 140.0
+const TAB_ROW: f32 = 28.0
+/// Before the name of a tab, and what is kept free behind it for its key, the cross or the dot.
+const TAB_PAD: f32 = 12.0
+const TAB_SIGN: f32 = 34.0
+const CROSS: f32 = 16.0
+/// Where the tabs begin in a strip that is the title bar as well: behind the three buttons of the window.
+const BEHIND_BUTTONS: f32 = 84.0
+/// How far a tab is pulled before it moves.
+const PULL: f32 = 5.0
+/// The mark of changes that are not saved.
+const UNSAVED_DOT: f32 = 6.0
+/// From the ends of the line between two tabs to the edges of these.
+const LINE_PAD: f32 = 5.0
+/// What sums of lengths may differ by without having moved.
+const UNMOVED: f32 = 0.01
+
+/// A tab that is held, along the strip: how far from its beginning, where the button went down, and whether it has been pulled away from there.
+@derive(Copy)
+struct Held { inside: f32, from: f32, pulled: bool }
+
+struct Strip {
+    side: Side = .Top
+    length: f32 = 0.0
+    /// How high the title bar is, or 0 without one. A strip at the top takes its place, and any other is below it.
+    title: f32 = 0.0
+    /// How much of it has gone out of sight at its beginning.
+    gone: f32 = 0.0
+    /// Where the pointer is in the strip, if it is over it.
+    pointer: Option<(f32, f32)> = .None
+    held: Option<Held> = .None
+    /// For which the tab that is seen was last brought into sight.
+    brought: Option<Fitted> = .None
+    /// Cmd is held, and each tab shows its key.
+    shows_keys: bool = false
+    /// All that follows is how it is drawn. The time of that goes on only with the frames, or a movement would be over before anything
+    /// of it was seen when a frame has to wait.
+    now: u64 = 0
+    ticked: u64 = 0
+    /// Something of it has moved since the last frame.
+    changed: bool = false
+    /// How much of its depth is there, and how much of the keys: 0 is nothing, 1 all.
+    unfolded: Glide = Glide {}
+    keys: Glide = Glide {}
+    /// How much further down the pages are than they will be. At the end of a document they cannot stay where they are when the room
+    /// for them changes.
+    pages: Glide = Glide {}
+    /// How much further along it was before the tab that is seen was brought into sight.
+    behind: Glide = Glide {}
+    /// The tab that has the mark, and how far the edges of the mark are from those of that tab.
+    seen: u64 = 0
+    mark_start: Glide = Glide {}
+    mark_end: Glide = Glide {}
+    shapes: Vec<TabShape> = []
+}
+
+/// A tab as it is drawn, one after the other along the strip. That of a tab which was closed is only a name that shrinks.
+struct TabShape {
+    id: u64
+    name: str = ""
+    folder: str = ""
+    closed: bool = false
+    length: Glide = Glide {}
+    /// From where it belongs to where it is, after it has been moved among the others.
+    aside: Glide = Glide {}
+    /// Its full length while it opens or closes, for which its words are laid out then, or 0.
+    whole: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+struct Fitted { at: u64, count: u64, side: Side, length: f32, title: f32 = 0.0 }
+
+@derive(Copy, Eq)
+enum OnStrip { Tab { at: u64 }, Cross { at: u64 }, New, Nothing }
+
+/// Whether it is somewhere on this tab.
+priv fn OnStrip.is_tab(o: OnStrip, at: u64) -> bool { o == OnStrip.Tab { at } || o == OnStrip.Cross { at } }
+
+/// Whether a strip there stands beside the pages.
+fn Side.stands(side: Side) -> bool { side is .Left || side is .Right }
+/// Whether it comes before the pages.
+fn Side.is_first(side: Side) -> bool { side is .Top || side is .Left }
+/// How much of the window it takes, across the strip.
+fn Side.depth(side: Side) -> f32 { if side.stands() { STANDING_WIDTH } else { GROOVE + STRIP_EDGE * 2.0 } }
+/// Along the strip and across it, from right and down, and the other way round.
+priv fn Side.turned(side: Side, x: f32, y: f32) -> (f32, f32) { if side.stands() { (y, x) } else { (x, y) } }
+
+/// Where the groove begins.
+priv fn Strip.begins(s: Strip) -> f32 { if s.side is .Top && s.title > 0.0 { BEHIND_BUTTONS } else { STRIP_EDGE } }
+/// The most that can be seen of the tabs.
+priv fn Strip.room(s: Strip) -> f32 { std.f32.max(s.length - s.begins() - STRIP_EDGE - GROOVE_PAD * 2.0 - TAB_GAP - GROOVE, 1.0) }
+/// From the beginning of a tab to that of the next one.
+priv fn Strip.step(s: Strip, count: u64) -> f32 { if s.side.stands() { TAB_ROW } else { std.f32.max(s.room() / count.to_f32(), LEAST_TAB) } }
+/// What is seen of them.
+priv fn Strip.shown(s: Strip, count: u64) -> f32 { std.f32.min(s.step(count) * count.to_f32(), s.room()) }
+/// Where a tab begins in the groove, on a whole point.
+priv fn Strip.start_of(s: Strip, at: u64, count: u64) -> f32 { GROOVE_PAD + std.f32.round(at.to_f32() * s.step(count) - s.gone) }
+priv fn Strip.length_of(s: Strip, at: u64, count: u64) -> f32 { std.f32.round((at + 1).to_f32() * s.step(count)) - std.f32.round(at.to_f32() * s.step(count)) }
+/// The button for a new tab, behind the groove.
+priv fn Strip.new_tab_at(s: Strip, count: u64) -> f32 { s.begins() + s.shown(count) + GROOVE_PAD * 2.0 + TAB_GAP }
+
+priv fn Strip.scroll(mut s: Strip, by: f32, count: u64) { s.gone = std.f32.clamp(s.gone + by, 0.0, s.step(count) * count.to_f32() - s.shown(count)) }
+
+/// Brings a tab into sight, but only when something has changed, as the wheel can take it out of it.
+fn Strip.bring(mut s: Strip, now: Fitted) {
+    if s.brought == .Some(now) { return }
+    s.brought = .Some(now)
+    s.side = now.side
+    s.length = now.length
+    s.title = now.title
+    let before = s.gone + s.behind.at(s.now)
+    let start = now.at.to_f32() * s.step(now.count)
+    s.gone = std.f32.clamp(s.gone, start + s.step(now.count) - s.room(), start)
+    s.scroll(0.0, now.count)
+    if before != s.gone + s.behind.at(s.now) { s.behind = s.back_from(before - s.gone) }
+}
+
+/// The way back to where something belongs, from so far beside it.
+priv fn Strip.back_from(s: Strip, beside: f32) -> Glide { Glide { from: beside, to: 0.0, since: s.now } }
+
+fn Strip.moves(s: Strip) -> bool {
+    let now = s.now
+    for g in [s.unfolded, s.keys, s.pages, s.behind, s.mark_start, s.mark_end] { if g.moves(now) { return true } }
+    s.shapes.any { (shape: TabShape) -> bool => shape.length.moves(now) || shape.aside.moves(now) }
+}
+
+/// So much time goes by for what is drawn.
+priv fn Strip.pass(mut s: Strip, ns: u64) {
+    s.now += ns
+    s.changed = true
+    let now = s.now
+    s.shapes.retain { (shape: TabShape) -> bool => !shape.closed || shape.length.moves(now) }
+    if !s.moves() { s.ticked = 0 }
+}
+
+/// It is time for another frame of a movement, or for the first one.
+fn Strip.tick(mut s: Strip, now: u64) {
+    let elapsed = frame_time(s.ticked, now)
+    s.ticked = now
+    s.pass(elapsed.to_u64())
+}
+
+/// Everything is at once where it belongs.
+fn Strip.skip(mut s: Strip) { s.pass(GLIDING_NS) }
+
+priv fn shape_of(shapes: Vec<TabShape>, id: u64) -> Option<u64> { shapes.find_index { (shape: TabShape) -> bool => shape.id == id } }
+
+/// Where each shape begins, from the beginning of the first.
+priv fn Strip.starts(s: Strip) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let next: f32 = 0.0
+    for shape in s.shapes {
+        out.push(next + shape.aside.at(s.now))
+        next += shape.length.at(s.now)
+    }
+    out
+}
+
+/// Where the mark begins and ends, from there as well.
+priv fn Strip.mark(s: Strip, starts: Vec<f32>) -> Option<(f32, f32)> {
+    let i = shape_of(s.shapes, s.seen) ?? return .None
+    .Some((starts[i] + s.mark_start.at(s.now), starts[i] + s.shapes[i].length.at(s.now) + s.mark_end.at(s.now)))
+}
+
+/// Whether the shapes are those of these tabs.
+priv fn Strip.is_of(s: Strip, tabs: Vec<Tab>) -> bool {
+    let open = [shape.id for shape in s.shapes if !shape.closed]
+    if open.len() != tabs.len() { return false }
+    for i in 0..open.len() { if open[i] != tabs[i].id { return false } }
+    true
+}
+
+/// Lets the shapes follow the tabs. One that is new grows out of nothing, one that was closed shrinks to it, and all others go where
+/// they belong from where they are.
+priv fn Strip.follow(mut s: Strip, tabs: Vec<Tab>, seen: u64) {
+    let starts = s.starts()
+    let mark = s.mark(starts)
+    s.take_over(tabs)
+    let old = std.mem.take(mut s.shapes)
+    for i in 0..old.len() {
+        if old[i].closed || tab_with(tabs, old[i].id) is .Some(_) { continue }
+        old[i].closed = true
+        if old[i].whole == 0.0 || !old[i].length.moves(s.now) { old[i].whole = old[i].length.at(s.now) }
+        old[i].length.go(0.0, s.now)
+    }
+    // one that was closed stays behind the one that it was behind
+    s.take_closed(old, 0)
+    for at in 0..tabs.len() {
+        let was = shape_of(old, tabs[at].id)
+        let shape = if was is .Some(i) { old[i].clone() } else { TabShape { id: tabs[at].id } }
+        let whole = s.length_of(at, tabs.len())
+        shape.whole = if was is .None || shape.whole > 0.0 && shape.length.moves(s.now) { whole } else { 0.0 }
+        shape.length.go(whole, s.now)
+        shape.name = tabs[at].name.clone()
+        shape.folder = tabs[at].folder.clone()
+        s.shapes.push(move shape)
+        if was is .Some(i) { s.take_closed(old, i + 1) }
+    }
+    s.keep_places(old, starts)
+    let now_seen = tabs[seen].id
+    if now_seen == s.seen { return }
+    s.seen = now_seen
+    s.mark_start = Glide {}
+    s.mark_end = Glide {}
+    if mark is .Some((start, end)) && s.mark(s.starts()) is .Some((new_start, new_end)) {
+        s.mark_start = s.back_from(start - new_start)
+        s.mark_end = s.back_from(end - new_end)
+    }
+}
+
+/// A document that has taken the place of another one has its shape too, and only the name changes.
+priv fn Strip.take_over(mut s: Strip, tabs: Vec<Tab>) {
+    let open = [i for i in 0..s.shapes.len() if !s.shapes[i].closed]
+    if open.len() != tabs.len() { return }
+    for at in 0..open.len() {
+        let id = s.shapes[open[at]].id
+        if tab_with(tabs, id) is .Some(_) || shape_of(s.shapes, tabs[at].id) is .Some(_) { continue }
+        s.shapes[open[at]].id = tabs[at].id
+        if s.seen == id { s.seen = tabs[at].id }
+    }
+}
+
+/// Takes those from `first` on that are closed, up to the next one that is not.
+priv fn Strip.take_closed(mut s: Strip, old: Vec<TabShape>, first: u64) {
+    for i in first..old.len() {
+        if !old[i].closed { return }
+        s.shapes.push(old[i].clone())
+    }
+}
+
+/// Shapes that others have moved past start from where they were.
+priv fn Strip.keep_places(mut s: Strip, old: Vec<TabShape>, before: Vec<f32>) {
+    let starts = s.starts()
+    for i in 0..s.shapes.len() {
+        let was = shape_of(old, s.shapes[i].id) ?? continue
+        let moved = before[was] - starts[i]
+        if std.f32.abs(moved) > UNMOVED { s.shapes[i].aside = s.back_from(moved + s.shapes[i].aside.at(s.now)) }
+    }
+}
+
+/// What is at a point of the strip. While the keys are shown there is no cross.
+fn Strip.spot(s: Strip, x: f32, y: f32, count: u64) -> OnStrip {
+    let (along, across) = s.side.turned(x, y)
+    if across < STRIP_EDGE || across >= s.side.depth() - STRIP_EDGE { return .Nothing }
+    let new = s.new_tab_at(count)
+    if along >= new && along < new + GROOVE && across < STRIP_EDGE + GROOVE { return .New }
+    let inside = along - s.begins() - GROOVE_PAD
+    if inside < 0.0 || inside >= s.shown(count) { return .Nothing }
+    let at = std.num.min(((inside + s.gone) / s.step(count)).to_u64(), count - 1)
+    let right = if s.side.stands() { STANDING_WIDTH - STRIP_EDGE - GROOVE_PAD } else { s.begins() + s.start_of(at + 1, count) }
+    if !s.shows_keys && x >= right - CROSS - TAB_PAD * 0.5 { OnStrip.Cross { at } } else { OnStrip.Tab { at } }
+}
+
+/// Where a tab that is pulled belongs: at the place that most of it covers.
+priv fn Strip.place_at(s: Strip, start: f32, count: u64) -> u64 { std.f32.clamp((start - GROOVE_PAD + s.gone) / s.step(count) + 0.5, 0.0, (count - 1).to_f32()).to_u64() }
+
+fn App.has_strip(a: App) -> bool { a.tabs.len() > 1 }
+
+/// Gives the strip the side that is chosen, the length that the window and its title bar leave there, and the tabs of now.
+fn App.fit_strip(mut a: App, window: ui.Rect) {
+    let side = a.preferences.tabs
+    let wanted = Fitted { at: a.at, count: a.tabs.len(), side, length: side.turned(window.w, window.h - a.title_bar).0, title: a.title_bar }
+    if a.strip.brought == .Some(wanted) && a.strip.is_of(a.tabs) { return }
+    let resized = if a.strip.brought is .Some(before) { before.side != side || before.length != wanted.length || before.title != wanted.title } else { true }
+    a.strip.bring(wanted)
+    a.strip.follow(a.tabs, a.at)
+    // what nobody sees need not move
+    if a.strip.unfolded.at(a.strip.now) == 0.0 { a.strip.skip() }
+    a.strip.unfolded.go(if a.has_strip() { 1.0 } else { 0.0 }, a.strip.now)
+    if resized { a.strip.skip() }
+}
+
+/// Where the strip is in the window, and where the pages are. What is above both is the title bar.
+fn App.areas(a: App, window: ui.Rect) -> (ui.Rect, ui.Rect) {
+    if a.presents() { return (ui.Rect.zero(), window) }
+    let side = a.strip.side
+    let bar = if side is .Top && a.has_strip() { 0.0 } else { a.strip.title }
+    let below = ui.Rect { y: window.y + bar, h: std.f32.max(window.h - bar, 0.0), ..window }
+    if !a.has_strip() { return (ui.Rect.zero(), below) }
+    let (along, across) = side.turned(below.w, below.h)
+    let (depth, rest) = (side.depth(), std.f32.max(across - side.depth(), 0.0))
+    let (strip, pages) = if side.is_first() { (side.box(0.0, 0.0, along, depth), side.box(0.0, depth, along, rest)) } else { (side.box(0.0, rest, along, depth), side.box(0.0, 0.0, along, rest)) }
+    (ui.Rect { y: strip.y + bar, ..strip }, ui.Rect { y: pages.y + bar, ..pages })
+}
+
+/// How deep the strip is when so much of it is there. One at the top begins as the title bar, if there is one.
+priv fn Strip.depth_at(s: Strip, unfolded: f32) -> f32 {
+    let folded = if s.side is .Top { s.title } else { 0.0 }
+    folded + (s.side.depth() - folded) * unfolded
+}
+fn Strip.depth_now(s: Strip) -> f32 { s.depth_at(s.unfolded.at(s.now)) }
+
+/// How much lower the buttons of the window are than macOS has them, so that they stay in the middle of the strip.
+fn Strip.lowers_buttons(s: Strip) -> f32 { if s.side is .Top && s.title > 0.0 { (s.depth_now() - s.title) * 0.5 } else { 0.0 } }
+
+/// The width and the height that the pages have in points now: more than they are laid out for while the strip unfolds, and less while
+/// it folds.
+fn App.room(a: App) -> (f32, f32) {
+    let view = a.tabs[a.at].session.view
+    let (along, across) = a.strip.side.turned((view.width / view.scale).to_f32(), (view.height / view.scale).to_f32())
+    a.strip.side.turned(along, across + a.strip.depth_at(a.strip.unfolded.to) - a.strip.depth_now())
+}
+
+/// The room for the pages has changed, by which they would jump down so many points.
+fn Strip.keep_pages(mut s: Strip, lower: f32) { if lower != 0.0 && s.unfolded.moves(s.now) { s.pages = s.back_from(0.0 - lower) } }
+
+/// Cmd has gone down, or is not held any more, or not for us.
+fn App.show_keys_of_tabs(mut a: App, held: bool) {
+    a.changed = a.changed || a.has_strip() && held != a.strip.shows_keys
+    a.strip.shows_keys = held
+    a.strip.keys.go(if held { 1.0 } else { 0.0 }, a.strip.now)
+    // that nobody sees
+    if !a.has_strip() { a.strip.keys = Glide { from: a.strip.keys.to, ..a.strip.keys } }
+}
+
+/// The key that goes to a tab, with Cmd: its number up to 8, and 9 for the last one.
+fn key_of_tab(at: u64, count: u64) -> Option<u64> { if at < 8 { .Some(at + 1) } else if at + 1 == count { .Some(9) } else { .None } }
+
+/// False where there is nothing to press.
+fn App.press_strip(mut a: App, x: f32, y: f32, button: ui.Button) -> bool {
+    let spot = a.strip.spot(x, y, a.tabs.len())
+    a.changed = true
+    match spot {
+        .Tab { at } | .Cross { at } => if button is .Middle || button is .Left && spot is .Cross { .. } { a.leave(at, false) } else if button is .Left {
+            a.go_to(at)
+            let along = a.strip.side.turned(x, y).0
+            a.strip.held = .Some(Held { inside: along - a.strip.start_of(at, a.tabs.len()), from: along, pulled: false })
+        }
+        .New => if button is .Left { a.open_empty() }
+        .Nothing => {}
+    }
+    !(spot is .Nothing)
+}
+
+/// The pointer has moved. `over` when it is over the strip.
+fn App.move_on_strip(mut a: App, x: f32, y: f32, over: bool) {
+    let count = a.tabs.len()
+    let before = a.strip.pointer
+    // a tab that is held goes along the strip wherever the pointer is
+    a.strip.pointer = if over || a.strip.held is .Some(_) { .Some((x, y)) } else { .None }
+    if a.strip.held is .Some(held) {
+        a.strip.changed = true
+        let along = a.strip.side.turned(x, y).0
+        if !held.pulled && std.f32.abs(along - held.from) < PULL { return }
+        a.strip.held = .Some(Held { pulled: true, ..held })
+        let place = a.strip.place_at(along - held.inside, count)
+        if place != a.at { a.move_to(place) }
+    } else if a.strip.hovered(before, count) != a.strip.hovered(a.strip.pointer, count) { a.changed = true }
+}
+
+/// Where the tab that is pulled begins now in the groove, of which `shown` is seen.
+priv fn Strip.pulled_to(s: Strip, length: f32, shown: f32) -> Option<f32> {
+    let held = s.held ?? return .None
+    let (x, y) = s.pointer ?? return .None
+    if held.pulled { .Some(std.f32.clamp(s.side.turned(x, y).0 - held.inside, GROOVE_PAD, std.f32.max(GROOVE_PAD + shown - length, GROOVE_PAD))) } else { .None }
+}
+
+/// The tab that is held goes to its place from where it was pulled to.
+fn App.let_go_of_tab(mut a: App) {
+    let s = a.strip
+    if shape_of(s.shapes, s.seen) is .Some(i) { if s.pulled_to(s.shapes[i].length.at(s.now), s.shown(a.tabs.len())) is .Some(start) {
+        let place = GROOVE_PAD + s.starts()[i] - s.shapes[i].aside.at(s.now) - s.gone - s.behind.at(s.now)
+        a.strip.shapes[i].aside = s.back_from(start - place)
+    } }
+    a.strip.held = .None
+    a.changed = true
+}
+
+priv fn Strip.hovered(s: Strip, pointer: Option<(f32, f32)>, count: u64) -> OnStrip { if pointer is .Some((x, y)) { s.spot(x, y, count) } else { .Nothing } }
+
+/// A mouse has only one wheel, which turns a strip that lies as well.
+fn App.turn_strip(mut a: App, way: Travel) {
+    a.strip.scroll((if a.strip.side.stands() { way.down } else { way.across + way.down }).to_f32(), a.tabs.len())
+    a.changed = true
+}
+
+@derive(Copy)
+struct StripStyles { strip: ui.StyleId, groove: ui.StyleId, tab: ui.StyleId, over: ui.StyleId, seen: ui.StyleId, new: ui.StyleId, button: ui.StyleId, name: ui.StyleId, dim: ui.StyleId, line: ui.StyleId, dot: ui.StyleId }
+
+priv fn StripStyles.of(t: Theme, mut v: ui.View<Msg>) -> StripStyles {
+    let font = tab_font()
+    let groove = mixed(t.surround, t.bar_text, 0.07)
+    // what is raised in a dark theme cannot be told from what is behind it
+    let seen = if luminance(t.page) < luminance(t.text) { mixed_away(groove, t.bar_text, 1.35) } else { t.raised }
+    let over = mixed(groove, t.bar_text, 0.06)
+    let tab = ui.Style { corners: .Capsule, clip_children: true }
+    let lit = ui.Style { bg: colour(seen), hover_bg: colour(seen), border: .Some(ui.Color.from_rgb(t.bar_text, 0.1)), border_w: 0.5, ..tab }
+    StripStyles {
+        strip: v.style(ui.Style { bg: colour(t.surround), clip_children: true })
+        groove: v.style(ui.Style { bg: colour(groove), radius: GROOVE * 0.5, clip_children: true })
+        tab: v.style(tab)
+        over: v.style(ui.Style { bg: colour(over), hover_bg: colour(over), ..tab })
+        seen: v.style(lit)
+        new: v.style(ui.Style { hover_bg: colour(over), ..lit })
+        button: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(t.bar_text, 0.12)), corners: .Circle })
+        name: v.style(ui.Style { color: colour(read_on(t.bar_text, seen)), font })
+        dim: v.style(ui.Style { color: colour(read_on(t.bar_dim, over)), font })
+        line: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(t.bar_text, 0.16)) })
+        dot: v.style(ui.Style { bg: colour(t.bar_dim), corners: .Circle })
+    }
+}
+
+/// A box that begins so far along the strip and across it.
+priv fn Side.box(side: Side, along: f32, across: f32, length: f32, depth: f32) -> ui.Rect {
+    if side.stands() { ui.Rect.new(across, along, depth, length) } else { ui.Rect.new(along, across, length, depth) }
+}
+
+/// Draws something at its place in a stack. It ends where the thing ends, as what does not fit goes out at the left and above.
+priv fn draw_at(mut v: ui.View<Msg>, key: str, style: ui.StyleId, r: ui.Rect, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: std.f32.max(r.y + r.h, 0.0) }, justify: .End }) { v =>
+        v.row("across", ui.Box { w: .Fixed { pt: std.f32.max(r.x + r.w, 0.0) }, h: .Fixed { pt: r.h }, justify: .End }) { v => v.stack("it", ui.Box { style, w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h } }, body) }
+    }
+}
+
+/// What moves lies on half points, which most screens have, and what rests on whole ones.
+priv fn Strip.on_grid(s: Strip, along: f32) -> f32 { if s.moves() { std.f32.round(along * 2.0) * 0.5 } else { std.f32.round(along) } }
+
+/// The name of the document in the middle of the title bar, as far as the buttons leave room for it.
+fn draw_title(a: App, mut v: ui.View<Msg>, height: f32) {
+    let ground = v.style(ui.Style { bg: colour(a.theme.surround) })
+    let ink = v.style(ui.Style { color: colour(read_on(a.theme.bar_dim, a.theme.surround)), font: tab_font() })
+    let tab = a.tabs[a.at]
+    let name = fitted(mut v, if tab.is_empty() { a.title() } else { tab.name.clone() }, v.width() - BEHIND_BUTTONS * 2.0, tab_font()).0
+    v.row("title", ui.Box { style: ground, w: .Fill, h: .Fixed { pt: height }, align: .Center, justify: .Center }) { v => v.text("name", name, ink) }
+}
+
+fn draw_strip(a: App, mut v: ui.View<Msg>) {
+    let styles = StripStyles.of(a.theme, mut v)
+    let s = a.strip
+    let (depth, there) = (s.side.depth(), s.depth_now())
+    // it comes out from the edge of the window
+    let across = if s.side.is_first() { STRIP_EDGE - depth + depth * s.unfolded.at(s.now) } else { STRIP_EDGE }
+    let shown = s.shown_now(a.tabs.len())
+    let (w, h): (ui.Sizing, ui.Sizing) = if s.side.stands() { (.Fixed { pt: there }, .Fill) } else { (.Fill, .Fixed { pt: there }) }
+    v.stack("strip", ui.Box { style: styles.strip, w, h }) { v =>
+        // the tabs come out over it, and go away from it
+        if s.title > 0.0 && s.side is .Top && !a.has_strip() { draw_title(a, mut v, there) }
+        if s.unfolded.at(s.now) == 0.0 { return }
+        draw_at(mut v, "groove", styles.groove, s.side.box(s.begins(), across, shown + GROOVE_PAD * 2.0, depth - STRIP_EDGE * 2.0)) { v => draw_shapes(a, mut v, styles, shown) }
+        draw_at(mut v, "new", styles.new, s.side.box(s.begins() + shown + GROOVE_PAD * 2.0 + TAB_GAP, across, GROOVE, GROOVE)) { v =>
+            v.on_click(Msg.Act { what: .New })
+            v.row("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { v => v.system_symbol("symbol", "plus", 16.0, 13.0, 1, ink_of(a.theme.bar_text)) }
+        }
+    }
+}
+
+/// What is seen of the shapes. Those in a strip that lies share the same room, however many they are.
+priv fn Strip.shown_now(s: Strip, count: u64) -> f32 {
+    if !s.side.stands() { return s.shown(count) }
+    let all: f32 = 0.0
+    for shape in s.shapes { all += shape.length.at(s.now) }
+    std.f32.min(s.on_grid(all), s.room())
+}
+
+/// The tabs in their groove, the lines between them, and the mark of the one that is seen: under the names, but over the other tabs
+/// when it is pulled or goes to its place.
+priv fn draw_shapes(a: App, mut v: ui.View<Msg>, styles: StripStyles, shown: f32) {
+    let s = a.strip
+    let count = a.tabs.len()
+    let over = if s.held is .Some(_) { OnStrip.Nothing } else { s.hovered(s.pointer, count) }
+    let seen = shape_of(s.shapes, s.seen) ?? return
+    let starts = s.starts()
+    let (mark_start, mark_end) = s.mark(starts) ?? return
+    let pulled = s.pulled_to(s.shapes[seen].length.at(s.now), shown)
+    let lifted = pulled is .Some(_) || s.shapes[seen].aside.moves(s.now)
+    let from = GROOVE_PAD - s.gone - s.behind.at(s.now)
+    let (first, last) = if pulled is .Some(start) { (s.on_grid(start), s.on_grid(start + mark_end - mark_start)) } else { (s.on_grid(from + mark_start), s.on_grid(from + mark_end)) }
+    let inner = s.side.depth() - (STRIP_EDGE + GROOVE_PAD) * 2.0
+    let mark = s.side.box(first, GROOVE_PAD, last - first, inner)
+    if !lifted { draw_at(mut v, "mark", styles.seen, mark) { _v => {} } }
+    for i in 0..s.shapes.len() {
+        let (start, end) = (s.on_grid(from + starts[i]), s.on_grid(from + starts[i] + s.shapes[i].length.at(s.now)))
+        if end <= start || end <= 0.0 || start >= shown + GROOVE_PAD * 2.0 || lifted && i == seen { continue }
+        let at = tab_with(a.tabs, s.shapes[i].id)
+        draw_tab(a, mut v, styles, s.shapes[i], at, s.side.box(start, GROOVE_PAD, end - start, inner), over)
+        let is_beside_seen = end > first - 1.0 && end < last + 1.0 || lifted && (i == seen || i + 1 == seen)
+        // names below each other that all begin at the left need no line
+        if at is .Some(k) && k + 1 < count && !s.side.stands() && !is_beside_seen && !over.is_tab(k) && !over.is_tab(k + 1) { draw_at(mut v, "line $k", styles.line, s.side.box(end - 0.5, GROOVE_PAD + LINE_PAD, 1.0, inner - LINE_PAD * 2.0)) { _v => {} } }
+    }
+    if lifted {
+        draw_at(mut v, "mark", styles.seen, mark) { _v => {} }
+        draw_tab(a, mut v, styles, s.shapes[seen], .Some(a.at), mark, over)
+    }
+}
+
+priv fn tab_font() -> ui.Font { ui.Font { size_pt: 12.0 } }
+
+/// Where the words of a tab begin: at the left in a strip that stands, and else so that they are in the middle, or as near to it as
+/// what is kept free behind them allows. So they stay where they are whatever is shown there.
+priv fn Side.words_at(side: Side, width: f32, words: f32) -> f32 { if side.stands() { TAB_PAD } else { std.f32.max(std.f32.min(std.f32.round((width - words) * 0.5), width - TAB_SIGN - words), TAB_PAD) } }
+
+priv fn faded(mut v: ui.View<Msg>, opacity: f32) -> ui.StyleId { if opacity < 1.0 { v.style(ui.Style { opacity }) } else { ui.StyleId.none() } }
+
+/// `at` is where it is among the tabs, if it is not closed.
+priv fn draw_tab(a: App, mut v: ui.View<Msg>, styles: StripStyles, shape: TabShape, at: Option<u64>, r: ui.Rect, over: OnStrip) {
+    let s = a.strip
+    let is_seen = shape.id == s.seen
+    let is_over = if at is .Some(k) { over.is_tab(k) } else { false }
+    let words = if is_seen { styles.name } else { styles.dim }
+    // one that opens or closes has its words where they are when it is whole. What does not fit is cut off, and they fade
+    let part = if shape.whole > 0.0 && shape.length.moves(s.now) { std.f32.min(shape.length.at(s.now) / shape.whole, 1.0) } else { 1.0 }
+    let width = if part < 1.0 && !s.side.stands() { shape.whole } else { r.w }
+    let room = width - TAB_PAD - TAB_SIGN
+    // the folder takes what the name leaves, and at least a part if it is needed
+    let (folder, wide) = fitted(mut v, shape.folder, room * 0.4, tab_font())
+    let gap = if wide > 0.0 { TAB_PAD * 0.5 } else { 0.0 }
+    let (name, long) = fitted(mut v, shape.name, room - wide - gap, tab_font())
+    draw_at(mut v, "tab ${shape.id}", if is_over && !is_seen { styles.over } else { styles.tab }, r) { v =>
+        if at is .Some(k) { v.on_click(Msg.ShowTab { at: k }) }
+        v.row("words", ui.Box { style: faded(mut v, part), w: .Fill, h: .Fill, align: .Center, gap, pad: ui.Insets { left: s.side.words_at(width, long + gap + wide) } }) { v =>
+            v.text_box("name", name, .Fixed { pt: long }, .Hug, words)
+            if wide > 0.0 { v.text_box("folder", folder, .Fixed { pt: wide }, .Hug, styles.dim) }
+        }
+        if at is .Some(k) { draw_sign(a, mut v, styles, k, over, r.h, part) }
+    }
+}
+
+/// What a tab has at its end: its key while Cmd is held, and otherwise the cross or the dot.
+priv fn draw_sign(a: App, mut v: ui.View<Msg>, styles: StripStyles, at: u64, over: OnStrip, height: f32, part: f32) {
+    let keys = a.strip.keys.at(a.strip.now)
+    let is_over = over.is_tab(at)
+    if keys > 0.0 && key_of_tab(at, a.tabs.len()) is .Some(number) { v.row("key", ui.Box { style: faded(mut v, keys * part), w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { right: TAB_PAD - GROOVE_PAD } }) { v => v.text("key", "\u{2318}$number", if at == a.at { styles.name } else { styles.dim }) } }
+    if keys == 1.0 { return }
+    // the cross and the dot are as far from the end of the tab as from its other edges
+    v.row("sign", ui.Box { style: faded(mut v, (1.0 - keys) * part), w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { right: (height - (if is_over { CROSS } else { UNSAVED_DOT })) * 0.5 } }) { v =>
+        if is_over {
+            v.row("cross", ui.Box { style: if over is .Cross { .. } { styles.button } else { styles.tab }, w: .Fixed { pt: CROSS }, h: .Fixed { pt: CROSS }, align: .Center, justify: .Center }) { v => v.system_symbol("symbol", "xmark", 10.0, 8.0, 2, ink_of(a.theme.bar_text)) }
+        } else if a.tabs[at].session.notebook.unsaved() { v.rect("dot", ui.Box { style: styles.dot, w: .Fixed { pt: UNSAVED_DOT }, h: .Fixed { pt: UNSAVED_DOT } }) }
+    }
+}
+
+/// What is so far along the strip, in the middle of it.
+priv fn Strip.spot_along(s: Strip, along: f32, count: u64) -> OnStrip {
+    let (x, y) = s.side.turned(along, s.side.depth() * 0.5)
+    s.spot(x, y, count)
+}
+
+test "strip: the geometry is the same along each side, down to the cross" {
+    for side in [Side.Top, .Bottom, .Left, .Right] {
+        let s = Strip {}
+        s.bring(Fitted { at: 1, count: 4, side, length: 1000.0 })
+        let (first, step) = (STRIP_EDGE + GROOVE_PAD, s.step(4))
+        assert step == (if side.stands() { TAB_ROW } else { s.room() / 4.0 }) && s.gone == 0.0
+        assert s.spot_along(first + step * 0.5, 4) == OnStrip.Tab { at: 0 } && s.spot_along(first + step * 3.5, 4) == OnStrip.Tab { at: 3 }
+        // the edges are for moving the window, and so is what a strip that stands leaves free at its end
+        let (x, y) = side.turned(first + 20.0, 2.0)
+        assert s.spot_along(STRIP_EDGE - 1.0, 4) is .Nothing && s.spot(x, y, 4) is .Nothing && s.spot_along(999.0, 4) is .Nothing
+        let (across, down) = side.turned(first + step * 4.0 + GROOVE_PAD + TAB_GAP + 10.0, STRIP_EDGE + 10.0)
+        assert s.spot(across, down, 4) is .New
+        let (right, middle) = if side.stands() { (STANDING_WIDTH - first - 10.0, first + step * 2.5) } else { (first + step * 3.0 - 10.0, side.depth() * 0.5) }
+        assert s.spot(right, middle, 4) == OnStrip.Cross { at: 2 }
+        s.shows_keys = true
+        assert s.spot(right, middle, 4) == OnStrip.Tab { at: 2 }
+    }
+}
+
+test "strip: when there is no room for all tabs, the one that is seen is brought into sight" {
+    for side in [Side.Top, .Left] {
+        let s = Strip {}
+        s.bring(Fitted { at: 49, count: 50, side, length: 1000.0 })
+        assert s.step(50) == (if side.stands() { TAB_ROW } else { LEAST_TAB }) && s.shown(50) == s.room()
+        assert s.start_of(50, 50) == GROOVE_PAD + s.room() && s.new_tab_at(50) + GROOVE + STRIP_EDGE == 1000.0
+        // the wheel takes it out of sight, and it stays there until another one is seen
+        s.scroll(-1e9, 50)
+        s.bring(Fitted { at: 49, count: 50, side, length: 1000.0 })
+        assert s.gone == 0.0
+        s.bring(Fitted { at: 40, count: 50, side, length: 1000.0 })
+        assert s.start_of(41, 50) == GROOVE_PAD + s.room()
+        s.bring(Fitted { at: 40, count: 50, side, length: 300.0 })
+        assert s.start_of(40, 50) >= GROOVE_PAD && s.start_of(41, 50) <= GROOVE_PAD + s.room()
+    }
+}
+
+test "strip: the first eight tabs have their number as a key, and the last of nine or more has 9" {
+    assert [key_of_tab(at, 4) ?? 0 for at in 0..4u64] == [1u64, 2, 3, 4]
+    assert [key_of_tab(at, 9) ?? 0 for at in 7..9u64] == [8u64, 9] && [key_of_tab(at, 12) ?? 0 for at in 7..12u64] == [8u64, 0, 0, 0, 9]
+}
+
+test "strip: a name is in the middle of its tab, or stands at the left, and leaves room for what comes and goes behind it" {
+    assert Side.Top.words_at(300.0, 100.0) == 100.0 && Side.Left.words_at(300.0, 100.0) == TAB_PAD
+    assert Side.Top.words_at(120.0, 80.0) == TAB_PAD && Side.Bottom.words_at(160.0, 100.0) == 160.0 - TAB_SIGN - 100.0
+}
+
+test "strip: a tab is chosen, closed and pulled to another place" {
+    provide { Documents } {
+        for side in [Side.Bottom, .Right] {
+            let a = with_tabs(["/a", "/b", "/c"])
+            a.preferences.tabs = side
+            a.fit_strip(ui.Rect.new(0.0, 0.0, 1000.0, 800.0))
+            // the beginning of the second tab and more, in the middle of the strip
+            let (start, step) = (STRIP_EDGE + a.strip.start_of(1, 3), a.strip.step(3))
+            let (x, y) = side.turned(start + step * 0.3, side.depth() * 0.5)
+            a.press_strip(x, y, .Left)
+            a.move_on_strip(x + 2.0, y + 2.0, true)
+            assert a.row() == "a *b c"
+            let (behind, below) = side.turned(start + step * 1.3, side.depth() * 0.5)
+            a.move_on_strip(behind, below, true)
+            assert a.row() == "a c *b"
+            a.move_on_strip(0.0, 0.0, false)
+            assert a.row() == "*b a c"
+            a.let_go_of_tab()
+            a.press_strip(x, y, .Middle)
+            a.see_off()
+            assert a.row() == "*b c"
+        }
+    }
+}
+
+/// Where a tab is drawn from and to, or nothing if it is not.
+priv fn Strip.drawn(s: Strip, id: u64) -> (f32, f32) {
+    let i = shape_of(s.shapes, id) ?? return (0.0, 0.0)
+    let start = s.starts()[i]
+    (start, start + s.shapes[i].length.at(s.now))
+}
+
+priv fn are_near(a: (f32, f32), b: (f32, f32)) -> bool { std.f32.abs(a.0 - b.0) < 0.1 && std.f32.abs(a.1 - b.1) < 0.1 }
+
+test "strip: what is drawn follows the tabs from wherever it is, and ends exactly where they are" {
+    let window = ui.Rect.new(0.0, 0.0, 1000.0, 800.0)
+    for side in [Side.Top, .Bottom, .Left, .Right] {
+        let a = with_tabs(["/a", "/b", "/c"])
+        a.preferences.tabs = side
+        a.fit_strip(window)
+        assert !a.strip.moves() && a.strip.depth_now() == side.depth()
+        let first = a.tabs[0].id
+        let (own, last) = (a.strip.drawn(first), a.strip.drawn(a.tabs[2].id))
+        // one opens: nothing has moved yet, the mark included, but it is there to be clicked
+        a.open_empty()
+        a.fit_strip(window)
+        let new = a.tabs[1].id
+        assert a.strip.moves() && a.strip.drawn(new) == (own.1, own.1) && a.strip.drawn(a.tabs[3].id) == last
+        assert are_near(a.strip.mark(a.strip.starts()) ?? (0.0, 0.0), own) && a.strip.spot_along(STRIP_EDGE + a.strip.start_of(1, 4) + 20.0, 4) == OnStrip.Tab { at: 1 }
+        // it is closed while it grows, and one is moved: both go on from there
+        a.strip.pass(GLIDING_NS / 3)
+        let before = [a.strip.drawn(id) for id in [first, new]]
+        a.leave(1, false)
+        a.see_off()
+        a.fit_strip(window)
+        assert are_near(a.strip.drawn(first), before[0]) && are_near(a.strip.drawn(new), before[1]) && a.strip.shapes.len() == 4 && a.row() == "a *b c"
+        a.move_to(0)
+        a.fit_strip(window)
+        assert are_near(a.strip.drawn(first), before[0]) && a.row() == "*b a c"
+        a.strip.pass(GLIDING_NS - 1)
+        assert a.strip.moves()
+        a.strip.pass(1)
+        assert !a.strip.moves() && a.strip.is_of(a.tabs) && a.strip.shapes.len() == 3
+        for at in 0..3 { assert a.strip.drawn(a.tabs[at].id) == (a.strip.start_of(at, 3) - GROOVE_PAD, a.strip.start_of(at + 1, 3) - GROOVE_PAD) }
+        assert a.strip.mark(a.strip.starts()) == .Some(a.strip.drawn(a.tabs[0].id))
+    }
+}
+
+test "strip: it unfolds with the second tab and folds after the last but one, and turns back from the middle" {
+    let window = ui.Rect.new(0.0, 0.0, 1000.0, 800.0)
+    for side in [Side.Top, .Right] {
+        let a = with_tabs(["/a"])
+        a.preferences.tabs = side
+        a.fit_strip(window)
+        assert a.strip.depth_now() == 0.0 && a.areas(window) == (ui.Rect.zero(), window)
+        a.put(1, Tab { path: "/b" })
+        a.fit_strip(window)
+        // the place of everything is that of the end, and only its depth is still to come
+        assert a.strip.depth_now() == 0.0 && a.areas(window).0.w * a.areas(window).0.h == side.depth() * a.strip.length
+        assert a.strip.drawn(a.tabs[1].id).1 == a.strip.step(2) * 2.0
+        a.strip.pass(GLIDING_NS / 2)
+        let half = a.strip.depth_now()
+        assert half > side.depth() * 0.5 && half < side.depth()
+        a.leave(1, false)
+        a.see_off()
+        a.fit_strip(window)
+        assert a.strip.depth_now() == half && a.areas(window).1 == window
+        // the end of a document is still where it was
+        a.strip.keep_pages(30.0)
+        assert a.strip.pages.at(a.strip.now) == -30.0
+        a.strip.skip()
+        assert a.strip.depth_now() == 0.0 && a.strip.pages.at(a.strip.now) == 0.0 && !a.strip.moves()
+    }
+}
+
+test "strip: at the top it takes the place of the title bar, grows out of it, and has its tabs behind the buttons" {
+    let window = ui.Rect.new(0.0, 0.0, 1000.0, 800.0)
+    let a = with_tabs(["/a"])
+    a.title_bar = 32.0
+    a.fit_strip(window)
+    assert a.strip.depth_now() == 32.0 && a.areas(window) == (ui.Rect.zero(), ui.Rect.new(0.0, 32.0, 1000.0, 768.0)) && a.strip.lowers_buttons() == 0.0
+    a.put(1, Tab { path: "/b" })
+    a.fit_strip(window)
+    let depth = Side.Top.depth()
+    assert a.strip.depth_now() == 32.0 && a.areas(window) == (ui.Rect.new(0.0, 0.0, 1000.0, depth), ui.Rect.new(0.0, depth, 1000.0, 800.0 - depth))
+    a.strip.pass(GLIDING_NS / 2)
+    assert a.strip.depth_now() > 32.0 && a.strip.depth_now() < depth
+    a.strip.skip()
+    assert a.strip.depth_now() == depth && a.strip.lowers_buttons() == (depth - 32.0) * 0.5
+    assert a.strip.spot_along(BEHIND_BUTTONS - 1.0, 2) is .Nothing && a.strip.spot_along(BEHIND_BUTTONS + GROOVE_PAD, 2) == OnStrip.Tab { at: 0 }
+    let end = BEHIND_BUTTONS + a.strip.start_of(1, 2)
+    assert a.strip.spot_along(end - 10.0, 2) == OnStrip.Cross { at: 0 } && a.strip.spot_along(end + 1.0, 2) == OnStrip.Tab { at: 1 }
+    assert a.strip.new_tab_at(2) + GROOVE + STRIP_EDGE == 1000.0 && a.strip.spot_along(990.0, 2) is .New
+    // it goes at once when it is not wanted any more, and so in full screen
+    a.title_bar = 0.0
+    a.fit_strip(window)
+    assert !a.strip.moves() && a.strip.spot_along(STRIP_EDGE + GROOVE_PAD, 2) == OnStrip.Tab { at: 0 } && a.strip.lowers_buttons() == 0.0
+}
+
+test "strip: a tab that is let go goes to its place from where it was pulled to" {
+    provide { Documents } {
+        let a = with_tabs(["/a", "/b", "/c"])
+        a.fit_strip(ui.Rect.new(0.0, 0.0, 1000.0, 800.0))
+        a.press_strip(60.0, 20.0, .Left)
+        // also when the pointer has left the strip
+        a.move_on_strip(100.0, 300.0, false)
+        a.let_go_of_tab()
+        assert a.row() == "*a b c" && std.f32.abs(a.strip.drawn(a.tabs[0].id).0 - 40.0) < 0.1 && a.strip.held is .None
+        a.strip.skip()
+        assert a.strip.drawn(a.tabs[0].id).0 == 0.0
+    }
+}

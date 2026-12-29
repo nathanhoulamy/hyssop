@@ -1,0 +1,475 @@
+/// The highlights and notes in a session: adding, changing and removing them, going from one to the next, undoing, and what is
+/// left to save. What the file has comes from the engine; what is not saved yet is a list of changes over it.
+namespace reader
+
+/// Points between a note and the line that it is beside.
+const NOTE_GAP: f32 = 4.0
+
+@derive(Copy, Eq)
+struct Chosen { page: u64, id: AnnotationId }
+
+/// An annotation whose text is being written. `fresh` if it is not on its page yet.
+struct Draft { page: u64, annotation: Annotation, fresh: bool }
+
+struct Notebook {
+    /// What the file has, of each page that has been read.
+    saved: Map<u64, Vec<Annotation>> = Map.new()
+    /// The same with the changes done: what the reader sees.
+    shown: Map<u64, Vec<Annotation>> = Map.new()
+    changes: Changes = Changes {}
+    /// How many changes there were before each command, to undo it whole.
+    before: Vec<u64> = []
+    undone: Vec<Vec<Change>> = []
+    /// The one gone to or clicked, until the cursor moves.
+    chosen: Option<Chosen> = .None
+    draft: Option<Draft> = .None
+    /// The pages that have any in the file.
+    noted: Option<Vec<u64>> = .None
+    /// Why nothing can be saved in this document.
+    refusal: Option<Refusal> = .None
+    /// What the first save would take from the document, until the reader has agreed to that.
+    seal: Option<Seal> = .None
+    saving: bool = false
+    /// Seconds since 1970, for what is written now.
+    now: i64 = 0
+}
+
+fn Notebook.on_page(n: Notebook, page: u64) -> Vec<Annotation> { n.shown.get(page) ?? [] }
+
+fn Notebook.find(n: Notebook, c: Chosen) -> Option<Annotation> {
+    for a in n.on_page(c.page) { if a.id == c.id { return .Some(a.clone()) } }
+    .None
+}
+
+/// What the file has on a page.
+fn Notebook.take(mut n: Notebook, page: u64, move all: Vec<Annotation>) {
+    n.saved.insert(page, move all)
+    n.refresh(page)
+}
+
+fn Notebook.refresh(mut n: Notebook, page: u64) { n.shown.insert(page, n.changes.apply(page, n.saved.get(page) ?? [])) }
+
+/// Everything that is done to the changes until the next `begin` is undone at once.
+fn Notebook.begin(mut n: Notebook) {
+    n.before.push(n.changes.steps.len())
+    n.undone = []
+}
+
+fn Notebook.unsaved(n: Notebook) -> bool { n.changes.steps.len() > 0 }
+
+/// The pages where the picture of the engine will not be right after a save: it draws all but highlights and notes.
+fn Notebook.pages_to_redraw(n: Notebook) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for change in n.changes.net() {
+        for a in n.saved.get(change.page()) ?? [] { if a.id == change.id() && !a.is_ours() && !out.contains(change.page()) { out.push(change.page()) } }
+    }
+    out
+}
+
+/// After a save. What is seen stays until the pages have been read again, with the new numbers of the annotations.
+fn Notebook.forget_changes(mut n: Notebook) {
+    n.saved = Map.new()
+    n.changes = Changes {}
+    n.before = []
+    n.undone = []
+    n.chosen = .None
+    n.noted = .None
+    n.saving = false
+}
+
+/// Whether the window draws it, and not the engine.
+fn Annotation.is_ours(a: Annotation) -> bool { a.kind is .Highlight | .Note }
+
+/// Points of the sign that stands for a note on the page.
+const SIGN_SIDE: f32 = 9.0
+const SIGN_MARGIN: f32 = 3.0
+
+/// Where the page shows that there is a text to read: at the corner of a note, or before a highlight.
+fn Annotation.sign_box(a: Annotation) -> [f32; 4] {
+    let b = a.first_box()
+    if a.kind is .Note { return [b[2] - SIGN_SIDE, b[1], b[2], b[1] + SIGN_SIDE] }
+    [b[0] - SIGN_SIDE * 0.5, b[1] - SIGN_SIDE * 0.25, b[0], b[1] + SIGN_SIDE * 0.25]
+}
+
+/// What the text of the note must not cover.
+fn Annotation.text_box(a: Annotation) -> [f32; 4] { if a.kind is .Note { a.sign_box() } else { a.box.edges() } }
+
+/// Where its text begins, or where the note is, as left, top, right and bottom.
+fn Annotation.first_box(a: Annotation) -> [f32; 4] {
+    if a.quads.len() > 0 { Area.covering(a.quads[0]).edges() } else { a.box.edges() }
+}
+
+/// Left, top, right and bottom.
+fn Area.edges(b: Area) -> [f32; 4] { [b.left, b.top, b.right, b.bottom] }
+fn Area.holds(b: Area, x: f32, y: f32) -> bool { x >= b.left && x <= b.right && y >= b.top && y <= b.bottom }
+
+/// Whether a point is on what the page shows of it. The sign of a note is small, so what is near counts.
+fn Annotation.holds(a: Annotation, x: f32, y: f32) -> bool {
+    if a.kind is .Note {
+        let s = a.sign_box()
+        return Area { left: s[0] - SIGN_MARGIN, top: s[1] - SIGN_MARGIN, right: s[2] + SIGN_MARGIN, bottom: s[3] + SIGN_MARGIN }.holds(x, y)
+    }
+    for q in a.quads { if Area.covering(q).holds(x, y) { return true } }
+    a.quads.len() == 0 && a.box.holds(x, y)
+}
+
+/// Whether a note is beside the beginning of a line: where `add_note` puts it.
+fn Annotation.is_beside(a: Annotation, line: [f32; 4]) -> bool {
+    a.kind is .Note && std.f32.abs(a.box.top - line[1]) < height(line) * 0.5 && a.box.right <= line[0] && a.box.right >= line[0] - NOTE_SIDE
+}
+
+/// The one that commands are about: the one chosen, or else the topmost where the cursor is.
+fn Session.note_here(s: Session) -> Option<Chosen> {
+    if s.notebook.chosen is .Some(c) { return if s.notebook.find(c) is .Some(_) { .Some(c) } else { .None } }
+    if s.lent { return .None }
+    let c = s.cursor ?? return .None
+    let text = s.texts.get_view(c.page) ?? return .None
+    let box = text.letters[c.at].box
+    let line = text.lines[text.line_of(c.at)].box
+    let here: Option<Chosen> = .None
+    for a in s.notebook.on_page(c.page) {
+        if a.holds(center(box), center_y(box)) || a.is_beside(line) { here = .Some(Chosen { page: c.page, id: a.id }) }
+    }
+    here
+}
+
+fn Session.is_here(s: Session, page: u64, a: Annotation) -> bool { s.note_here() == .Some(Chosen { page, id: a.id }) }
+
+/// Chooses what is at a point of a page, or nothing.
+fn Session.choose_at(mut s: Session, page: u64, x: f32, y: f32) {
+    s.notebook.chosen = .None
+    for a in s.notebook.on_page(page) { if a.holds(x, y) { s.notebook.chosen = .Some(Chosen { page, id: a.id }) } }
+}
+
+/// Whether notes can be changed now. If not, it says why.
+fn Session.may_write(mut s: Session) -> bool {
+    if s.notebook.saving { s.message = .Some("Still saving. Try again in a moment") } else if s.notebook.refusal is .Some(why) { s.message = .Some(why.told()) } else { return true }
+    false
+}
+
+/// The same for the one that is here, whose page has to have been read.
+fn Session.may_change_here(mut s: Session) -> Option<Chosen> {
+    if !s.may_write() { return .None }
+    let here = s.note_here()
+    if here is .Some(c) { if s.notebook.saved.contains(c.page) { return here } }
+    s.message = .Some("No highlight or note here")
+    .None
+}
+
+/// Highlights what is selected on these pages, with one annotation on each.
+fn Session.highlight_selection(mut s: Session, first: u64, last: u64, ink: Rgb) {
+    if !s.may_write() { return }
+    s.notebook.begin()
+    for page in first..=last {
+        let text = s.texts.get_view(page) ?? continue
+        let boxes = [text.box_around(letters) for letters in s.selected_on(page)]
+        if boxes.len() == 0 { continue }
+        let id = s.notebook.changes.add(page, Annotation.highlight(boxes, ink, "", s.notebook.now))
+        // without a cursor, nothing else says which one the next command is about
+        if s.lent && page == first { s.notebook.chosen = .Some(Chosen { page, id }) }
+        s.notebook.refresh(page)
+    }
+}
+
+/// On a selection it is a highlight with a text, and otherwise a note beside the line of the cursor, or beside the first line
+/// that is seen.
+fn Session.add_note(mut s: Session) {
+    if !s.may_write() { return }
+    if s.selection is .Some(selection) {
+        let origin = s.cursor ?? return
+        s.operate(YELLOW, in_order(selection.anchor, origin).0)
+        if s.pending is .None { s.edit_note() }
+        return
+    }
+    let page = if s.cursor is .Some(c) { c.page } else { s.view.page }
+    let annotation = Annotation.note(s.place_for_note(page), "", INK, "", s.notebook.now)
+    s.notebook.draft = .Some(Draft { page, annotation, fresh: true })
+}
+
+fn Session.place_for_note(s: Session, page: u64) -> PagePoint {
+    let top = s.top_in_points()
+    if s.texts.get_view(page) is .Some(text) {
+        let at = if s.cursor is .Some(c) { Option.Some(c.at) } else { text.first_below(top) }
+        if at is .Some(i) {
+            let line = text.lines[text.line_of(i)].box
+            return PagePoint { x: std.f32.max(line[0] - NOTE_SIDE - NOTE_GAP, 0.0), y: line[1] }
+        }
+    }
+    PagePoint { x: NOTE_GAP, y: std.f32.max(top, 0.0) + NOTE_GAP }
+}
+
+fn Session.edit_note(mut s: Session) {
+    let c = s.may_change_here() ?? return
+    let annotation = s.notebook.find(c) ?? return
+    s.notebook.chosen = .Some(c)
+    s.notebook.draft = .Some(Draft { page: c.page, annotation, fresh: false })
+}
+
+fn Session.write_note(mut s: Session, move contents: str) {
+    if s.notebook.draft is .Some(d) { s.notebook.draft = .Some(Draft { page: d.page, annotation: Annotation { contents, ..d.annotation.clone() }, fresh: d.fresh }) }
+}
+
+/// Highlights the selection in one of the colours, or gives it to the highlight or note that is here.
+fn Session.paint(mut s: Session, ink: u64) {
+    if s.selection is .Some(_) {
+        s.perform(Command { action: Action.Operate { operator: Operator.Highlight { ink } } })
+        return
+    }
+    let color = Option.Some(INKS[ink])
+    if s.notebook.draft is .Some(d) {
+        s.notebook.draft = .Some(Draft { page: d.page, annotation: Annotation { color, ..d.annotation.clone() }, fresh: d.fresh })
+        return
+    }
+    let c = s.may_change_here() ?? return
+    let annotation = s.notebook.find(c) ?? return
+    if annotation.color == color { return }
+    s.notebook.begin()
+    s.notebook.changes.replace(c.page, Annotation { color, modified: .Some(s.notebook.now), ..annotation })
+    s.notebook.refresh(c.page)
+    s.notebook.chosen = .Some(c)
+}
+
+/// Puts the draft on its page. A new note without text is none, and one that says the same as before is no change.
+fn Session.accept_note(mut s: Session) {
+    let draft = move s.notebook.draft
+    s.notebook.draft = .None
+    let .Some(d) = draft else { return }
+    if d.fresh && d.annotation.contents.trim().len == 0 { return }
+    if s.notebook.find(Chosen { page: d.page, id: d.annotation.id }) is .Some(before) {
+        if !d.fresh && before.contents == d.annotation.contents && before.color == d.annotation.color { return }
+    }
+    s.notebook.begin()
+    let page = d.page
+    let annotation = Annotation { modified: .Some(s.notebook.now), ..d.annotation }
+    let id = annotation.id
+    if d.fresh { id = s.notebook.changes.add(page, move annotation) } else { s.notebook.changes.replace(page, move annotation) }
+    s.notebook.refresh(page)
+    s.notebook.chosen = .Some(Chosen { page, id })
+}
+
+fn Session.delete_note(mut s: Session) {
+    if s.notebook.draft is .Some(d) {
+        let fresh = d.fresh
+        s.notebook.draft = .None
+        if fresh { return }
+    }
+    let c = s.may_change_here() ?? return
+    s.notebook.begin()
+    s.notebook.changes.delete(c.page, c.id)
+    s.notebook.refresh(c.page)
+    s.notebook.chosen = .None
+}
+
+fn Session.undo(mut s: Session, times: u64) {
+    if !s.may_write() { return }
+    for _i in 0..times {
+        let from = s.notebook.before.try_pop() ?? {
+            s.message = .Some("Nothing to undo")
+            return
+        }
+        let steps = s.notebook.changes.steps.view_of()[from..].to_vec()
+        s.notebook.changes.steps.truncate(from)
+        s.show_changed(steps)
+        s.notebook.undone.push(move steps)
+    }
+}
+
+fn Session.redo(mut s: Session, times: u64) {
+    if !s.may_write() { return }
+    for _i in 0..times {
+        let steps = s.notebook.undone.try_pop() ?? {
+            s.message = .Some("Nothing to redo")
+            return
+        }
+        s.notebook.before.push(s.notebook.changes.steps.len())
+        for step in steps { s.notebook.changes.steps.push(step.clone()) }
+        s.show_changed(steps)
+    }
+}
+
+/// Says where something has changed, which may be out of sight.
+fn Session.show_changed(mut s: Session, steps: Vec<Change>) {
+    for step in steps { s.notebook.refresh(step.page()) }
+    if steps.len() > 0 { s.message = .Some("Changed on page ${steps[0].page() + 1}") }
+}
+
+/// A place in the order of the text: a letter, and which of the annotations there.
+@derive(Copy)
+struct Rank { at: u64, place: u64 }
+
+fn Rank.cmp(a: Rank, b: Rank) -> Ordering { if a.at != b.at { a.at.cmp(b.at) } else { a.place.cmp(b.place) } }
+
+/// The annotations of a page with this text, as one comes to them when reading.
+fn Notebook.in_order(n: Notebook, page: u64, text: Text) -> Vec<(Rank, AnnotationId)> {
+    let out: Vec<(Rank, AnnotationId)> = []
+    let place: u64 = 0
+    for a in n.on_page(page) {
+        let box = a.first_box()
+        let at: u64 = 0
+        if text.letters.len() > 0 { at = text.near(if a.kind is .Note { box[2] } else { box[0] }, center_y(box)) }
+        out.push((Rank { at, place }, a.id))
+        place += 1
+    }
+    out.sort_by { (a: (Rank, AnnotationId), b: (Rank, AnnotationId)) -> Ordering => a.0.cmp(b.0) }
+    out
+}
+
+/// The pages to look at from `page` on, itself first.
+fn Notebook.pages_from(n: Notebook, page: u64, forward: bool) -> Vec<u64> {
+    let all: Vec<u64> = [page]
+    for p in n.noted ?? [] { if !all.contains(p) { all.push(p) } }
+    for change in n.changes.steps { if !all.contains(change.page()) { all.push(change.page()) } }
+    let out: Vec<u64> = [p for p in all if if forward { p >= page } else { p <= page }]
+    out.sort_by { (a: u64, b: u64) -> Ordering => if forward { a.cmp(b) } else { b.cmp(a) } }
+    out
+}
+
+/// Goes to a highlight or note after or before this place, over the pages that have any.
+fn Session.next_note(mut s: Session, forward: bool, times: u64) {
+    let pending = Pending.NextNote { forward, times }
+    if !s.has_or_waits(.NotedPages, pending) { return }
+    let (page, from) = s.start_of(if forward { .Word } else { .Back })
+    let start: Option<Rank> = if from is .Some(at) { .Some(Rank { at, place: if forward { std.u64.MAX } else { 0 } }) } else { .None }
+    if s.notebook.chosen is .Some(c) { page = c.page }
+    let left = times
+    for p in s.notebook.pages_from(page, forward) {
+        if !s.has_text(p, pending) || !s.has_or_waits(Need.Notes { page: p }, pending) { return }
+        let order = s.notes_in_order(p)
+        if s.notebook.chosen is .Some(c) { if p == page { for (rank, id) in order { if id == c.id { start = .Some(rank) } } } }
+        if !forward { order.reverse() }
+        for (rank, id) in order {
+            if p == page { if start is .Some(here) { if rank.cmp(here) != (if forward { Ordering.Greater } else { Ordering.Less }) { continue } } }
+            left -= 1
+            if left == 0 {
+                s.go_to_note(Chosen { page: p, id }, rank.at)
+                return
+            }
+        }
+    }
+    s.message = .Some(if forward { "No next highlight or note" } else { "No previous highlight or note" })
+}
+
+fn Session.notes_in_order(s: Session, page: u64) -> Vec<(Rank, AnnotationId)> { if s.texts.get_view(page) is .Some(text) { s.notebook.in_order(page, text) } else { [] } }
+
+/// Goes to one that is known.
+fn Session.visit_note(mut s: Session, note: Chosen) {
+    let pending = Pending.VisitNote { note }
+    if !s.has_text(note.page, pending) || !s.has_or_waits(Need.Notes { page: note.page }, pending) { return }
+    for (rank, id) in s.notes_in_order(note.page) { if id == note.id { s.go_to_note(note, rank.at) } }
+}
+
+fn Session.go_to_note(mut s: Session, c: Chosen, at: u64) {
+    let annotation = s.notebook.find(c) ?? return
+    s.leave()
+    if s.cursor is .Some(_) { s.land(c.page, Spot.Letter { at }) }
+    s.view.show(c.page, annotation.first_box())
+    s.notebook.chosen = .Some(c)
+}
+
+test "notebook: a colour is counted on a selection, given to a highlight, and undone" {
+    let s = noting()
+    let _ = s.type_keys("wve3s")
+    assert s.notebook.on_page(0)[0].color == .Some(INKS[2])
+    s.paint(4)
+    s.paint(4)
+    assert s.notebook.on_page(0)[0].color == .Some(INKS[4])
+    let _ = s.type_keys("u")
+    assert s.notebook.on_page(0)[0].color == .Some(INKS[2])
+    let _ = s.type_keys("ve99s")
+    assert s.notebook.on_page(0)[1].color == .Some(INKS[4])
+    // what is opened and left as it was is nothing to undo
+    let steps = s.notebook.before.len()
+    let _ = s.type_keys("c")
+    s.accept_note()
+    assert s.notebook.draft is .None && s.notebook.before.len() == steps
+}
+
+/// The text to show beside the page: of the draft, or of the one that is here if it has any.
+fn Session.note_to_read(s: Session) -> Option<(u64, Annotation)> {
+    if s.notebook.draft is .Some(d) { return .Some((d.page, d.annotation.clone())) }
+    let c = s.note_here() ?? return .None
+    let a = s.notebook.find(c) ?? return .None
+    if a.contents.len > 0 { .Some((c.page, a)) } else { .None }
+}
+
+priv fn noting() -> Session {
+    let s = reading()
+    s.notebook.noted = .Some([])
+    for page in 0..2u64 { s.notebook.take(page, []) }
+    s
+}
+
+priv fn Session.contents_on(s: Session, page: u64) -> Vec<str> { [a.contents.clone() for a in s.notebook.on_page(page)] }
+
+test "notebook: a motion or a selection highlights each line, over pages, and one undo takes it all" {
+    let s = noting()
+    let _ = s.type_keys("ws)")
+    assert s.notebook.on_page(0).len() == 1 && s.notebook.on_page(0)[0].quads.len() == 1
+    let _ = s.type_keys("vG$$s")
+    assert s.selection is .None && s.notebook.on_page(0)[1].quads.len() == 3 && s.notebook.on_page(1).len() == 1
+    let _ = s.type_keys("u")
+    assert s.notebook.on_page(0).len() == 1 && s.notebook.on_page(1).len() == 0
+    let _ = s.type_keys("\u{12}")
+    assert s.notebook.on_page(0).len() == 2 && s.notebook.on_page(1).len() == 1
+    let _ = s.type_keys("9u")
+    assert !s.notebook.unsaved() && s.message == .Some("Nothing to undo")
+}
+
+test "notebook: a note is written, found from its line, changed and deleted" {
+    let s = noting()
+    let _ = s.type_keys("wja")
+    s.write_note("first")
+    s.accept_note()
+    let _ = s.type_keys("jk")
+    assert s.notebook.chosen is .None && s.note_to_read() is .Some((page, a)) && page == 0 && a.contents == "first"
+    let _ = s.type_keys("c")
+    s.write_note("second")
+    s.accept_note()
+    assert s.contents_on(0) == ["second"]
+    let _ = s.type_keys("vea")
+    s.write_note("third")
+    assert s.contents_on(0) == ["second", ""] && s.note_to_read() is .Some((_, a)) && a.contents == "third"
+    s.accept_note()
+    let _ = s.type_keys("d")
+    assert s.contents_on(0) == ["second"]
+    let _ = s.type_keys("jd")
+    assert s.message == .Some("No highlight or note here")
+    // a new one without text is not kept
+    let _ = s.type_keys("a")
+    s.accept_note()
+    assert s.contents_on(0).len() == 1 && s.contents_on(1).len() == 0
+}
+
+test "notebook: from one to the next in the order of the text, and it waits for what it lacks" {
+    let s = noting()
+    let _ = s.type_keys("wGoGsewwse")
+    let _ = s.type_keys("ggw")
+    s.notebook = Notebook { noted: .Some([]), ..s.notebook }
+    let _ = s.type_keys("gg]h")
+    let first = s.cursor
+    assert s.notebook.chosen is .Some(c) && c.page == 1
+    let _ = s.type_keys("]h")
+    assert s.cursor != first
+    let _ = s.type_keys("]h")
+    assert s.message == .Some("No next highlight or note")
+    let _ = s.type_keys("[h")
+    assert s.cursor == first
+    s.notebook.noted = .None
+    let _ = s.type_keys("]h")
+    assert s.pending is .Some(_) && s.wanted == Need.NotedPages
+    s.notebook.noted = .Some([1])
+    s.resume()
+    assert s.pending is .None && s.cursor != first
+}
+
+test "notebook: nothing changes in a document that cannot be saved, and after a save the numbers are new" {
+    let s = noting()
+    let _ = s.type_keys("wse")
+    s.notebook.forget_changes()
+    assert !s.notebook.unsaved() && s.notebook.on_page(0).len() == 1
+    let _ = s.type_keys("d")
+    assert s.notebook.on_page(0).len() == 1 && s.message is .Some(_)
+    s.notebook.refusal = .Some(.Encrypted)
+    let _ = s.type_keys("se")
+    assert !s.notebook.unsaved() && s.message == .Some(Refusal.Encrypted.told())
+}

@@ -1,0 +1,92 @@
+/// Where the reader stopped in each document, to go on from there when it is opened again. Each document has an entry of its own
+/// in the store, so two that are closed at the same time cannot lose the place of the other.
+namespace reader
+
+const MOST_BOOKMARKS: u64 = 1000
+/// Before the path of a document, in the name of its entry.
+const BOOKMARK: str = "stopped "
+/// Bytes of the names of all entries, if every path were as long as one can be.
+const MOST_NAMES: u64 = 2_000_000
+
+/// A page, the points of it that are above the window, and when it was, in seconds.
+@derive(Copy, Eq)
+struct Bookmark { page: u64, y: f64, at: u64 }
+
+fn Bookmark.line(b: Bookmark) -> str { "${b.page} ${b.y} ${b.at}" }
+
+fn Bookmark.of_line(line: str) -> Option<Bookmark> {
+    let words = line.split(" ")
+    if words.len() != 3 { return .None }
+    let y = std.num.parse_f64(words[1]) ?? return .None
+    if !std.f64.is_finite(y) { return .None }
+    .Some(Bookmark { page: std.num.parse_u64(words[0]) ?? return .None, y, at: std.num.parse_u64(words[2]) ?? return .None })
+}
+
+/// Goes to a bookmark without a jump. False if the document has no such page any more.
+fn Viewport.go_to(mut v: Viewport, b: Bookmark) -> bool {
+    if b.page >= v.pages.len() { return false }
+    v.go(b.page, std.f64.clamp(b.y, 0.0, v.pages[b.page].1))
+    true
+}
+
+/// The entries to forget, so that no more than `most` stay: those that are not bookmarks, and then the oldest.
+fn too_many(move all: Vec<(str, Option<Bookmark>)>, most: u64) -> Vec<str> {
+    if all.len() <= most { return [] }
+    all.sort_by { (a: (str, Option<Bookmark>), b: (str, Option<Bookmark>)) -> Ordering => age(a.1).cmp(age(b.1)) }
+    [name.clone() for (name, _) in all.view_of()[0..all.len() - most]]
+}
+
+priv fn age(b: Option<Bookmark>) -> u64 { if b is .Some(known) { known.at } else { 0 } }
+
+fn read_bookmark(path: str) -> Option<Bookmark> needs { Defaults } { Bookmark.of_line(read_stored("$BOOKMARK$path")) }
+
+fn keep_bookmark(path: str, b: Bookmark) needs { Defaults } {
+    Defaults.write(std.bytes.of_str("$BOOKMARK$path"), std.bytes.of_str(b.line()))
+    let bytes: Vec<u8> = Vec.filled<u8>(MOST_NAMES, 0)
+    let length = Defaults.names(mut bytes)
+    let names = std.text.from_utf8_slice(bytes.view_of()[0..length]) ?? return
+    let all: Vec<(str, Option<Bookmark>)> = [(name.clone(), Bookmark.of_line(read_stored(name))) for name in names.split("\0") if name.starts_with(BOOKMARK)]
+    for name in too_many(move all, MOST_BOOKMARKS) { Defaults.write(std.bytes.of_str(name), []) }
+}
+
+/// Before the path of a document that is to be shown at some page, whether it is open already or will be.
+const PAGE_ASKED: str = "page for "
+
+/// `path` is whole and without links, as for a bookmark.
+fn ask_for_page(path: str, page: u64, now: u64) needs { Defaults } {
+    Defaults.write(std.bytes.of_str("$PAGE_ASKED$path"), std.bytes.of_str((Bookmark { page, y: 0.0, at: now }).line()))
+}
+
+/// How long somebody may have waited for the document, in seconds. What is older was asked for in vain.
+const ASKED_FOR: u64 = 60
+
+/// The page that was asked for, once.
+fn take_page_asked(path: str, now: u64) -> Option<Bookmark> needs { Defaults } {
+    let line = read_stored("$PAGE_ASKED$path")
+    if line.len() == 0 { return .None }
+    Defaults.write(std.bytes.of_str("$PAGE_ASKED$path"), [])
+    let asked = Bookmark.of_line(line) ?? return .None
+    if asked.at + ASKED_FOR < now { return .None }
+    .Some(asked)
+}
+
+test "bookmark: what is stored comes back, and nothing else counts" {
+    let b = Bookmark { page: 41, y: 312.25, at: 1_798_000_000 }
+    assert Bookmark.of_line(b.line()) == .Some(b)
+    for line in ["", "3", "3 1.0", "a 1.0 5", "3 x 5", "3 nan 5", "3 inf 5", "-3 1.0 5", "3 1.0 5 6"] { assert Bookmark.of_line(line) is .None }
+}
+
+test "bookmark: it goes to the same place of the page in another window, and not to a page that is gone" {
+    let v = Viewport { pages: Vec.filled<(f64, f64)>(9, (100.0, 200.0)), width: 300.0, height: 150.0 }
+    assert v.go_to(Bookmark { page: 4, y: 50.0, at: 0 }) && v.page == 4 && v.offset == 50.0 * v.page_scale(4)
+    assert !v.go_to(Bookmark { page: 9, y: 0.0, at: 0 }) && v.page == 4
+    // never outside of the document
+    assert v.go_to(Bookmark { page: 2, y: -1e300, at: 0 }) && v.page == 2 && v.offset == 0.0
+    assert v.go_to(Bookmark { page: 8, y: 1e300, at: 0 }) && v.page == 8 && v.top_of(8) + v.height_with_gap(8) == v.height
+}
+
+test "bookmark: the oldest are forgotten, and first what is none" {
+    let all: Vec<(str, Option<Bookmark>)> = [("a", .Some(Bookmark { page: 0, y: 0.0, at: 30 })), ("b", .Some(Bookmark { page: 0, y: 0.0, at: 10 })), ("c", .None), ("d", .Some(Bookmark { page: 0, y: 0.0, at: 20 }))]
+    assert too_many(all.clone(), 4).len() == 0
+    assert too_many(move all, 2) == ["c", "b"]
+}

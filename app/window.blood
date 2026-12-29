@@ -1,0 +1,1230 @@
+/// The window, and what its tabs share: takes the keys, keeps the sessions going, and speaks with their engines.
+namespace reader
+
+shareable extern service Mac {
+    fn return_memory() = "shell_return_memory";
+    fn hide_buttons() = "shell_hide_buttons";
+    fn show_buttons(on: bool, lower: f64) = "shell_show_buttons";
+    fn title_height() -> f64 = "shell_title_height";
+    fn system_is_dark() -> bool = "shell_system_is_dark";
+    fn need_no_autofill() = "shell_need_no_autofill";
+    fn hide_ground() = "shell_hide_ground";
+    fn drop_pictures() = "shell_drop_pictures";
+    fn take_title_bar() = "shell_take_title_bar";
+    fn pressed_title_bar(lower: f64) -> bool = "shell_pressed_title_bar";
+    fn command_is_down() -> bool = "shell_command_is_down";
+    fn reduces_motion() -> bool = "shell_reduces_motion";
+    fn move_window() = "shell_move_window";
+    fn watch_pinch() = "shell_watch_pinch";
+    fn take_pinch() -> f64 = "shell_take_pinch";
+    fn letter_with_option(key: u32, shift: bool) -> u32 = "shell_letter_with_option";
+    fn hide_pointer() = "shell_hide_pointer";
+    fn keep_awake(on: bool) = "shell_keep_awake";
+    fn watch_appearance() = "shell_watch_appearance";
+    fn watch_files(folder: [u8]) = "shell_watch_files";
+    fn take_files_changed() -> bool = "shell_take_files_changed";
+}
+
+const WINDOW_WIDTH: f32 = 1000.0
+const WINDOW_HEIGHT: f32 = 800.0
+const EVENTS_AT_ONCE: u64 = 32
+/// How long a turn of the loop takes in answers of the engines.
+const TAKING_NS: u64 = 4_000_000
+
+/// After a jump, or in another tab, the last frame stays for this long at most while there is nothing to show of the new place. That
+/// is mostly over in two frames, and took up to 210 ms on a Mac with twice as much to do as it has cores for. Any longer would
+/// feel as if the key had been lost.
+const LONGEST_HOLD_NS: u64 = 250_000_000
+
+/// Before the first frame.
+const NO_TAB: u64 = std.u64.MAX
+/// How long the first frame waits for its pages to be sharp. After it the system is busy with the new window for some 30 ms, and the page would come
+/// only then.
+const FIRST_PAGE_NS: u64 = 30_000_000
+
+/// The tab that the last frame shows, and its pages, which may be slides.
+@derive(Copy)
+struct OnScreen { tab: u64 = NO_TAB, first: u64 = 0, end: u64 = 0, slides: bool = false }
+
+/// After so long without a word of the screen a movement goes on without it, as when the window is covered.
+const LATE_TICK_NS: u64 = 100_000_000
+
+/// How long the loop waits for an event while something may be over soon that tells nobody: fingers that rest on the trackpad, or Cmd that
+/// is let go while a menu has the keys.
+const WATCHING_MS: u64 = 200
+/// The same while nothing is going on. All that is seen or done comes with an event, and so do the settings and the files of the
+/// keys and the themes. This is what the battery pays while somebody reads.
+const RESTING_MS: u64 = 10_000
+
+/// The window, and what its tabs share.
+struct App {
+    /// There is always one, and `at` is the one that is seen.
+    tabs: Vec<Tab> = [Tab {}]
+    at: u64 = 0
+    keymap: Keymap = Keymap {}
+    prompt: Prompt = Prompt {}
+    key_sheet: KeySheet = KeySheet {}
+    preferences: Preferences = Preferences {}
+    themes: Themes = Themes {}
+    keys_watch: KeysWatch = KeysWatch {}
+    menu_bar: MenuBar = MenuBar {}
+    /// The colours that are worn now, and whether the window is a dark one.
+    theme: Theme = PLAIN_LIGHT
+    theme_name: str = ""
+    dark: bool = false
+    changed: bool = true
+    on_screen: OnScreen = OnScreen {}
+    /// Since when the last frame stays although something has changed, or 0.
+    held_since: u64 = 0
+    quit: bool = false
+    /// All tabs are to go, together.
+    quitting: bool = false
+    /// The tab that the reader is asked about, whether that is about writing into what is signed, and whether the question has to be
+    /// put, or answered with its first button if it is there.
+    asking: Option<u64> = .None
+    about_seal: bool = false
+    to_ask: bool = false
+    /// Those that were closed, to be let go, and the documents that can be opened again.
+    gone: Vec<Tab> = []
+    closed: Vec<Closed> = []
+    last_id: u64 = 0
+    /// How often a tab has come to be seen.
+    shown: u64 = 0
+    /// Where the document that is being chosen opens, if it is not as the settings say.
+    how: Option<Opening> = .None
+    strip: Strip = Strip {}
+    /// How high the title bar is, or 0 without one: if it is not wanted, and in full screen.
+    title_bar: f32 = 0.0
+    talk: Talk = Talk {}
+    /// The tab whose password is being typed.
+    unlocking: Option<u64> = .None
+    /// The file picker is wanted, or the panel for the place of a copy.
+    to_pick: bool = false
+    to_place: bool = false
+    wheel: Wheel = Wheel {}
+    /// Where the pointer was last, in the window.
+    pointer: Option<(f32, f32)> = .None
+    /// The screen tells of each of its frames, and has told of one that nothing was drawn for yet.
+    ticking: bool = false
+    due: bool = false
+    ticked: u64 = 0
+    /// Something has scrolled since the last frame.
+    scrolled: bool = false
+}
+
+/// Tells the reader something about the document that is seen.
+fn App.say(mut a: App, move text: str) {
+    a.tabs[a.at].session.message = .Some(text)
+    a.changed = true
+}
+
+fn App.take_reply(mut a: App, mut sh: ui.Window, home: str, move told: Told) needs { ui.WindowHost, Printing } {
+    let i = tab_with(a.tabs, told.tab) ?? return
+    match move told.reply {
+        .Answer { got } => {
+            a.tabs[i].take_answer(mut sh, move got)
+            if i != a.at { a.rest_tabs(mut sh) }
+        }
+        .Saved => a.tabs[i].finish_save()
+        .NotSaved { why } => {
+            a.tabs[i].session.notebook.saving = false
+            a.fail_to_write(i, why.told())
+        }
+        .Copied { to, kind, password } => {
+            defer password.zeroize()
+            a.tabs[i].copying = false
+            if kind == .Print { Printing.print(std.bytes.of_str(to), std.bytes.of_str(a.tabs[i].file_name()), a.tabs[i].session.view.pages.len(), password) } else {
+                a.tabs[i].session.message = .Some("Copy saved to ${shortened(to, home)}")
+                a.tabs[i].changed = true
+            }
+        }
+        .NotCopied { to, kind, why } => {
+            a.tabs[i].copying = false
+            let there = shortened(to, home)
+            a.fail_to_write(i, if why == .There { "$there already exists. Use :w! $there to replace it" } else if kind == .Print { why.told().replace("Not saved:", "Not printed:") } else { why.told() })
+        }
+        .Documents { rows, picker } => {
+            if a.tabs[i].session.chooser.listing is .Some(.Documents) { a.tabs[i].session.chooser.fill(move rows, move picker) }
+            a.tabs[i].changed = true
+        }
+    }
+}
+
+/// Tells why a file was not written. Its tab stays, as nobody would know why it has not closed.
+fn App.fail_to_write(mut a: App, i: u64, move why: str) {
+    a.tabs[i].session.message = .Some(why)
+    a.tabs[i].changed = true
+    if a.tabs[i].leaving {
+        a.stay()
+        a.go_to(i)
+    }
+}
+
+/// The tab whose pages are shown now. While the last frame stays that is the one it was made of, unless it is closed by now or has
+/// itself gone to pages that are still to come.
+fn App.on_show(a: App) -> Option<u64> {
+    if a.held_since == 0 { return .Some(a.at) }
+    let i = tab_with(a.tabs, a.on_screen.tab) ?? return .None
+    if a.tabs[i].is_there() { .Some(i) } else { .None }
+}
+
+/// Gives the graphics card what the next frame shows, and lets go of what it does not. True if there is more to do at once.
+fn App.settle(mut a: App, mut sh: ui.Window, held: bool) -> bool needs { ui.WindowHost } {
+    let at = a.on_show() ?? return false
+    if a.tabs[at].session.view.pages.len() == 0 { return false }
+    // the last frame may still show another tab
+    if !held { for i in 0..a.tabs.len() { if i != at { a.tabs[i].sheets.leave_card(mut sh) } } }
+    let view = a.tabs[at].session.view
+    a.tabs[at].sheets.settle(mut sh, view, view.height_in(a.room()))
+}
+
+/// Whether the last frame stays for now, since a page without anything on it would flash.
+fn App.holds(mut a: App, now: u64) -> bool {
+    if !a.is_to_draw() { return false }
+    let (first, end) = a.tabs[a.at].in_view()
+    let slides = a.presents()
+    // a slide that was seen just now may have gone meanwhile, and never comes back empty
+    let goes_on = !slides && !a.on_screen.slides && a.on_screen.tab == a.tabs[a.at].id && first < a.on_screen.end && a.on_screen.first < end
+    if a.on_screen.tab != NO_TAB && !goes_on && !(slides && a.talk.black) && !a.tabs[a.at].is_there() {
+        if a.held_since == 0 { a.held_since = now }
+        // a slide stays until the next one is there, however long that takes
+        if slides || now - a.held_since < LONGEST_HOLD_NS { return true }
+    }
+    // what moves goes on from here
+    if a.held_since > 0 { a.tabs[a.at].session.view.last_tick = 0 }
+    a.held_since = 0
+    a.on_screen = OnScreen { tab: a.tabs[a.at].id, first, end, slides }
+    false
+}
+
+/// What the window is called.
+fn App.title(a: App) -> str { if a.tabs[a.at].is_empty() { "Hyssop" } else { a.tabs[a.at].file_name() } }
+
+/// Takes what is chosen in the settings now, which may be in another window.
+fn App.prefer(mut a: App, move now: Preferences) {
+    a.changed = a.changed || now != a.preferences
+    a.preferences = move now
+}
+
+/// The pages follow the system or the theme that was chosen, unless they are to keep their own colours.
+fn App.follow_theme(mut a: App, mut sh: ui.Window, dark: bool) needs { ui.WindowHost } {
+    if dark != a.dark {
+        a.dark = dark
+        let _ = sh.set_theme(if dark { .Dark } else { .Light })
+        a.changed = true
+    }
+    let name = if dark { a.preferences.dark_theme.clone() } else { a.preferences.light_theme.clone() }
+    let theme = a.themes.worn(name, dark)
+    if theme != a.theme || name != a.theme_name {
+        a.theme = theme
+        a.theme_name = name
+        if a.themes.complaint(a.theme_name) is .Some(why) { a.say(why) }
+        a.changed = true
+    }
+    a.tabs[a.at].sheets.look = if a.tabs[a.at].session.original_colours { ORIGINAL } else { Look { boxes: a.preferences.links is .Boxes, ..(if a.presents() { ORIGINAL } else { a.theme.look() }) } }
+}
+
+/// The code of a key for the keymap, or 0 if it has none.
+fn code_of(key: ui.KeyIn, mods: ui.Mods) -> u32 {
+    match key {
+        .Char { ch } => if mods.ctrl { control(ch) } else { ch }
+        .Down => DOWN_KEY
+        .Up => UP_KEY
+        .Left => LEFT_KEY
+        .Right => RIGHT_KEY
+        .PageUp => PAGE_UP_KEY
+        .PageDown => PAGE_DOWN_KEY
+        .Escape => ESCAPE
+        .Tab => '\t'
+        .Space => ' '
+        .F { n } => FUNCTION_KEYS + n.to_u32()
+        _ => 0
+    }
+}
+
+/// The key of an event. With Option, the toolkit gives the letter that the key has without it, and many keyboards have their
+/// brackets and braces only there: what the layout writes with Option comes first, if it is a sign of ASCII.
+fn key_of(e: ui.engine.HostEvent, key: ui.KeyIn, mods: ui.Mods) -> ui.KeyIn needs { Mac } {
+    if e.kind != ui.engine.EV_KEY || !mods.opt || mods.ctrl || mods.cmd || !(key is .Char { .. }) { return key }
+    let ch = Mac.letter_with_option(e.b.to_u32(), mods.shift)
+    if ch > ' ' && ch < 127 { ui.KeyIn.Char { ch } } else { key }
+}
+
+/// What people expect of any application, with Cmd held. Most of it is in the menus, which come first: what gets here are the
+/// numbers, and all of the menu Edit, which the toolkit keeps for its fields. Its capitals are with Shift.
+fn App.shortcut(mut a: App, letter: u32) {
+    if letter == 'q' { a.obey(Order.Quit { anyway: false }) }
+    if letter >= '1' && letter <= '8' { a.go_to((letter - '1').to_u64()) }
+    if letter == '9' { a.go_to(a.tabs.len() - 1) }
+    if letter == 's' { a.obey(.Save) }
+    if letter == '+' || letter == '=' { a.tabs[a.at].session.perform(Command { action: .ZoomIn }) }
+    if letter == '-' { a.tabs[a.at].session.perform(Command { action: .ZoomOut }) }
+    if letter == 'c' && a.tabs[a.at].session.selection is .Some(_) { a.tabs[a.at].session.perform(Command { action: Action.Operate { operator: .Copy } }) }
+    for i in menu_items() { if i.menu == "Edit" && i.choice.action() is .Some(action) && i.key.len() == 1 && letter != 'c' && i.key.byte(0).to_u32() == letter {
+        let command = Command { action }
+        if a.takes(MenuChoice.Does { command }) { a.perform(command) }
+    } }
+    a.changed = true
+}
+
+fn App.key(mut a: App, key: ui.KeyIn, mods: ui.Mods) {
+    if mods.cmd {
+        if key is .Char { ch } { a.shortcut(if mods.shift && (ch == 'z' || ch == 'g') { ch - 32 } else { ch }) }
+        return
+    }
+    if a.presents() {
+        a.slide_key(key, mods)
+        return
+    }
+    if key is .Enter && a.tabs[a.at].ask_again() {
+        a.changed = true
+        return
+    }
+    let code = code_of(key, mods)
+    if code == 0 { return }
+    a.tabs[a.at].mouse.used = false
+    a.changed = true
+    if a.tabs[a.at].session.guide.hints is .Some(_) {
+        a.tabs[a.at].session.type_hint(code)
+        return
+    }
+    // Escape in the middle of `2y` or `g` only forgets it
+    if code == ESCAPE && !a.keymap.is_idle() {
+        a.keymap.forget()
+        return
+    }
+    if a.keymap.press(code, a.tabs[a.at].session.selection is .Some(_)) is .Some(command) { a.perform(command) }
+}
+
+/// Does what a key or a menu asks for.
+fn App.perform(mut a: App, command: Command) {
+    if command.action is .Tabs { what } {
+        a.act(what, command.count)
+        return
+    }
+    // before the session, where a command ends what goes on
+    if command.action is .ShowKeys {
+        a.obey(.Keys)
+        return
+    }
+    if command.action is .Present {
+        a.obey(.Present)
+        return
+    }
+    if a.presents() {
+        a.perform_on_slides(command)
+        return
+    }
+    a.tabs[a.at].session.perform(command)
+    if a.tabs[a.at].is_empty() && (command.action is .Choose { .. } || command.action is .OpenPrompt { kind } && !(kind is .Command)) {
+        a.choose_document()
+        return
+    }
+    if command.action is .OpenPrompt { kind } { a.prompt.start(kind, "") }
+    a.open_prompt()
+}
+
+fn App.act(mut a: App, what: TabAction, count: u64) {
+    match what {
+        .New => a.open_empty()
+        .Close => a.obey(Order.Close { anyway: false })
+        .Reopen => a.reopen()
+        .Next => a.turn_to(true, count)
+        .Previous => a.turn_to(false, count)
+        .OpenFile => a.to_pick = true
+        .SaveCopy => if a.tabs[a.at].is_empty() { a.tabs[a.at].copy_to("", .Over) } else { a.to_place = true }
+        .Print => a.obey(.Print)
+    }
+    a.changed = true
+}
+
+/// The field of the start page takes the keys, with what was written in it before.
+fn App.choose_document(mut a: App) { a.prompt.start(.Choice, a.tabs[a.at].session.chooser.picker.query.clone()) }
+
+/// A command has opened a list: what is looked for in it is written in the prompt.
+fn App.open_prompt(mut a: App) {
+    // the start page has its list all the time
+    if a.prompt.open is .Some(_) || a.tabs[a.at].is_empty() { return }
+    if a.tabs[a.at].session.chooser.listing is .Some(_) {
+        a.prompt.start(.Choice, "")
+        a.changed = true
+    }
+}
+
+/// What the text field of the prompt says now. A search and a list follow it.
+fn App.type_prompt(mut a: App, move text: str) {
+    a.prompt.text = move text
+    let kind = a.prompt.open ?? return
+    match kind {
+        .Command => {}
+        .Keys => a.look_for_keys()
+        .Choice => a.look_for_choice()
+        .SearchForward | .SearchBackward => a.tabs[a.at].session.type_search(a.prompt.text)
+    }
+}
+
+/// The list goes with what is typed. On the start page `:` and the keys of the sheet begin a command, as no name begins so, and
+/// nobody has to know how to leave the field for them.
+fn App.look_for_choice(mut a: App) {
+    if a.tabs[a.at].is_empty() {
+        a.tabs[a.at].session.message = .None
+        let (is_command, is_sheet) = (a.prompt.text == ":", a.opens_keys(letters_of(a.prompt.text).view_of()))
+        if is_command || is_sheet { a.prompt.text = "" }
+        if is_sheet { a.switch_keys() }
+        if is_command { a.prompt.start(.Command, "") }
+    }
+    if !(a.prompt.open is .Some(.Choice)) { a.tabs[a.at].session.chooser.look_for("") } else { a.tabs[a.at].session.chooser.look_for(a.prompt.text) }
+}
+
+/// Ctrl-n and Ctrl-p are arrows, as in Vim, and Ctrl-j and Ctrl-k, as in fzf.
+fn arrow_of(key: ui.KeyIn, mods: ui.Mods) -> ui.KeyIn {
+    let .Char { ch } = key else { return key }
+    if !mods.ctrl { key } else if ch == 'n' || ch == 'j' { .Down } else if ch == 'p' || ch == 'k' { .Up } else { key }
+}
+
+/// Keys that the prompt keeps from its text field. False for those that the field has to get.
+fn App.prompt_key(mut a: App, key: ui.KeyIn) -> bool {
+    match key {
+        .Enter => a.submit_prompt()
+        .Escape => if a.tabs[a.at].is_empty() && a.prompt.open is .Some(.Choice) && a.prompt.text.len > 0 { a.type_prompt("") } else { a.close_prompt() }
+        // as in Vim, one more Backspace on an empty line leaves it
+        .Backspace => {
+            if a.prompt.text.len > 0 { return false }
+            if !(a.tabs[a.at].is_empty() && a.prompt.open is .Some(.Choice)) { a.close_prompt() }
+        }
+        .Up | .Down => if a.prompt.open is .Some(.Choice) { a.tabs[a.at].session.chooser.move_by(if key is .Up { -1 } else { 1 }) } else {
+            a.prompt.recall(key is .Up)
+            a.type_prompt(a.prompt.text.clone())
+        }
+        _ => { return false }
+    }
+    a.changed = true
+    true
+}
+
+fn App.submit_prompt(mut a: App) {
+    let kind = a.prompt.open ?? return
+    // the list stays while there is nowhere to go
+    if kind is .Choice && !a.tabs[a.at].session.chooser.leads() { return }
+    let line = a.prompt.submit()
+    match kind {
+        .Command => a.obey(order_of(line))
+        // Enter means nothing there
+        .Keys => {}
+        .Choice => {
+            a.tabs[a.at].session.accept_choice()
+            // the list of the start page is there again if the document is not
+            if a.tabs[a.at].is_empty() { a.tabs[a.at].session.choose_from(.Documents) }
+        }
+        .SearchForward | .SearchBackward => a.tabs[a.at].session.accept_search(line)
+    }
+}
+
+fn App.close_prompt(mut a: App) {
+    // and what is under the sheet
+    if a.prompt.open is .Some(.Keys) { a.close_keys() }
+    a.prompt.open = .None
+    if !a.tabs[a.at].is_empty() { a.tabs[a.at].session.chooser = Chooser {} }
+    a.tabs[a.at].session.give_up_search()
+}
+
+fn App.obey(mut a: App, move order: Order) {
+    a.tabs[a.at].session.accept_note()
+    // to close once more while the question is open answers it with Save
+    if a.asking is .Some(_) && (order is .Close { .. } || order is .Quit { .. }) { a.to_ask = true }
+    match move order {
+        .Nothing => {}
+        .Save => a.save(a.at)
+        .SaveAnyway => a.tabs[a.at].save_anyway()
+        .SaveAndClose => {
+            a.save(a.at)
+            a.leave(a.at, false)
+        }
+        .SaveCopy { path, over } => a.tabs[a.at].copy_to(path, if over { .Over } else { .New })
+        .Print => {
+            // a panel comes, or word of why not, for which slides have no line
+            a.end_talk()
+            a.tabs[a.at].copy_to("", .Print)
+        }
+        .Close { anyway } => a.leave(a.at, anyway)
+        .Quit { anyway } => a.leave_all(anyway)
+        .GoToPage { number } => if a.presents() { a.show_slide(std.num.max(number, 1) - 1) } else { a.tabs[a.at].session.perform(Command { action: .LastPage, count: std.num.max(number, 1) }) }
+        .Documents => if a.tabs[a.at].is_empty() { a.choose_document() } else { a.tabs[a.at].session.choose_from(.Documents) }
+        .Open { path } => a.tabs[a.at].session.to_open = .Some(path)
+        .NewTab => a.open_empty()
+        .OpenInTab { path } => {
+            a.how = .Some(.Tab)
+            a.tabs[a.at].session.to_open = .Some(path)
+        }
+        .Keys => a.switch_keys()
+        .Present => a.present()
+        .Unknown { line } => a.say("Unknown command: $line")
+    }
+}
+
+/// Opens what was chosen or typed, picked in the file picker, or brought by the Finder.
+fn App.open_documents(mut a: App, home: str) needs { std.sys.Fs, std.os.Libc, Documents } {
+    let how = a.how ?? a.preferences.opening
+    // Cmd-Enter counts for what it was pressed on, also where that opens nothing
+    a.how = .None
+    if a.tabs[a.at].session.to_open.clone() is .Some(said) {
+        a.tabs[a.at].session.to_open = .None
+        if file_at(said, home) is .Some(path) { a.open_all([path], how) } else { a.say("File not found: $said") }
+    }
+    // it holds the window as it is, so what is only for now has to go first
+    if (a.to_pick || a.to_place) && (a.strip.shows_keys || a.presents()) {
+        a.end_talk()
+        a.show_keys_of_tabs(false)
+        a.strip.skip()
+    } else if a.to_pick {
+        a.to_pick = false
+        Documents.pick()
+    } else if a.to_place {
+        a.to_place = false
+        a.tabs[a.at].session.accept_note()
+        // the panel has asked before it lets another file be written over
+        if place_for_copy(a.tabs[a.at].path) is .Some(path) { a.copy_seen(path) } else if a.tabs[a.at].leaving { a.stay() }
+    }
+    let paths: Vec<str> = []
+    for said in arrived_documents() { if file_at(said, home) is .Some(path) { paths.push(path) } else { a.say("File not found: $said") } }
+    a.open_all(paths, a.preferences.opening)
+}
+
+/// Has the document that is seen copied to a place chosen for it. If it was to close, it can do so with all that it has in the copy.
+fn App.copy_seen(mut a: App, move path: str) {
+    if a.tabs[a.at].leaving { a.tabs[a.at].copied = .Some(a.tabs[a.at].session.notebook.changes.clone()) }
+    a.tabs[a.at].copy_to(path, .Over)
+}
+
+/// Asks whether to save before a document is closed, or whether to do so in a signed one, and does what the reader has answered.
+fn App.ask_to_save(mut a: App) needs { Defaults } {
+    a.take_answer(Defaults.take_answer())
+    if a.to_ask {
+        a.to_ask = false
+        if a.about_seal { Defaults.ask_about_seal(a.tabs[a.at].session.notebook.seal == .Some(.Certified)) } else { Defaults.ask_to_save(std.bytes.of_str(a.tabs[a.at].file_name())) }
+    }
+}
+
+/// Lets go of the tabs that were closed.
+fn App.bury(mut a: App, mut sh: ui.Window, work: std.sync.Channel<Work>) needs { ui.WindowHost, Defaults, std.sys.Clock } {
+    for i in 0..a.gone.len() {
+        a.gone[i].rest(mut sh, .Nothing)
+        if a.preferences.opens_where_stopped { a.gone[i].leave_bookmark() }
+        let _ = work.try_send(Work.Forget { tab: a.gone[i].id })
+    }
+    a.gone = []
+}
+
+/// Opens what a button of the settings has asked for: the file of the keys, or the folder of the themes.
+fn App.grant_wishes(mut a: App) needs { std.sys.Env, std.sys.Fs, Defaults } {
+    let (keys, themes) = (Defaults.take_wish_for_keys(), Defaults.take_wish_for_themes())
+    if !keys && !themes { return }
+    let path: Option<str> = if keys { try keys_file() } else { try themes_folder() }
+    if path is .Some(it) { if keys { Defaults.edit(std.bytes.of_str(it)) } else { Defaults.show_folder(std.bytes.of_str(it)) } } else {
+        a.tabs[a.at].session.message = .Some("The ${if keys { "keyboard shortcuts file" } else { "themes folder" }} could not be created")
+        a.changed = true
+    }
+}
+
+/// Reads the reader's own keys again when their file has changed.
+fn App.follow_keys(mut a: App, now: u64, told: bool) needs { std.sys.Env, std.sys.Fs } {
+    if !a.keys_watch.has_changed(now, told) { return }
+    let (bindings, complaint) = read_bindings()
+    a.keymap = Keymap { bindings }
+    a.menu_bar.labelled = false
+    a.tabs[a.at].session.message = complaint
+    a.changed = true
+}
+
+/// Goes to a page that the command line has asked for, also in a document that is open already.
+fn App.go_to_page_asked(mut a: App) needs { Defaults, std.sys.Clock } {
+    if a.tabs[a.at].session.view.pages.len() == 0 || a.tabs[a.at].session.view.width < SMALLEST_SIDE { return }
+    let asked = take_page_asked(a.tabs[a.at].path, std.sys.Clock.wall().ns.to_u64() / 1_000_000_000) ?? return
+    let _ = a.tabs[a.at].session.view.go_to(asked)
+    a.tabs[a.at].changed = true
+}
+
+/// Reads the reader's own themes again when they have changed, and tells the settings which there are.
+fn App.follow_folder(mut a: App, now: u64, told: bool) needs { std.sys.Env, std.sys.Fs, Defaults } {
+    if !a.themes.refresh(now, told) { return }
+    Defaults.offer_themes(std.bytes.of_str(a.themes.listed()))
+    // whatever is wrong with the one that is worn is told again
+    a.theme_name = ""
+}
+
+fn open(paths: Vec<str>, move bench: Bench) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.tasks.Tasks, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock, FileCopier, Mac, Probe, Documents, Menus, Printing, Editor, Defaults } {
+    Mac.return_memory()
+    let exe = std.sys.Process.self_path() ?? return 1
+    for path in paths { if (try FileStamp.of(path)) is .Err(_) {
+        std.sys.Stdio.eprintln("hyssop: could not open $path")
+        return 1
+    } }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let work = std.sync.Channel.unbounded<Work>()
+    let replies = std.sync.Channel.unbounded<Told>()
+    let lookups = std.sync.Channel.unbounded<u64>()
+    let a = App { tabs: [Tab.blank()] }
+    a.arrive()
+    a.open_all([file_at(path, home) ?? path.clone() for path in paths], .Tab)
+    let opened = false
+    scope {
+        let engines = fork { run_engines(exe, work, replies) }
+        let finding = fork { find_documents(home, lookups, replies) }
+        // the engine has read the document by the time there is a window
+        if !a.tabs[a.at].is_empty() { a.tabs[a.at].ask(work, Ask { what: reader.engine.PAGES }) }
+        opened = show(move a, home, work, lookups, replies, move bench)
+        work.close()
+        lookups.close()
+        std.tasks.Task.join_ok(move engines)
+        std.tasks.Task.join_ok(move finding)
+    }
+    std.sync.Channel.release(move lookups)
+    std.sync.Channel.release(move work)
+    std.sync.Channel.release(move replies)
+    if opened { 0 } else { 1 }
+}
+
+/// Opens the window and stays in it. False if there is none.
+priv fn show(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.Channel<u64>, replies: std.sync.Channel<Told>, move bench: Bench) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock, Mac, Probe, Documents, Menus, Printing, Editor, Defaults } {
+    bench.prepare()
+    Documents.accept()
+    Mac.need_no_autofill()
+    Mac.hide_buttons()
+    Mac.take_title_bar()
+    Mac.watch_pinch()
+    let sh = ui.Window.open(WINDOW_WIDTH, WINDOW_HEIGHT, "Hyssop", ui.tokens.Theme.Light, .Standard { tabbed: true })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("hyssop: could not open a window")
+        return false
+    }
+    Mac.hide_ground()
+    Mac.watch_appearance()
+    if keys_path() is .Some(path) { Mac.watch_files(std.bytes.of_str(std.path.parent(path) ?? "/")) }
+    if defaults_domain(bench.on) is .Some(domain) { Defaults.offer(std.bytes.of_str(domain)) }
+    let w = ui.Scene.open<Msg>(64, WINDOW_WIDTH, WINDOW_HEIGHT)
+    run(move a, home, work, lookups, replies, mut sh, mut w, move bench)
+    sh.close()
+    true
+}
+
+/// The place of the pages and the strip in a window that nothing has been laid out in.
+priv fn size_at_first(sh: ui.Window) -> Option<ui.Rect> needs { ui.WindowHost } {
+    let scale = (sh.window_display()?).scale
+    let size = sh.pixel_size()
+    if size.w == 0 { .None } else { .Some(ui.Rect { x: 0.0, y: 0.0, w: size.w.to_f32() / scale, h: size.h.to_f32() / scale }) }
+}
+
+fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.Channel<u64>, replies: std.sync.Channel<Told>, mut sh: ui.Window, mut w: ui.Scene<Msg>, move bench: Bench) needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock, Mac, Probe, Documents, Menus, Printing, Editor, Defaults } {
+    let (bindings, complaint) = read_bindings()
+    a.keymap = Keymap { bindings }
+    a.build_menus()
+    a.tabs[0].session.message = complaint
+    a.key_sheet.file = shortened(keys_path() ?? "", home)
+    a.key_sheet.unknown = defaults_domain(bench.on) is .Some(_) && read_stored(KNOWS_KEYS).len() == 0
+    let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(EVENTS_AT_ONCE, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let outline = ui.OutlineText { advance: 8.5 }
+    let (seen, title): (u64, str) = (0, "")
+    // when the last frame was drawn, or 0 once its spare pictures are gone
+    let drawn: u64 = 0
+    while !a.quit {
+        let began = std.perf.now_ns()
+        while std.perf.now_ns() < began + TAKING_NS { if replies.try_recv().ok() is .Some(told) { a.take_reply(mut sh, home, move told) } else { break } }
+        if word_of_print() is .Some(word) { a.say(word) }
+        a.obey_menus(std.u64.MAX)
+        a.open_documents(home)
+        for i in 0..a.tabs.len() { a.tabs[i].take_writing(a.theme.text, a.dark) }
+        a.take_password(work)
+        a.see_off()
+        a.end_talk_for_others()
+        a.ask_to_save()
+        a.bury(mut sh, work)
+        if a.shown != seen {
+            seen = a.shown
+            a.rest_tabs(mut sh)
+        }
+        if a.title() != title {
+            title = a.title()
+            let _ = sh.set_title(title)
+        }
+        a.prefer(move Preferences.from { name => read_stored(name) })
+        a.title_bar = if a.preferences.title_bar { Mac.title_height().to_f32() } else { 0.0 }
+        let laid_out = w.rect_of(ui.key("window"))
+        if (if laid_out is .Some(_) { laid_out } else { size_at_first(sh) }) is .Some(rect) {
+            a.fit_strip(rect)
+            let lower = a.tabs[a.at].fit(sh, a.areas(rect).1, a.preferences.page_gap.to_f64())
+            if a.on_screen.tab == a.tabs[a.at].id { a.strip.keep_pages(lower) }
+        }
+        if a.strip.shows_keys && !Mac.command_is_down() { a.show_keys_of_tabs(false) }
+        if a.strip.moves() && Mac.reduces_motion() {
+            a.strip.skip()
+            // that is no movement which the last frame would be made again for
+            a.strip.changed = false
+            a.changed = true
+        }
+        Mac.show_buttons(a.preferences.title_bar && !a.presents(), a.strip.lowers_buttons().to_f64())
+        if a.strip.moves() && a.strip.ticked == 0 { a.strip.tick(std.perf.now_ns()) }
+        a.set_off(std.perf.now_ns())
+        if !a.tabs[a.at].begun && !a.tabs[a.at].is_empty() && a.preferences.opens_where_stopped && a.tabs[a.at].bookmark is .None { a.tabs[a.at].bookmark = read_bookmark(a.tabs[a.at].path) }
+        a.tabs[a.at].go_to_bookmark()
+        a.go_to_page_asked()
+        let told = Mac.take_files_changed()
+        a.follow_folder(std.perf.now_ns(), told)
+        a.follow_keys(std.perf.now_ns(), told)
+        a.follow_theme(mut sh, a.preferences.appearance.is_dark(Mac.system_is_dark()))
+        a.grant_wishes()
+        a.tell_of_keys()
+        for i in 0..a.tabs.len() {
+            a.tabs[i].send_changes(work)
+            a.tabs[i].send_copy(work, home)
+        }
+        a.tabs[a.at].send_errands(work, lookups)
+        let until = std.perf.now_ns() + FIRST_PAGE_NS
+        while a.on_screen.tab == NO_TAB && a.tabs[a.at].awaits_what_is_seen() {
+            let told = replies.recv_timeout(until.saturating_sub(std.perf.now_ns())).ok() ?? break
+            a.take_reply(mut sh, home, move told)
+            a.tabs[a.at].send_errands(work, lookups)
+        }
+        a.open_prompt()
+        a.tabs[a.at].scroll_to_pointer()
+        a.tabs[a.at].pinch(Mac.take_pinch())
+        a.rest_pointer(std.perf.now_ns())
+        Mac.keep_awake(a.presents())
+        let searching = a.tabs[a.at].search_on()
+        let choosing = a.tabs[a.at].choose_on(a.tabs[a.at].rows_to_choose_from())
+        if a.ticking && std.perf.now_ns() > a.ticked + LATE_TICK_NS { a.tick(std.perf.now_ns()) }
+        let held = a.holds(std.perf.now_ns())
+        let uploading = a.settle(mut sh, held)
+        if bench.on { if !bench.turn(mut a, sh, held) { break } }
+        if a.tabs[a.at].session.copied.clone() is .Some(text) {
+            if !sh.clipboard_write(text) { std.sys.Stdio.eprintln("hyssop: could not copy to the clipboard") }
+            a.tabs[a.at].session.copied = .None
+        }
+        if a.tabs[a.at].session.guide.address.clone() is .Some(address) {
+            a.tabs[a.at].session.guide.address = .None
+            if (try ui.desktop.open_url(address)) is .Err(_) { a.say("Could not open $address") }
+        }
+        if !held && a.is_to_draw() {
+            a.changed = false
+            a.scrolled = false
+            a.due = false
+            a.strip.changed = false
+            a.tabs[a.at].changed = false
+            w.invalidate()
+        } else if held && a.strip.changed && a.on_show() is .Some(_) {
+            // the strip moves over the pages of before
+            a.strip.changed = false
+            w.invalidate()
+        }
+        a.tabs[a.at].session.view.held = a.wheel.holds(Moved.Pages { tab: a.tabs[a.at].id }, std.perf.now_ns())
+        if !a.ticking { a.ticked = std.perf.now_ns() }
+        // while the last frame stays, the pages wait with it, and the answer of the engine is looked for at once
+        let scrolls = !held && (a.tabs[a.at].session.view.moves() || a.wheel.goes_on(std.perf.now_ns()))
+        let (moving, was_moving) = (scrolls || a.strip.moves(), a.ticking)
+        a.ticking = moving
+        if was_moving && !moving { a.show_pointer(mut sh, w) }
+        let kind = w.step_host_with(a, mut sh, draw)
+        // the field can take the focus only once it has been laid out
+        if a.prompt.open is .Some(kind) && w.focused() != a.prompt_field(kind) && w.rect_of(a.prompt_field(kind)) is .Some(_) { w.input_with(mut a, ui.Input.Focus { id: a.prompt_field(kind) }, draw, on) }
+        a.tabs[a.at].place_writing(w)
+        a.place_password(w)
+        let drew = !(kind is ui.engine.FrameKind.Idle)
+        if bench.on { bench.work_took(std.perf.now_ns() - began, drew) }
+        if drew || sh.has_pending_submit() || scrolls || moving != was_moving { let _ = sh.present(mut w, kind, moving || w.wants_frame()) }
+        // what was decided late in a turn, such as where a search has landed, is asked of the engine in the next one: after a frame it comes at once
+        // ponytail: the answers of the engine are looked for, not announced; an event from its thread would save those turns
+        let saving = false
+        for tab in a.tabs { saving = saving || tab.session.notebook.saving || tab.copies() || tab.asked is .Some(_) }
+        let wait: u64 = if scrolls { 20 } else if uploading || searching || choosing || a.to_pick || a.to_place { 0 } else if held || a.tabs[a.at].asked_beside.len() > 0 { 1 } else if a.tabs[a.at].session.chooser.filling || saving || bench.on && !bench.pace.still { 4 } else if moving || sh.has_pending_submit() { 20 } else if drew { 4 } else { a.rests_for() }
+        a.show_menus()
+        let more = true
+        while more {
+            let count = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, EVENTS_AT_ONCE)
+                sh.poll_window(wait, mut into, mut w, outline)
+            }
+            // the wait may have been long, and a note says when it was made
+            a.tabs[a.at].session.notebook.now = std.sys.Clock.wall().ns / 1_000_000_000
+            a.tabs[a.at].take_writing(a.theme.text, a.dark)
+            more = count > 0 && replies.len() == 0
+            for i in 0..count {
+                a.obey_menus(events.get(i).t_ns)
+                more = more && (events.get(i).kind == ui.engine.EV_SCROLL || events.get(i).kind == ui.engine.EV_MOVE)
+                if !a.handle(events.get(i), mut sh, mut w) {
+                    a.quit = true
+                    break
+                }
+            }
+            more = more && a.only_scrolls(std.perf.now_ns())
+        }
+        if drew { drawn = began } else if drawn > 0 && std.perf.now_ns() > drawn + RESTING_MS * 1_000_000 {
+            Mac.drop_pictures()
+            drawn = 0
+        }
+    }
+    Mac.keep_awake(false)
+    if a.preferences.opens_where_stopped { for tab in a.tabs { tab.leave_bookmark() } }
+}
+
+/// How long to wait for an event when nothing is on its way, in milliseconds.
+fn App.rests_for(a: App) -> u64 { if a.strip.shows_keys || a.tabs[a.at].session.view.held || a.presents() && a.talk.moved > 0 { WATCHING_MS } else { RESTING_MS } }
+
+/// A movement begins in the frame that a key brings, and not only when the screen tells of the next one: so it is seen a picture sooner.
+fn App.set_off(mut a: App, now: u64) {
+    if a.ticking || a.held_since > 0 || !a.tabs[a.at].session.view.moves() { return }
+    a.tabs[a.at].session.view.last_tick = 0
+    a.tabs[a.at].session.view.glide(now + FIRST_FRAME_NS.to_u64())
+    a.changed = true
+}
+
+/// It is time for another frame, for which what moves by itself goes on.
+fn App.tick(mut a: App, now: u64) {
+    a.ticked = std.perf.now_ns()
+    a.due = true
+    // while the last frame stays and cannot be made again, the strip waits with it
+    if a.on_show() is .None { a.strip.ticked = now } else if a.strip.moves() { a.strip.tick(now) }
+    if !a.tabs[a.at].session.view.moves() { return }
+    a.tabs[a.at].session.view.glide(now)
+    a.changed = true
+}
+
+/// Whether something that is seen has changed, and if it has only moved, whether it is time for a frame.
+fn App.is_to_draw(a: App) -> bool { a.changed || a.tabs[a.at].changed || (a.scrolled || a.strip.changed) && (a.due || !a.ticking) }
+
+/// Whether nothing but the wheel has come since the last frame, so that there is nothing to do before the screen tells of the next one.
+fn App.only_scrolls(a: App, now: u64) -> bool { a.ticking && !a.due && !a.changed && !a.tabs[a.at].changed && now < a.ticked + LATE_TICK_NS }
+
+/// What the wheel moves where the pointer is. An event of it has no place of its own, but the toolkit sends a movement to where it
+/// is before each.
+priv fn App.under_wheel(a: App) -> Moved {
+    let tab = a.tabs[a.at]
+    if a.prompt.open is .Some(.Keys) { .Sheet } else if a.strip.pointer is .Some(_) { .Strip } else if tab.session.chooser.listing is .Some(_) { Moved.List { tab: tab.id } } else { Moved.Pages { tab: tab.id } }
+}
+
+/// Moves what is under the wheel. While the screen tells of its frames there is one for each of them, however many events come.
+fn App.wheel(mut a: App, turn: Turn, precise: bool) {
+    let what = a.under_wheel()
+    if turn.touches() && what is .Pages { .. } { a.tabs[a.at].session.view.touch() }
+    let way = a.wheel.take(turn, what, what is .Pages { .. } && a.tabs[a.at].session.view.is_wide()) ?? return
+    match what {
+        .Sheet => a.turn_sheet(way.down.to_f32())
+        .Strip => a.turn_strip(way)
+        .List { .. } => a.tabs[a.at].session.chooser.turn(way.down / ROW_HEIGHT.to_f64(), !precise)
+        .Pages { .. } => a.tabs[a.at].move_by(way, precise, mut a.wheel)
+    }
+    a.scrolled = true
+}
+
+/// Whether a key is for the window also while a field has the keys: Cmd-1 to Cmd-9, and Cmd-S.
+fn passes_field(key: ui.KeyIn, mods: ui.Mods) -> bool { mods.cmd && key is .Char { ch } && (digit(ch) || ch == 's') }
+
+fn draw(a: App, mut v: ui.View<Msg>) {
+    let all = ui.Box { w: .Fill, h: .Fill }
+    v.col("window", all) { v =>
+        // a strip at the top is the title bar itself
+        if a.strip.title > 0.0 && !(a.strip.side is .Top) && !a.presents() { draw_title(a, mut v, a.strip.title) }
+        if a.strip.side.stands() { v.row("below", all) { v => draw_parts(a, mut v) } } else { v.col("below", all) { v => draw_parts(a, mut v) } }
+    }
+}
+
+/// The pages, and the strip before or behind them.
+priv fn draw_parts(a: App, mut v: ui.View<Msg>) {
+    if a.presents() {
+        draw_slide(a, a.tabs[a.at], mut v)
+        return
+    }
+    let (is_first, is_there) = (a.strip.side.is_first(), a.strip.depth_now() > 0.0)
+    if is_there && is_first { draw_strip(a, mut v) }
+    draw_root(a, a.tabs[a.on_show() ?? a.at], mut v)
+    if is_there && !is_first { draw_strip(a, mut v) }
+}
+
+priv fn draw_root(a: App, tab: Tab, mut v: ui.View<Msg>) {
+    let styles = Styles.of(a, tab, mut v)
+    v.stack("root", ui.Box { style: styles.desk, w: .Fill, h: .Fill }) { v =>
+        draw_pages(tab, mut v, styles, a.room(), if tab.id == a.tabs[a.at].id { a.strip.pages.at(a.strip.now) } else { 0.0 })
+        if tab.is_empty() { draw_start(a, tab, mut v) }
+        if tab.lock is .Asks { .. } || tab.lock is .Tries { draw_question(a, tab, mut v) }
+        draw_card(a, tab, mut v, styles)
+        draw_bar_of_tools(a, tab, mut v)
+        draw_preview(a, tab, mut v, styles)
+        // the field of the start page is in it
+        let has_line = if a.prompt.open is .Some(kind) { !(kind is .Choice) } else { tab.session.message is .Some(_) || tab.session.finder.counting }
+        if a.prompt.open is .Some(.Keys) { draw_keys(a, mut v) } else if tab.session.chooser.listing is .Some(_) && !tab.is_empty() { draw_chooser(a, tab, mut v) } else if has_line { draw_bar(a, tab, mut v) }
+    }
+}
+
+fn on(mut a: App, move msg: Msg, move commands: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Typed { text } => a.type_prompt(move text)
+        .Use { tool } => a.tabs[a.at].use_tool(tool)
+        .Chosen { row } => {
+            // the rows of the start page are there without the field as well
+            if a.prompt.open is .None { a.choose_document() }
+            a.tabs[a.at].session.chooser.point_at(row)
+            a.submit_prompt()
+        }
+        .Act { what } => a.act(what, 0)
+        .ShowTab { at } => a.go_to(at)
+    }
+    a.changed = true
+    move commands
+}
+
+/// Gives the pointer the shape for what is under it, where it was last.
+priv fn App.show_pointer(mut a: App, mut sh: ui.Window, w: ui.Scene<Msg>) needs { ui.WindowHost } {
+    let (x, y) = a.pointer ?? return
+    if a.presents() { return }
+    let shape = a.tabs[a.at].pointer()
+    let on_title = y < a.areas(w.rect_of(ui.key("window")) ?? ui.Rect.zero()).1.y
+    let _ = sh.set_cursor(if on_title || a.strip.pointer is .Some(_) || a.tabs[a.at].is_empty() || is_on_panel(w, x, y) { .Default } else { shape })
+}
+
+/// False when the window has been closed.
+fn App.handle(mut a: App, e: ui.engine.HostEvent, mut sh: ui.Window, mut w: ui.Scene<Msg>) -> bool needs { ui.WindowHost, Mac } {
+    if e.kind == ui.engine.EV_TICK { a.tick(e.t_ns) }
+    if e.kind == ui.engine.EV_QUIT {
+        a.obey(Order.Quit { anyway: false })
+        return true
+    }
+    if e.kind == ui.engine.EV_MODS { a.show_keys_of_tabs(ui.engine.mac_mods(e.mods).cmd) }
+    // a point of the window is one of the pages or of the strip
+    let (strip, pages) = a.areas(w.rect_of(ui.key("window")) ?? ui.Rect.zero())
+    let mods = ui.engine.mac_mods(e.mods)
+    if e.input(0.0, 0.0) is .Some(input) { match input {
+        .Key { key, mods } => {
+            a.wheel.stop()
+            // these came before the note took the keys
+            if a.tabs[a.at].writing is .Some(_) && !mods.cmd { return true }
+            if key is .Tab && mods.ctrl {
+                a.turn_to(!mods.shift, 0)
+                return true
+            }
+            // so did these before the field for the password did, and they may be a part of it
+            if a.asks_password() && !mods.cmd { return true }
+            if a.prompt.open is .None || passes_field(key, mods) {
+                a.key(key_of(e, key, mods), mods)
+                return true
+            }
+            if key is .Enter && mods.cmd { a.how = .Some(a.preferences.opening.other()) }
+            if a.sheet_key(key, mods) || a.prompt_key(arrow_of(key, mods)) { return true }
+        }
+        .Down { x, y } => {
+            a.wheel.stop()
+            let button = ui.engine.button_from_mods(e.mods)
+            if a.presents() && a.prompt.open is .None {
+                if button is .Left { a.press_slide(x.to_f64(), y.to_f64()) }
+                return true
+            }
+            if strip.contains(x, y) {
+                if !a.press_strip(x - strip.x, y - strip.y, button) && button is .Left { Mac.move_window() }
+                return true
+            }
+            if y < pages.y {
+                if button is .Left { Mac.move_window() }
+                return true
+            }
+            let (across, down) = ((x - pages.x).to_f64(), (y - pages.y).to_f64())
+            let is_beside = !is_on_panel(w, x, y)
+            if a.prompt.open is .Some(.Keys) && is_beside {
+                a.close_keys()
+                return true
+            }
+            if button is .Left && is_beside && Mac.pressed_title_bar(pages.y.to_f64()) {
+                let is_bare = if a.tabs[a.at].is_empty() { !is_on_start_field(w, x, y) } else { a.prompt.open is .Some(_) || a.tabs[a.at].is_bare(across, down) }
+                if is_bare {
+                    Mac.move_window()
+                    return true
+                }
+            }
+            if a.tabs[a.at].is_empty() { if a.prompt.open is .None && is_on_start_field(w, x, y) { a.choose_document() } } else if a.prompt.open is .None && is_beside {
+                a.tabs[a.at].session.accept_note()
+                a.keymap.forget()
+                a.tabs[a.at].press(across, down, button, mods.shift, e.t_ns)
+                return true
+            }
+        }
+        .Move { x, y } => {
+            if a.presents() {
+                let _ = sh.set_cursor(a.point_at_slide(x.to_f64(), y.to_f64()))
+                return true
+            }
+            // the toolkit tells of a pointer that rests as well, as before each turn of the wheel
+            let moves = a.pointer is .Some(before) && before != (x, y)
+            a.pointer = .Some((x, y))
+            if moves && a.row_under(w, x, y) is .Some(row) { a.tabs[a.at].session.chooser.point_at(row) }
+            a.move_on_strip(x - strip.x, y - strip.y, strip.contains(x, y))
+            a.tabs[a.at].drag_to((x - pages.x).to_f64(), (y - pages.y).to_f64())
+            // over the lines that scroll by it would change up to 120 times a second, and macOS looks each time what is under it
+            if moves || !a.ticking { a.show_pointer(mut sh, w) }
+        }
+        .Up { .. } => {
+            if a.strip.held is .Some(_) {
+                a.let_go_of_tab()
+                return true
+            }
+            if a.tabs[a.at].mouse.press is .Some(_) {
+                a.tabs[a.at].release()
+                return true
+            }
+        }
+        .Cancel => {
+            a.show_keys_of_tabs(false)
+            a.let_go_of_tab()
+            a.tabs[a.at].mouse.press = .None
+            a.wheel.let_go()
+        }
+        .Wheel { dx, dy, phase, momentum_phase, precise, .. } => {
+            let turn = Turn { by: Travel { across: dx.to_f64(), down: dy.to_f64() }, phase, fade: momentum_phase, zooms: mods.cmd, now: std.perf.now_ns() }
+            if a.presents() { a.wheel_slides(turn) } else { a.wheel(turn, precise) }
+            return true
+        }
+        _ => {}
+    } }
+    sh.route_event_with(e, mut w, mut a, draw, on)
+}
+
+test "window: the last frame stays until there is something of the new place, but not for long, and never while scrolling" {
+    let a = with_tabs(["/paper.pdf"])
+    a.tabs[0].id = 7
+    a.tabs[0].session.view.height = 100.0
+    a.on_screen = OnScreen { tab: 7, first: 0, end: 1 }
+    // scrolled to where nothing is drawn
+    assert !a.holds(1)
+    a.tabs[0].session.view.go(1, 0.0)
+    assert a.holds(1) && a.holds(LONGEST_HOLD_NS) && !a.holds(LONGEST_HOLD_NS + 1)
+    // and from now on that is what is on the screen
+    assert !a.holds(LONGEST_HOLD_NS + 2)
+    a.on_screen.tab = 8
+    a.tabs[0].sheets.all.push(Sheet { small: true, ..blank_sheet(1, 1) })
+    assert !a.holds(1) && a.on_screen.tab == 7
+}
+
+test "window: a movement begins in the frame of its key, goes on with the screen, and waits while the last frame stays" {
+    let a = with_tabs(["/paper.pdf"])
+    a.tabs[0].session.view.height = 100.0
+    a.changed = false
+    a.set_off(1)
+    assert !a.changed
+    a.tabs[0].session.view.left = 50.0
+    a.set_off(1_000_000)
+    let begun = a.tabs[0].session.view.offset
+    assert a.changed && begun > 0.0 && begun < 10.0
+    // from now on the screen says when
+    a.ticking = true
+    a.set_off(2_000_000)
+    assert a.tabs[0].session.view.offset == begun
+    a.tick(20_000_000)
+    assert a.tabs[0].session.view.offset > begun
+    a.ticking = false
+    a.held_since = 1
+    let before = a.tabs[0].session.view.offset
+    a.set_off(40_000_000)
+    assert a.tabs[0].session.view.offset == before && a.tabs[0].session.view.moves()
+}
+
+test "window: a field leaves Cmd-S and the numbers with Cmd to the window, and keeps the rest" {
+    let cmd = ui.Mods { cmd: true }
+    let (ours, others): (Vec<u32>, Vec<u32>) = (['s', '1', '9'], ['a', 'c', 'v', 'x', 'z'])
+    for ch in ours { assert passes_field(.Char { ch }, cmd) && !passes_field(.Char { ch }, ui.Mods {}) }
+    for ch in others { assert !passes_field(.Char { ch }, cmd) }
+}
+
+test "window: Cmd-Enter where nothing opens does not count for the next document" {
+    provide { Documents, std.sys.Host, std.os.Libc } {
+        let a = with_tabs(["/a"])
+        a.how = .Some(.Replace)
+        a.open_documents("")
+        assert a.how is .None
+    }
+}
+
+test "window: a document opens where it was closed, and that is no jump" {
+    let a = App { tabs: [Tab { session: reading(), bookmark: .Some(Bookmark { page: 1, y: 0.0, at: 0 }) }] }
+    a.tabs[0].session.view.height = 100.0
+    let pages = std.mem.take(mut a.tabs[0].session.view.pages)
+    a.tabs[0].go_to_bookmark()
+    assert a.tabs[0].bookmark is .Some(_)
+    a.tabs[0].session.view.pages = move pages
+    a.tabs[0].go_to_bookmark()
+    assert a.tabs[0].session.view.page == 1 && a.tabs[0].bookmark is .None && a.tabs[0].session.jumps.all.len() == 0
+}
+
+priv fn pages_area() -> ui.Id { root().child("pages") }
+priv fn strip_area() -> ui.Id { ui.key("window").child("below").child("strip") }
+
+/// Gives the strip and the pages their places in a window, as `run` does.
+priv fn App.fit(mut a: App) {
+    let window = ui.Rect.new(0.0, 0.0, WINDOW_WIDTH, WINDOW_HEIGHT)
+    a.fit_strip(window)
+    let pages = a.areas(window).1
+    let _ = a.tabs[a.at].session.view.resize((pages.w * 2.0).to_f64(), (pages.h * 2.0).to_f64(), 2.0, 1.0)
+}
+
+/// The window with these tabs, as it is laid out.
+priv fn App.laid_out(mut a: App) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(64, WINDOW_WIDTH, WINDOW_HEIGHT)
+    let sh = ui.FakeShell {}
+    a.fit_strip(ui.Rect.new(0.0, 0.0, WINDOW_WIDTH, WINDOW_HEIGHT))
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w
+}
+
+priv fn App.point(mut a: App, mut w: ui.Scene<Msg>, x: i32, y: i32) needs { ui.WindowHost, Mac } {
+    let sh = ui.Window.headless(.Dark)
+    assert a.handle(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0, a: x * 16, b: y * 16, t_ns: 1 }, mut sh, mut w)
+}
+
+/// What the wheel at a point of the window does, by the two events that the toolkit makes of it: how far the page has gone, and the strip.
+priv fn App.wheel_at(mut a: App, x: i32, y: i32, by: i32) -> (f64, f32) needs { ui.WindowHost, Mac } {
+    let sh = ui.Window.headless(.Dark)
+    let w = a.laid_out()
+    let (page, strip) = (a.tabs[a.at].session.view.offset, a.strip.gone)
+    a.point(mut w, x, y)
+    assert a.handle(ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: ui.engine.WHEEL_PRECISE | ui.engine.WHEEL_PHASE_BEGAN << ui.engine.WHEEL_PHASE_SHIFT, a: 0, b: 0 - by * 16, t_ns: 1 }, mut sh, mut w)
+    (a.tabs[a.at].session.view.offset - page, a.strip.gone - strip)
+}
+
+/// So many tabs, with the strip on this side.
+priv fn tabs_beside(side: Side, count: u64) -> App {
+    let a = with_tabs(["/paper.pdf"])
+    for i in 1..count { a.put(i, Tab { session: reading() }) }
+    a.tabs[0].session.view.height = 100.0
+    a.preferences.tabs = side
+    a
+}
+
+test "window: the wheel moves the page also when there are tabs, and the strip only when it is over that" {
+    provide { ui.WindowHost, Mac } {
+        for (side, x, y) in [(Side.Top, 100i32, 15i32), (.Bottom, 100, 785), (.Left, 100, 300), (.Right, 900, 300)] {
+            for count in [1u64, 2, 50] {
+                let a = tabs_beside(side, count)
+                let scale = a.tabs[0].session.view.scale
+                assert a.wheel_at(500, 400, 10) == (10.0 * scale, 0.0)
+                if count == 50 { assert a.wheel_at(x, y, 10) == (0.0, 10.0) }
+            }
+        }
+    }
+}
+
+test "window: the pages have all the room that the strip leaves, and a point of the window is the right one of theirs" {
+    provide { ui.WindowHost, Mac } {
+        let (width, height, lying) = (WINDOW_WIDTH, WINDOW_HEIGHT, Side.Top.depth())
+        for (side, room) in [(Side.Top, [0.0f32, lying, width, height - lying]), (.Bottom, [0.0f32, 0.0, width, height - lying]), (.Left, [STANDING_WIDTH, 0.0, width - STANDING_WIDTH, height]), (.Right, [0.0f32, 0.0, width - STANDING_WIDTH, height])] {
+            let a = tabs_beside(side, 2)
+            a.fit()
+            let w = a.laid_out()
+            let r = w.rect_of(pages_area()) ?? ui.Rect.zero()
+            assert [r.x, r.y, r.w, r.h] == room
+            a.point(mut w, r.x.to_i32() + 150, r.y.to_i32() + 60)
+            assert a.tabs[0].mouse.x == 150.0 && a.tabs[0].mouse.y == 60.0 && a.strip.pointer is .None
+            let s = w.rect_of(strip_area()) ?? ui.Rect.zero()
+            a.point(mut w, s.x.to_i32() + 30, s.y.to_i32() + 20)
+            assert a.strip.pointer == .Some((30.0, 20.0)) && !r.contains(s.x + 30.0, s.y + 20.0)
+        }
+        let alone = tabs_beside(.Left, 1)
+        alone.fit()
+        assert (alone.laid_out().rect_of(pages_area()) ?? ui.Rect.zero()).w == width
+    }
+}
+
+test "window: with a title bar the pages and the strip begin below it, and a point of the window is still the right one of theirs" {
+    provide { ui.WindowHost, Mac } {
+        let (bar, width, height, lying) = (32.0f32, WINDOW_WIDTH, WINDOW_HEIGHT, Side.Top.depth())
+        for count in [1u64, 2] {
+            for (side, room) in [(Side.Top, [0.0f32, lying, width, height - lying]), (.Bottom, [0.0f32, bar, width, height - bar - lying]), (.Left, [STANDING_WIDTH, bar, width - STANDING_WIDTH, height - bar]), (.Right, [0.0f32, bar, width - STANDING_WIDTH, height - bar])] {
+                let a = tabs_beside(side, count)
+                a.title_bar = bar
+                a.fit()
+                let w = a.laid_out()
+                let r = w.rect_of(pages_area()) ?? ui.Rect.zero()
+                assert [r.x, r.y, r.w, r.h] == (if count == 1 { [0.0f32, bar, width, height - bar] } else { room })
+                a.point(mut w, r.x.to_i32() + 150, r.y.to_i32() + 60)
+                assert a.tabs[0].mouse.x == 150.0 && a.tabs[0].mouse.y == 60.0 && a.strip.pointer is .None
+                // no tab is under the bar
+                a.point(mut w, 40, 10)
+                assert a.strip.pointer is .None || side is .Top && count == 2 && a.strip.spot(40.0, 10.0, count) is .Nothing
+                if count == 1 || side is .Top { continue }
+                let s = w.rect_of(strip_area()) ?? ui.Rect.zero()
+                assert s.y >= bar && s.y + s.h == height
+                a.point(mut w, s.x.to_i32() + 30, s.y.to_i32() + 20)
+                assert a.strip.pointer == .Some((30.0, 20.0))
+            }
+        }
+        // a talk has all of the window, and what comes after it its room again
+        let a = tabs_beside(.Top, 1)
+        a.title_bar = bar
+        a.fit()
+        a.obey(.Present)
+        a.fit()
+        assert a.areas(ui.Rect.new(0.0, 0.0, width, height)).1.y == 0.0 && a.tabs[0].session.view.height == height.to_f64() * 2.0
+        a.end_talk()
+        assert a.tabs[0].session.view.height == (height - bar).to_f64() * 2.0
+    }
+}
+
+test "window: while the strip unfolds the pages fill what it leaves, and are laid out for what it will leave" {
+    for side in [Side.Top, .Bottom, .Left, .Right] {
+        let a = tabs_beside(side, 1)
+        a.fit()
+        a.put(1, Tab { session: reading() })
+        a.fit()
+        a.strip.tick(0)
+        let w = a.laid_out()
+        let (strip, r) = (w.rect_of(strip_area()) ?? ui.Rect.zero(), w.rect_of(pages_area()) ?? ui.Rect.zero())
+        let there = a.strip.depth_now()
+        assert there > 0.0 && there < side.depth() && (if side.stands() { strip.w } else { strip.h }) == there
+        assert std.f32.abs(r.w * r.h + strip.w * strip.h - WINDOW_WIDTH * WINDOW_HEIGHT) < 1.0 && (if side.is_first() { r.x + r.y } else { 0.0 }) == (if side.is_first() { there } else { 0.0 })
+        assert a.tabs[0].session.view.width == (WINDOW_WIDTH - if side.stands() { STANDING_WIDTH } else { 0.0 }).to_f64() * 2.0
+    }
+}
+
+test "window: while the last frame stays the strip moves over its pages, and waits if they are gone or not there yet" {
+    let a = App { tabs: [Tab { id: 1, path: "/a", session: reading() }, Tab { id: 2, path: "/b", session: reading() }] }
+    a.fit()
+    a.on_screen = OnScreen { tab: 1, first: 0, end: 1 }
+    a.go_to(1)
+    a.fit()
+    for page in 0..2 { a.tabs[0].sheets.all.push(blank_sheet(page, 8)) }
+    assert a.holds(1) && a.on_show() == .Some(0) && a.strip.moves()
+    let before = a.strip.now
+    a.tick(2)
+    assert a.strip.now > before
+    a.on_screen.tab = 9
+    before = a.strip.now
+    a.tick(3)
+    assert a.on_show() is .None && a.strip.now == before && a.strip.moves()
+    // the tab that is seen has jumped before the strip was at its goal
+    a.on_screen.tab = 2
+    assert a.on_show() is .None
+}
+
+test "window: the keys of the tabs are shown while Cmd is held, and never when the window has lost the keys" {
+    provide { ui.WindowHost, Mac } {
+        let a = tabs_beside(.Top, 2)
+        let (sh, w) = (ui.Window.headless(.Dark), a.laid_out())
+        for (kind, mods, shown) in [(ui.engine.EV_MODS, 1u32, true), (ui.engine.EV_MODS, 0, false), (ui.engine.EV_MODS, 3, true), (ui.engine.EV_BLUR, 0, false)] {
+            assert a.handle(ui.engine.HostEvent { kind, mods, a: 0, b: 0, t_ns: 1 }, mut sh, mut w) && a.strip.shows_keys == shown
+        }
+    }
+}
+
+test "window: what fades stays with its tab, and there is one frame for each of the screen" {
+    let a = App { tabs: [Tab { id: 1, session: reading() }, Tab { id: 2, session: reading() }], changed: false }
+    for i in 0..2u64 {
+        a.tabs[i].session.view.height = 100.0
+        a.tabs[i].changed = false
+    }
+    a.ticking = true
+    a.wheel(Turn { by: Travel { down: 10.0 }, phase: .Began, now: 1 }, true)
+    assert !a.is_to_draw() && a.tabs[0].session.view.offset > 0.0
+    // until then the loop only takes what else the wheel does, but does not wait for a screen that tells nothing
+    a.ticked = 1
+    assert a.only_scrolls(2) && !a.only_scrolls(1 + LATE_TICK_NS)
+    a.due = true
+    assert a.is_to_draw() && !a.only_scrolls(2)
+    a.go_to(1)
+    a.wheel(Turn { by: Travel { down: 10.0 }, fade: .Began, now: 9_000_000 }, true)
+    a.go_to(0)
+    a.wheel(Turn { by: Travel { down: 10.0 }, fade: .Changed, now: 17_000_000 }, true)
+    assert a.tabs[1].session.view.offset == 0.0 && a.tabs[0].session.view.offset == 10.0 * a.tabs[0].session.view.scale
+}

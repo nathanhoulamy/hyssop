@@ -1,0 +1,1028 @@
+/// A page from beginning to end.
+namespace sg
+
+/// What came out of a page.
+pub struct Drawn {
+    pub w: u64
+    pub h: u64
+    /// Size in points once turned.
+    pub pw: f64
+    pub ph: f64
+    /// Pixels as 0xAABBGGRR, in strips of `BAND` rows.
+    pub px: Vec<Vec<u32>>
+    /// The photographs alone, premultiplied with their own alpha, if `Doc.apart` asks for them and there are any.
+    pub photos: Vec<Vec<u32>> = []
+    pub partial: bool = false
+}
+
+/// The box that is seen, in user space, and the rotation in quarter turns.
+pub fn Doc.page_box(mut d: Doc, p: Page) -> (Box4, u32, f64) {
+    let m = d.rect_of(p.media) ?? Box4 { x0: 0.0, y0: 0.0, x1: 612.0, y1: 792.0 }
+    let b = m
+    if d.rect_of(p.crop) is .Some(c) {
+        let q = c.meet(m)
+        if !q.empty() { b = q }
+    }
+    let r = ((p.rotate.int() / 90) % 4 + 4) % 4
+    let u = d.get(p.dict, "UserUnit").num()
+    (b, (r.to_u32() + d.turn) & 3, if u > 0.0 && u < 1e6 { u } else { 1.0 })
+}
+
+fn Doc.rect_of(mut d: Doc, o: Obj) -> Option<Box4> {
+    let v = d.nums(o)
+    if v.len() < 4 { return .None }
+    let b = Box4 { x0: std.f64.min(v[0], v[2]), y0: std.f64.min(v[1], v[3]), x1: std.f64.max(v[0], v[2]), y1: std.f64.max(v[1], v[3]) }
+    if b.empty() || !(b.x1 - b.x0 < 1e8 && b.y1 - b.y0 < 1e8) { return .None }
+    .Some(b)
+}
+
+fn turned(b: Box4, turn: u32, unit: f64) -> (f64, f64) {
+    let w = (b.x1 - b.x0) * unit
+    let h = (b.y1 - b.y0) * unit
+    if turn & 1 == 1 { (h, w) } else { (w, h) }
+}
+
+/// Width and height of page `n` (from 0) in points, as it is seen.
+pub fn Doc.page_size(mut d: Doc, n: u64) -> (f64, f64) {
+    let p = d.page(n) ?? return (612.0, 792.0)
+    let (b, turn, unit) = d.page_box(p)
+    turned(b, turn, unit)
+}
+
+/// From user space to a page of that size as it is seen, with y downwards.
+fn facing(b: Box4, turn: u32, w: f64, h: f64) -> Mat {
+    let bw = b.x1 - b.x0
+    let bh = b.y1 - b.y0
+    // through the unit square of the box
+    let to = Mat { a: 1.0 / bw, d: 1.0 / bh, e: -b.x0 / bw, f: -b.y0 / bh }
+    to.then(if turn == 0 { Mat { a: w, d: -h, f: h } } else if turn == 1 { Mat { a: 0.0, b: h, c: w, d: 0.0 } } else if turn == 2 { Mat { a: -w, d: h, e: w } } else { Mat { a: 0.0, b: -h, c: -w, d: 0.0, e: w, f: h } })
+}
+
+/// Draws page `n` (from 0) with its longer side of `side` pixels.
+pub fn Doc.draw(mut d: Doc, n: u64, side: u64, deadline: u64) -> Option<Drawn> needs { std.tasks.Tasks } {
+    let (one, again) = d.draw_once(n, side, deadline, false) ?? return .None
+    if again { .Some((d.draw_once(n, side, deadline, true) ?? return .None).0) } else { .Some(one) }
+}
+
+/// And whether it has to be drawn again, `exact`.
+priv fn Doc.draw_once(mut d: Doc, n: u64, side: u64, deadline: u64, exact: bool) -> Option<(Drawn, bool)> needs { std.tasks.Tasks } {
+    let p = d.page(n) ?? return .None
+    d.inflated = 0
+    d.until = deadline
+    d.samples = 0
+    d.nodes = 0
+    d.laid = 0
+    d.short = false
+    d.cut = false
+    d.vain = 0
+    let (b, turn, unit) = d.page_box(p)
+    let (pw, ph) = turned(b, turn, unit)
+    let k = side.to_f64() / std.f64.max(pw, ph)
+    let w = std.num.max<u64>(1, std.f64.floor(pw * k + 0.5).to_u64())
+    let h = std.num.max<u64>(1, std.f64.floor(ph * k + 0.5).to_u64())
+    // the same scale both ways: stretched to whole pixels, letters would drift up to half a pixel along the page
+    let fw = std.f64.max(pw * k, 1.0)
+    let fh = std.f64.max(ph * k, 1.0)
+    let m = facing(b, turn, fw, fh)
+    let g = Gen.new(w.to_i32(), h.to_i32(), deadline)
+    base_spaces(mut g.s.spaces)
+    g.partial = d.st.crypt.locked
+    g.exact = exact
+    g.s.apart = d.apart
+    g.g.m = m
+    g.base = m
+    g.page_res = p.res
+    g.fonts = std.mem.take(mut d.fonts)
+    if g.fonts.list.len() > MAX_FONTS { g.fonts = Fonts {} }
+    g.fonts.wanted = Map.new()
+    let c = d.get(p.dict, "Contents")
+    let data = d.contents(c, mut g)
+    // a page that is only read has no pictures: nothing waits there
+    g.waits = true
+    g.run(mut d, data, p.res)
+    g.annotations(mut d, p, m)
+    g.fetch(mut d)
+    d.fonts = std.mem.take(mut g.fonts)
+    let px = if g.s.again { [] } else { g.s.paint(true, mut d.prof) }
+    if d.apart && !g.s.again { g.s.keep_photos(mut d.prof) }
+    .Some((Drawn { w, h, pw, ph, px, photos: std.mem.take(mut g.s.photos), partial: g.partial || g.s.late || d.short }, g.s.again))
+}
+
+/// Fonts kept from other pages before starting afresh.
+const MAX_FONTS: u64 = 200
+const MAX_CONTENT: u64 = 1600000000
+
+fn Doc.contents(mut d: Doc, c: Obj, mut g: Gen) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out: Vec<u8> = []
+    if c.k != ARR {
+        if d.add_huge(c, mut out) { return out }
+        let one = d.decode(c)
+        if one.bad { g.partial = true }
+        return one.data
+    }
+    for i in 0..c.a.to_u64() {
+        let s = d.at(c, i)
+        if s.k != STREAM { continue }
+        if d.add_huge(s, mut out) { out.push_byte(10)
+            continue }
+        let one = d.decode(s)
+        if one.bad { g.partial = true }
+        if out.len() + one.data.len() > MAX_CONTENT { g.partial = true
+            break }
+        out.push_bytes(one.data)
+        out.push_byte(10)
+    }
+    out
+}
+
+/// Adds a long content that is only compressed, with many threads. False if it is not so, or it cannot be done.
+fn Doc.add_huge(mut d: Doc, s: Obj, mut out: Vec<u8>) -> bool needs { std.tasks.Tasks } {
+    if !d.plain_flate(s) || out.len() >= MAX_CONTENT || d.inflated >= MAX_INFLATED { return false }
+    let pm = d.get2(s, "DecodeParms", "DP")
+    if !pm.is_null() { return false }
+    let e = d.st.streams[s.b]
+    if e.off >= d.file.len() { return false }
+    let had = out.len()
+    let end = std.num.min<u64>(d.file.len(), e.off + e.len)
+    d.prof.enter(P_FLATE)
+    let done = inflate_wide(d.file[e.off..end], std.num.min<u64>(MAX_STREAM, std.num.min<u64>(MAX_CONTENT - had, MAX_INFLATED - d.inflated)), mut out)
+    d.prof.leave()
+    d.inflated += out.len() - had
+    done
+}
+
+/// What the annotations of a page look like, over the rest.
+fn Gen.annotations(mut g: Gen, mut d: Doc, p: Page, m: Mat) needs { std.tasks.Tasks } {
+    g.stop = false
+    let an = d.get(p.dict, "Annots")
+    if an.k == ARR {
+        for i in 0..std.num.min<u64>(an.a.to_u64(), 100000) {
+            let a = d.at(an, i)
+            g.g = Gs { m }
+            g.base = m
+            g.path.clear()
+            g.annotation(mut d, a)
+            if g.stop { break }
+        }
+    }
+}
+
+/// The form that an annotation is drawn with, in the state it is in.
+fn Doc.appearance(mut d: Doc, a: Obj) -> Obj {
+    let n = d.get(d.get(a, "AP"), "N")
+    if n.k != DICT { return n }
+    let st = d.get(a, "AS")
+    d.resolve(d.st.raw_name(n, st))
+}
+
+fn Gen.annotation(mut g: Gen, mut d: Doc, a: Obj) needs { std.tasks.Tasks } {
+    if a.k != DICT { return }
+    let flags = d.get(a, "F").int()
+    if flags & 2 != 0 || flags & 32 != 0 || d.has(a, "Subtype", "Popup") { return }
+    if d.unmarked && (d.has(a, "Subtype", "Highlight") || d.has(a, "Subtype", "Text")) { return }
+    let oc = d.st.raw(a, "OC")
+    if d.hidden(oc) { return }
+    let ro = d.get(a, "Rect")
+    let r = d.rect_of(ro) ?? return
+    let k = std.f64.hypot(g.g.m.a, g.g.m.b)
+    // on a turned page this one stays upright, hanging from its upper left corner
+    if flags & 16 != 0 && k > 0.0 {
+        let x = g.g.m.a / k
+        let y = g.g.m.b / k
+        g.g.m = Mat { a: x, b: y, c: 0.0 - y, d: x, e: r.x0 - r.x0 * x + r.y1 * y, f: r.y1 - r.x0 * y - r.y1 * x }.then(g.g.m)
+    }
+    if d.get(d.get(a, "AP"), "N").k == NULL {
+        g.invent(mut d, a, r)
+        return
+    }
+    let n = d.appearance(a)
+    if n.k != STREAM { return }
+    let bo = d.get(n, "BBox")
+    let b = d.rect_of(bo) ?? return
+    let mo = d.get(n, "Matrix")
+    let q = (d.matrix(mo) ?? Mat {}).box(b)
+    if q.empty() { return }
+    let sx = (r.x1 - r.x0) / (q.x1 - q.x0)
+    let sy = (r.y1 - r.y0) / (q.y1 - q.y0)
+    g.g.m = Mat { a: sx, d: sy, e: r.x0 - q.x0 * sx, f: r.y0 - q.y0 * sy }.then(g.g.m)
+    g.base = g.g.m
+    g.form(mut d, n, Obj {}, false)
+}
+
+/// A page of 100 by 100 points. `objects` starts at object 5; `res` is its resources.
+fn page_of(res: str, content: str, objects: str) -> Vec<u8> {
+    let file: Vec<u8> = []
+    file.push_bytes("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n")
+    file.push_bytes("3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Resources<<$res>>/Contents 4 0 R>>endobj\n")
+    file.push_bytes("4 0 obj<</Length ${content.len}>>stream\n$content\nendstream endobj\n${objects}trailer<</Root 1 0 R>>\n")
+    file
+}
+
+/// Draws a page that asks for too much, in a second: it has to give up in time, and to say so.
+fn gives_up(file: [u8]) -> bool needs { std.tasks.Tasks } {
+    let d = Doc.open(file)
+    let t = std.perf.now_ns()
+    let said = false
+    if d.draw(0, 100, t + 1000000000) is .Some(p) { said = p.partial }
+    said && std.perf.now_ns() - t < 5000000000
+}
+
+/// The first page, and whether it is partial.
+fn told(file: [u8]) -> (Vec<u32>, bool) needs { std.tasks.Tasks } {
+    let d = Doc.open(file)
+    let out: Vec<u32> = []
+    let partial = false
+    if d.draw(0, 100, std.perf.now_ns() + 10000000000) is .Some(p) {
+        for strip in p.px { for c in strip { out.push(c) } }
+        partial = p.partial
+    }
+    (out, partial)
+}
+
+test "a layer that depends on itself is drawn, and the page says so" {
+    let all = ""
+    let deep = "6 0 R"
+    for _i in 0..100 { all.push("5 0 R ") }
+    for _i in 0..12 { deep = "[/And $deep]" }
+    let more = "6 0 obj<</Type/OCG>>endobj\n7 0 obj<</Type/Catalog/Pages 2 0 R/OCProperties<</OCGs[6 0 R]/D<</OFF[6 0 R]>>>>>>endobj\n"
+    provide { std.tasks.PoolTasks } {
+        // the last one does not: its layer is hidden, under more operators than layers may have one inside another
+        for t in [("/VE[/Not 5 0 R]", true), ("/VE[/And $all]", true), ("/OCGs[$all]", true), ("/VE$deep", false)] {
+            let file = page_of("/Properties<</L 5 0 R>>", "/OC /L BDC 0 0 100 100 re f EMC", "5 0 obj<</Type/OCMD${t.0}>>endobj\n$more")
+            let text = (str.from_utf8(file) ?? "").replace("trailer<</Root 1 0 R>>", "trailer<</Root 7 0 R>>")
+            let (px, partial) = told(std.bytes.of_str(text))
+            assert partial == t.1 && (t.1 || px[5050] == 0xffffffff)
+        }
+    }
+}
+
+test "a function that many share is kept once, and many large ones have a limit" {
+    let names = ""
+    let uses = ""
+    let each = ""
+    let more = ""
+    for i in 0..400 {
+        names.push("/C$i[/Separation/A/DeviceRGB 5 0 R]")
+        each.push("/C$i[/Separation/A/DeviceRGB ${i + 5} 0 R]")
+        uses.push("/C$i cs 1 sc 0 0 100 100 re f ")
+        more.push("${i + 5} 0 obj<</FunctionType 0/Domain[0 1]/Range[0 1 0 1 0 1]/Size[1000000]/BitsPerSample 8/Decode[1 0 1 1 1 1]/Length 0>>stream\n\nendstream endobj\n")
+    }
+    provide { std.tasks.PoolTasks } {
+        let (px, partial) = told(page_of("/ColorSpace<<$names>>", uses, more))
+        assert px[5050] == 0xffffffff && !partial
+        assert gives_up(page_of("/ColorSpace<<$each>>", uses, more))
+    }
+}
+
+/// Draws that page at one pixel per point.
+fn drawn(res: str, content: str, objects: str) -> Vec<u32> needs { std.tasks.Tasks } { pixels(page_of(res, content, objects), 4000000) }
+
+fn pixels(file: [u8], batch: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let d = Doc.open(file)
+    d.batch = batch
+    let out: Vec<u32> = []
+    if d.draw(0, 100, std.perf.now_ns() + 10000000000) is .Some(p) {
+        assert p.w == 100 && p.h == 100 && !p.partial
+        for strip in p.px { for c in strip { out.push(c) } }
+    }
+    assert out.len() == 10000
+    out
+}
+
+test "a content that cannot be unpacked leaves the page partial, one without its last mark does not" {
+    // black everywhere: a whole block, the last or not; one that lacks a byte; and rubbish
+    let ink = "302030203130302031303020726520662020"
+    provide { std.tasks.PoolTasks } {
+        for t in [("/Fl", "7801011200edff$ink", true, false), ("/Fl", "7801001200edff$ink", true, false), ("/Fl", "7801011300ecff$ink", true, true), ("/Fl", "7801ffffff", false, true), ("/BrotliDecode", "1b", false, true)] {
+            let (px, partial) = told(page_of("/XObject<</F 5 0 R>>", "/F Do", "5 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Filter[/ASCIIHexDecode${t.0}]/Length ${t.1.len}>>stream
+${t.1}
+endstream endobj
+"))
+            assert px[5050] == (if t.2 { 0xff000000u32 } else { 0xffffffffu32 }) && partial == t.3
+        }
+    }
+}
+
+test "what one thing asks for many times has a limit, or is made once" {
+    let many = "[" 
+    let quads = ""
+    let nums = ""
+    let looks = ""
+    let fields = ""
+    let greys = ""
+    for i in 0..20100 {
+        many.push("5 0 R ")
+        for _k in 0..5 { nums.push("1 2 ") }
+        for _k in 0..5 { looks.push("0 g ") }
+        greys.push("/DeviceGray cs ")
+        if i < 2500 { quads.push("0 0 90 0 0 .01 90 .01 ") }
+        if i < 1000 { fields.push("<</Subtype/Widget/FT/Tx/V(A)/DA 5 0 R/Rect[0 0 9 9]>>") }
+    }
+    provide { std.tasks.PoolTasks } {
+        assert gives_up(page_of(">>/Annots[<</Subtype/Ink/InkList$many]/Rect[0 0 99 99]>>]/X<<", "", "5 0 obj[$nums]endobj
+"))
+        assert gives_up(page_of(">>/Annots[<</Subtype/Squiggly/QuadPoints[$quads]/Rect[0 0 99 99]>>]/X<<", "", ""))
+        assert gives_up(page_of(">>/Annots[$fields]/X<<", "", "5 0 obj($looks)endobj
+"))
+        // the space of this name is another one, with a function: the red after it is still red
+        let px = drawn("/ColorSpace<</DefaultGray[/Separation/A/DeviceRGB<</FunctionType 2/Domain[0 1]/C0[1 1 1]/C1[1 0 0]/N 1>>]>>", "$greys 1 sc 0 0 100 100 re f", "")
+        assert px[5050] == 0xff0000ff
+    }
+}
+
+test "long lists of layers, and resources that all lead to the same ones, do not take the page beyond its time" {
+    let list = ""
+    let keys = ""
+    let same = ""
+    let marks = ""
+    let auto = ""
+    for i in 0..100000 {
+        list.push("7 0 R ")
+        keys.push("/K$i 1")
+        if i < 20 { auto.push("<</Event/View/Category[/View]/OCGs 6 0 R>>") }
+        if i < 1000 { same.push("/G$i 6 0 R") }
+        if i < 5000 { marks.push("/OC /L BDC EMC ") }
+    }
+    let file = page_of("/Properties<</L 5 0 R>>", marks, "5 0 obj<</Type/OCG/Usage<</View<</ViewState/ON>>>>>>endobj\n6 0 obj[$list]endobj\n7 0 obj<</Type/OCG>>endobj\n8 0 obj<</Type/Catalog/Pages 2 0 R/OCProperties<</OCGs[5 0 R]/D<</OFF 6 0 R/AS[$auto]>>>>>>endobj\n")
+    let text = (str.from_utf8(file) ?? "").replace("trailer<</Root 1 0 R>>", "trailer<</Root 8 0 R>>")
+    provide { std.tasks.PoolTasks } { assert gives_up(std.bytes.of_str(text)) }
+    let forms = ""
+    let objects = "5 0 obj<<$same>>endobj\n6 0 obj<<$keys>>endobj\n"
+    for i in 7..907 {
+        forms.push("/X$i $i 0 R")
+        objects.push("$i 0 obj<</Subtype/Form/Resources<</ExtGState 5 0 R/Font 5 0 R>>/Length 0>>stream\n\nendstream endobj\n")
+    }
+    let t = std.perf.now_ns()
+    provide { std.sys.MemFs } {
+        let d = Doc.open(page_of("/XObject<<$forms>>", "", objects))
+        d.bring_fonts(0)
+    }
+    assert std.perf.now_ns() - t < 5000000000
+}
+
+test "a space over another that the page changes is the same in a gradient and after it" {
+    // the inks of the page are black whatever they are
+    let ps = "{pop pop pop pop 0 0 0}"
+    let more = "5 0 obj[/Separation/A/DeviceCMYK<</FunctionType 2/Domain[0 1]/C0[0 0 0 0]/C1[0 1 0 0]/N 1>>]endobj\n6 0 obj<</FunctionType 4/Domain[0 1 0 1 0 1 0 1]/Range[0 1 0 1 0 1]/Length ${ps.len}>>stream\n$ps\nendstream endobj\n"
+    let shade = "/Shading<</S<</ShadingType 2/ColorSpace 5 0 R/Coords[0 0 100 0]/Function<</FunctionType 2/Domain[0 1]/C0[1]/C1[1]/N 1>>>>>>"
+    provide { std.tasks.PoolTasks } {
+        let px = drawn("$shade/ColorSpace<</X 5 0 R/DefaultCMYK[/DeviceN[/C/M/Y/K]/DeviceRGB 6 0 R]>>", "q 0 0 50 100 re W n /S sh Q /X cs 1 sc 50 0 50 100 re f", more)
+        assert px[5020] == 0xff000000 && px[5080] == 0xff000000
+    }
+}
+
+test "many large profiles do not take the page beyond its time" {
+    // 31 points for each of the four inks, all black
+    let p: Vec<u8> = Vec.filled(16, 0)
+    p.push_bytes("CMYKLab ")
+    p.append_copy(Vec.filled(107, 0u8))
+    p.push_byte(1)
+    p.push_bytes("A2B1")
+    p.push_bytes([0u8, 0, 0, 144, 0, 0, 0, 0])
+    p.push_bytes("mft1")
+    p.push_bytes([0u8, 0, 0, 0, 4, 3, 31, 0])
+    p.append_copy(Vec.filled(36 + 4 * 256 + 923521 * 3 + 3 * 256, 0u8))
+    let names = ""
+    let uses = ""
+    let objects = ["", ""]
+    let first = ""
+    for i in 0..12 {
+        names.push("/C$i[/ICCBased ${i + 5} 0 R]")
+        uses.push("/C$i cs ")
+        p[p.len() - 1] = i.to_u8()
+        let packed = std.compress.gzip.compress(p)
+        let hex = "7801"
+        for b in packed[10..packed.len()] { for v in [b >> 4, b & 15] { hex.push(str.from_utf8([if v < 10 { 48 + v } else { 87 + v }]) ?? "") } }
+        if i == 0 { first = hex.clone() }
+        for (k, x) in [(0u64, first.clone()), (1, hex)] {
+            objects[k].push("${i + 5} 0 obj<</N 4/Filter[/AHx/Fl]/Length ${x.len}>>stream\n$x\nendstream endobj\n")
+        }
+    }
+    provide { std.tasks.PoolTasks } {
+        // copies of one are the same one; with another number at its end they are not
+        let (_px, partial) = told(page_of("/ColorSpace<<$names>>", uses, objects[0]))
+        assert !partial
+        assert gives_up(page_of("/ColorSpace<<$names>>", uses, objects[1]))
+    }
+}
+
+test "an annotation that does not turn with the page hangs upright from its corner" {
+    // of 20 by 10 at (40, 50): where its upper left corner falls on the turned page, and from there right and down
+    for t in [(0u32, 40u64, 40u64), (90, 60, 40), (180, 60, 60), (270, 40, 60)] {
+        let file = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]/Rotate ${t.0}/Annots[<</Type/Annot/Subtype/Stamp/F 20/Rect[40 50 60 60]/AP<</N 4 0 R>>>>]>>endobj\n4 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 20 10]/Length 14>>stream\n0 0 20 10 re f\nendstream endobj\ntrailer<</Root 1 0 R>>\n"
+        provide { std.tasks.PoolTasks } {
+            let px = pixels(file, 4000000)
+            for y in 0u64..100 { for x in 0u64..100 { assert (px[y * 100 + x] == 0xff000000) == (x >= t.1 && x < t.1 + 20 && y >= t.2 && y < t.2 + 10) } }
+        }
+    }
+}
+
+test "turned cells side by side show nothing between them" {
+    provide { std.tasks.PoolTasks } {
+        let cell = "0 0 1 rg 0 0 20 20 re f"
+        let px = drawn("/Pattern<</P 5 0 R>>", "/Pattern cs /P scn 10 10 80 80 re f", "5 0 obj<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 20 20]/XStep 20/YStep 20/Matrix[.8 .6 -.6 .8 3 4]/Resources<<>>/Length ${cell.len}>>stream\n$cell\nendstream endobj\n")
+        for y in 10u64..90 { for x in 10u64..90 { assert px[y * 100 + x] == 0xffff0000 } }
+        assert px[0] == 0xffffffff
+    }
+}
+
+test "a page turned by who reads it is one that says it is turned" {
+    provide { std.tasks.PoolTasks } {
+        let file = page_of("", "1 0 0 rg 0 0 50 20 re f", "")
+        let d = Doc.open(file)
+        d.turn = 1
+        let got = d.draw(0, 100, std.perf.now_ns() + 10000000000)
+        assert got is .Some(_)
+        // the bottom of the page is at the left
+        if got is .Some(p) { assert p.px[10 / BAND][10 % BAND * 100 + 10] == 0xff0000ff && p.px[10 / BAND][10 % BAND * 100 + 30] == 0xffffffff && p.px[90 / BAND][90 % BAND * 100 + 10] == 0xffffffff }
+    }
+}
+
+test "crowded lines side by side let nothing through" {
+    let lines = "q .8 .6 -.6 .8 50 50 cm 1 0 0 1 0 -79 cm 2 w "
+    for i in 0..80 { lines.push("-100 ${i * 2} m 100 ${i * 2} l S ") }
+    provide { std.tasks.PoolTasks } { for c in drawn("", lines, "") { assert c == 0xff000000 } }
+}
+
+test "a soft mask on a crowded page" {
+    // its shapes are painted apart from those of the band, on the same finer grid
+    let lines = ""
+    for i in 0..200 { lines.push("0 ${i / 2}.${i % 2 * 5} 100 .5 re f ") }
+    provide { std.tasks.PoolTasks } {
+        let px = drawn("/ExtGState<</G<</SMask<</Type/Mask/S/Alpha/G 5 0 R>>>>>>", "$lines /G gs $lines", "5 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency>>/Length ${lines.len}>>stream\n$lines\nendstream endobj\n")
+        for c in px { assert c == 0xff000000 }
+    }
+}
+
+test "many faint layers add up to what they are, on crowded rows and on the others alike" {
+    // the first rows have so many sides that they are painted on the finer grid. The page is tall, and each thread paints bands of both kinds
+    let lines = ""
+    for i in 0..40 { lines.push("0 ${90 + i / 4}.${i % 4 * 25} 100 .25 re f ") }
+    // 255 * 0.99 ^ 40, and black and white by turns with what is there: rounding each time to a byte gives 159 and 176
+    for t in [("0 g 0 0 100 100 re f ", 40u64, 170.6f64), ("0 g 0 0 100 100 re f 1 g 0 0 100 100 re f ", 50u64, 174.6f64)] {
+        let faint = ""
+        for _i in 0..t.1 { faint.push(t.0) }
+        provide { std.tasks.PoolTasks } {
+            let d = Doc.open(page_of("/ExtGState<</G<</ca .01>>>>", "1 g $lines /G gs $faint", ""))
+            let p = d.draw(0, 1600, 0) ?? return assert false
+            for strip in p.px { for c in strip { assert std.f64.abs((c & 255).to_f64() - t.2) < 0.7 } }
+        }
+    }
+}
+
+test "pictures and shapes seen through a soft mask add up alike in all the rows" {
+    // a white veil of 3/255, thirty times over grey: 217 * (252/255) ^ 30 and the rest white. In bytes it stays in 217
+    let veil = "/Subtype/Image/Width 1/Height 1/ColorSpace/DeviceGray/BitsPerComponent 8/Filter/ASCIIHexDecode"
+    let objects = "5 0 obj<<$veil/SMask 6 0 R/Length 3>>stream\nff>\nendstream endobj\n6 0 obj<<$veil/Length 3>>stream\n03>\nendstream endobj\n7 0 obj<</Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency>>/Resources<</ExtGState<</V<</ca .01176>>>>>>/Length 27>>stream\n/V gs 0 0 100 100 re f     \nendstream endobj\n"
+    // at the top, something with an opacity of its own
+    let start = ".85 g 0 0 100 100 re f /F gs 70 90 5 5 re f 70 90 5 5 re f 70 90 5 5 re f 70 90 5 5 re f /O gs 1 g "
+    for t in ["q 100 0 0 100 0 0 cm /I Do Q ", "/M gs 0 0 100 100 re f "] {
+        let over = ""
+        for _i in 0..30 { over.push(t) }
+        provide { std.tasks.PoolTasks } {
+            let d = Doc.open(page_of("/ExtGState<</F<</ca .5>>/O<</ca 1>>/M<</SMask<</S/Alpha/G 7 0 R>>>>>>/XObject<</I 5 0 R>>", "$start$over", objects))
+            let p = d.draw(0, 200, 0) ?? return assert false
+            for strip in p.px { for y in 0..strip.len() / 200 { assert strip[y * 200 + 20] & 255 == 228 } }
+        }
+    }
+}
+
+test "a picture that cannot be read leaves an element without a picture" {
+    let bad = "5 0 obj<</Subtype/Image/Width 9/Height 9/ColorSpace/DeviceGray/BitsPerComponent 8/Filter/DCTDecode/Length 1>>stream\n0\nendstream endobj\n"
+    provide { std.tasks.PoolTasks } {
+        let d = Doc.open(page_of("/XObject<</I 5 0 R>>", "q 50 0 0 50 0 0 cm /I Do Q", bad))
+        let p = d.draw(0, 100, 0) ?? return assert false
+        assert p.partial
+    }
+}
+
+test "a band painted a few rows at a time leaves nothing too small for the next ones" {
+    // under a round clip, many wide layers in the first rows, and only one in the others
+    let faint = ""
+    for _i in 0..8 { faint.push("0 60 100 40 re f ") }
+    provide { std.tasks.PoolTasks } {
+        let d = Doc.open(page_of("/ExtGState<</G<</ca .1>>>>", "0 50 m 0 120 100 120 100 50 c 100 -20 0 -20 0 50 c W n /G gs $faint 0 0 100 60 re f", ""))
+        let p = d.draw(0, 5000, 0) ?? return assert false
+        let at: u64 = 0
+        for strip in p.px {
+            // 255 * 0.9 ^ 8, and 255 * 0.9
+            let c = strip[2500] & 255
+            assert c == (if at < 2000 { 110 } else { 230 }) || at == 1984
+            at += strip.len() / 5000
+        }
+    }
+}
+
+test "a mask made for a few rows is not used for a whole band" {
+    // at this size each thread has several bands one after another: some with no clip, some with a slanted one and many layers, painted a few
+    // rows at a time, and some with another clip and only one layer
+    let c = "/G gs "
+    for i in 0..70 {
+        let y = 99.0 - i.to_f64() * 1.37
+        c.push("q 0 $y m 50 ${y + 0.7} l 100 $y l 100 ${y - 0.5} l 0 ${y - 0.5} l h W n ")
+        for _j in 0..12 { c.push("0 ${y - 0.1} 100 .6 re f ") }
+        c.push("0 ${y - 0.5} 100 .3 re f Q ")
+    }
+    provide { std.tasks.PoolTasks } {
+        let d = Doc.open(page_of("/ExtGState<</G<</ca .1>>>>", c, ""))
+        let p = d.draw(0, 8000, 0) ?? return assert false
+        assert p.w == 8000 && !p.partial
+    }
+}
+
+test "dashes far below a pixel are a fainter line, the same all along" {
+    provide { std.tasks.PoolTasks } {
+        // the second one, dash and gap by turns, is half and half
+        for t in [("1e-6 3e-6", 0xffbfbfbfu32), ("1e-6", 0xff7f7f7fu32)] {
+            let px = drawn("", "[${t.0}] 0 d 40 w 0 50 m 100 50 l S", "")
+            for y in 30u64..70 { for x in 0u64..100 { assert px[y * 100 + x] == t.1 } }
+        }
+    }
+}
+
+test "a cell at an absurd place ends" {
+    provide { std.tasks.PoolTasks } {
+        let cell = "0 0 1 rg 0 0 20 20 re f"
+        let px = drawn("/Pattern<</P 5 0 R>>", "/Pattern cs /P scn 0 0 100 100 re f", "5 0 obj<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 20 20]/XStep 30/YStep 30/Matrix[1 0 0 1 0 1e300]/Resources<<>>/Length ${cell.len}>>stream\n$cell\nendstream endobj\n")
+        assert px[0] == 0xffffffff
+    }
+}
+
+test "a cell wider than its step reaches all the cells it falls on" {
+    provide { std.tasks.PoolTasks } {
+        // each cell only paints six steps away from its own corner
+        let cell = "1 0 0 rg 12 0 2 2 re f"
+        let px = drawn("/Pattern<</P 5 0 R>>", "/Pattern cs /P scn 0 0 100 100 re f", "5 0 obj<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 14 2]/XStep 2/YStep 2/Resources<<>>/Length ${cell.len}>>stream\n$cell\nendstream endobj\n")
+        for c in px { assert c == 0xff0000ff }
+    }
+}
+
+test "a shading whose function takes other inputs paints nothing" {
+    provide { std.tasks.PoolTasks } {
+        for domain in ["0 1", "0 1 0 1"] {
+            let sh = "5 0 obj<</ShadingType 2/ColorSpace/DeviceGray/Coords[0 0 100 0]/Extend[true true]/Function 6 0 R>>endobj\n"
+            let code = "{ pop 0 }"
+            let (px, partial) = told(page_of("/Shading<</S 5 0 R>>", "/S sh", "${sh}6 0 obj<</FunctionType 4/Domain[$domain]/Range[0 1]/Length ${code.len}>>stream\n$code\nendstream endobj\n"))
+            assert partial == (domain != "0 1")
+            assert px[5050] == (if domain == "0 1" { 0xff000000 } else { 0xffffffff })
+        }
+    }
+}
+
+test "a gradient shows its narrow stripes, whatever kind of function has them" {
+    let flat = "/FunctionType 2/Domain[0 1]/N 1"
+    let white = "<<$flat/C0[1]/C1[1]>>"
+    let sewn = "<</FunctionType 3/Domain[0 1]/Bounds[.3 .303]/Encode[0 1 0 1 0 1]/Functions[$white<<$flat/C0[0]/C1[0]>>$white]>>"
+    let sums = "{.3015 sub abs .0015 lt {0} {1} ifelse}"
+    let samples = ""
+    for i in 0..1000 { samples.push(if i >= 300 && i < 303 { "00" } else { "ff" }) }
+    let more = "5 0 obj<</FunctionType 4/Domain[0 1]/Range[0 1]/Length ${sums.len}>>stream\n$sums\nendstream endobj\n6 0 obj<</FunctionType 0/Domain[0 1]/Range[0 1]/Size[1000]/BitsPerSample 8/Filter/ASCIIHexDecode/Length 2000>>stream\n$samples\nendstream endobj\n"
+    provide { std.tasks.PoolTasks } {
+        for f in [sewn, "5 0 R", "6 0 R"] {
+            let d = Doc.open(page_of("/Shading<</S<</ShadingType 2/ColorSpace/DeviceGray/Coords[0 0 100 0]/Function $f>>>>", "/S sh", more))
+            let got = d.draw(0, 1000, std.perf.now_ns() + 10000000000)
+            assert got is .Some(_)
+            if got is .Some(p) {
+                let dark: u64 = 0
+                for x in 0..1000 { if p.px[0][x] & 255 < 128 { dark += 1 } }
+                assert dark >= 2 && dark <= 4
+            }
+        }
+    }
+}
+
+test "letters of a font that is nowhere leave the page partial" {
+    let file = page_of("/Font<</F 5 0 R>>", "BT /F 20 Tf 10 50 Td <65e5> Tj ET", "5 0 obj<</Type/Font/Subtype/Type0/BaseFont/X/Encoding/UniJIS-UCS2-H/DescendantFonts[<</Type/Font/Subtype/CIDFontType0/BaseFont/X>>]>>endobj\n")
+    provide { std.tasks.PoolTasks } {
+        let d = Doc.open(file)
+        let got = d.draw(0, 100, std.perf.now_ns() + 10000000000)
+        assert got is .Some(p) && p.partial
+    }
+}
+
+test "a type 3 font may name its codes by a known encoding, and a letter it lacks leaves the page partial" {
+    let glyph = "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f"
+    for t in [("A", 0u32, false), ("B", 255u32, true), ("\\040", 255u32, false)] {
+        let file = page_of("/Font<</F 5 0 R>>", "BT /F 60 Tf 20 20 Td (${t.0}) Tj ET", "5 0 obj<</Type/Font/Subtype/Type3/FontBBox[0 0 1000 1000]/FontMatrix[.001 0 0 .001 0 0]/FirstChar 32/LastChar 66/Widths[${spaced(35)}]/Encoding<</BaseEncoding/WinAnsiEncoding/Differences[]>>/CharProcs<</A 6 0 R>>>>endobj\n6 0 obj<</Length ${glyph.len}>>stream\n$glyph\nendstream endobj\n")
+        provide { std.tasks.PoolTasks } {
+            let d = Doc.open(file)
+            let got = d.draw(0, 100, std.perf.now_ns() + 10000000000)
+            assert got is .Some(_)
+            if got is .Some(p) {
+                assert p.partial == t.2
+                assert p.px[50 / BAND][50 % BAND * 100 + 50] & 255 == t.1
+            }
+        }
+    }
+}
+
+test "a letter that writes with its own font does not stop the page" {
+    let glyph = "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f BT /F 1 Tf (A) Tj [(A) 5 (A)] TJ ET"
+    let file = page_of("/Font<</F 5 0 R>>", "BT /F 60 Tf 20 20 Td (A) Tj ET", "5 0 obj<</Type/Font/Subtype/Type3/FontBBox[0 0 1000 1000]/FontMatrix[.001 0 0 .001 0 0]/FirstChar 65/LastChar 65/Widths[1000]/Encoding<</Differences[65/A]>>/Resources<</Font<</F 5 0 R>>>>/CharProcs<</A 6 0 R>>>>endobj\n6 0 obj<</Length ${glyph.len}>>stream\n$glyph\nendstream endobj\n")
+    provide { std.tasks.PoolTasks } {
+        let d = Doc.open(file)
+        let got = d.draw(0, 100, std.perf.now_ns() + 10000000000)
+        assert got is .Some(p) && p.px[50 / BAND][50 % BAND * 100 + 50] & 255 == 0
+    }
+}
+
+/// `n` widths of 1000.
+fn spaced(n: u64) -> str {
+    let s = ""
+    for _i in 0..n { s.push("1000 ") }
+    s
+}
+
+test "without widths, letters go on by those of their font, ours or the system's" {
+    let file = page_of("/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Arial>>>>", "BT /F 40 Tf 10 30 Td (HH) Tj ET", "")
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for system in [false, true] {
+            let d = Doc.open(file.clone())
+            if system { d.bring_fonts(0) }
+            let got = d.draw(0, 100, std.perf.now_ns() + 10000000000)
+            assert got is .Some(_)
+            if got is .Some(p) {
+                let ink = false
+                for x in 50..70 { ink = ink || p.px[60 / BAND][60 % BAND * 100 + x] & 255 < 128 }
+                assert ink
+            }
+        }
+    }
+}
+
+test "a font of the file that lacks a letter shows its own mark for that; without one, the page is partial" {
+    let marked = "000100000004000000000000676c7966000000000000004c0000002068656164000000000000006c000000366c6f636100000000000000a2000000086d61787000000000000000aa0000002000010000000003e803e800020000010101000003e8fe0c0000000003e80000000001000000000000000000005f0f3cf5000003e8000000000000000000000000000000000000000003e803e80000000800020001000000000000000000200001000000010003000100000000000100000000000000000000000000000000"
+    let empty = "000100000004000000000000676c7966000000000000004c00000004686561640000000000000050000000366c6f63610000000000000086000000086d617870000000000000008e00000020000000000001000000000000000000005f0f3cf5000003e8000000000000000000000000000000000000000003e803e80000000800020001000000000000000000000001000000010003000100000000000100000000000000000000000000000000"
+    for t in [(marked, false), (empty, true)] {
+        let file = page_of("/Font<</F<</Type/Font/Subtype/TrueType/BaseFont/X/Encoding/WinAnsiEncoding/FirstChar 65/LastChar 65/Widths[1000]/FontDescriptor<</Type/FontDescriptor/Flags 32/FontFile2 5 0 R>>>>>>", "BT /F 80 Tf 10 10 Td (A) Tj ET", "5 0 obj<</Filter/ASCIIHexDecode/Length ${t.0.len}>>stream\n${t.0}\nendstream endobj\n")
+        provide { std.tasks.PoolTasks } {
+            let d = Doc.open(file)
+            let got = d.draw(0, 100, std.perf.now_ns() + 10000000000)
+            assert got is .Some(_)
+            if got is .Some(p) {
+                assert p.partial == t.1
+                assert (p.px[60 / BAND][60 % BAND * 100 + 50] & 255 == 0) == !t.1
+            }
+        }
+    }
+}
+
+test "glyph numbers of a font that is nowhere are those of the usual ones" {
+    // with a width of nothing it is not made narrow: 36 is the A. A table of characters that gives each number itself says nothing, one with a few letters does
+    let same = "1 begincodespacerange <0000> <ffff> endcodespacerange 1 beginbfrange <0000> <ffff> <0000> endbfrange"
+    let real = "1 begincodespacerange <0000> <ffff> endcodespacerange 1 beginbfrange <0024> <0025> <0041> endbfrange"
+    provide { std.tasks.PoolTasks } {
+        for t in [("", true, "1000"), ("", true, "1"), ("/ToUnicode/Identity-H", true, "1000"), ("/ToUnicode 5 0 R", true, "1000"), ("/ToUnicode 6 0 R", false, "1000")] {
+            let file = page_of("/Font<</F<</Type/Font/Subtype/Type0/BaseFont/X/Encoding/Identity-H${t.0}/DescendantFonts[<</Type/Font/Subtype/CIDFontType2/BaseFont/X/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/DW ${t.2}>>]>>>>", "BT /F 80 Tf 10 10 Td <0024> Tj ET", "5 0 obj<</Length ${same.len}>>stream\n$same\nendstream endobj\n6 0 obj<</Length ${real.len}>>stream\n$real\nendstream endobj\n")
+            let (px, partial) = told(file)
+            let ink: u64 = 0
+            for c in px { if c == 0xff000000 { ink += 1 } }
+            // and it says that it is a guess
+            assert ink > 300 && ink < 5000 && partial == t.1
+        }
+    }
+}
+
+test "a page painted in batches is the same page" {
+    // a clip that is not a rectangle, transparency and blending, across the batches
+    let page = "q 5 5 m 95 10 l 50 95 l h W n 1 0 0 rg 0 0 60 60 re f /G gs 0 1 0 rg 30 20 60 60 re f 0 0 1 rg 20 30 50 9 re f Q 0 1 1 rg 0 40 100 20 re f 1 1 0 RG 3 w 0 0 m 100 90 l S"
+    let file = page_of("/ExtGState<</G<</ca .5/CA .7/BM/Multiply>>>>", page, "")
+    provide { std.tasks.PoolTasks } {
+        let all = pixels(file, 4000000)
+        for n in 1u64..5 { assert pixels(file, n) == all }
+    }
+}
+
+test "many clips do not make the page be painted at each operator" {
+    let clips = ""
+    for _i in 0..60 { clips.push("0 0 m 100 0 l 50 100 l h W n ") }
+    let fills = ""
+    for i in 0..9 { fills.push("${i * 10} 0 9 90 re f ") }
+    let file = page_of("", "$clips$fills", "")
+    provide { std.tasks.PoolTasks } {
+        assert pixels(file, 4) == pixels(file, 4000000)
+        // 180 sides that stay, and a batch at each 4 elements or 32 sides more
+        let d = Doc.open(file)
+        d.batch = 4
+        let p = d.page(0) ?? return
+        let g = Gen.new(100, 100, 0)
+        base_spaces(mut g.s.spaces)
+        g.run(mut d, std.bytes.of_str(clips), p.res)
+        assert g.s.edges.len() == 180 && g.extra > 180 - 32
+        g.run(mut d, std.bytes.of_str(fills), p.res)
+        assert g.s.edges.len() == 180 && g.extra == 180 && g.s.ops.len() == 1
+        // and after painting, which may take long, the clock is looked at
+        g.deadline = 1
+        g.run(mut d, b"0 0 9 9 re f 0 0 9 9 re f 0 0 9 9 re f 0 0 9 9 re f", p.res)
+        assert g.stop
+    }
+}
+
+test "dash patterns without end do not fill the memory" {
+    let g = Gen.new(9, 9, 0)
+    let d = Doc.open(page_of("", "", ""))
+    provide { std.tasks.PoolTasks } {
+        g.run(mut d, b"[1 2] 0 d", Obj {})
+        assert g.dashes.len() == 2 && !g.stop
+        g.dashes = Vec.filled(MAX_DASHES + 1, 1.0)
+        g.run(mut d, b"[1 2] 0 d", Obj {})
+        assert g.dashes.len() == MAX_DASHES + 1 && g.stop && g.partial
+    }
+}
+
+test "a form of blanks drawn many times ends with the time of the page" {
+    let blanks = ""
+    for _i in 0..200000 { blanks.push("                                                  ") }
+    let page = ""
+    for _i in 0..2000 { page.push("/X Do ") }
+    let file = page_of("/XObject<</X 5 0 R>>", page, "5 0 obj<</Subtype/Form/BBox[0 0 9 9]/Length ${blanks.len}>>stream\n$blanks\nendstream endobj\n")
+    provide { std.tasks.PoolTasks } { assert gives_up(file) }
+}
+
+test "a picture shrunk to the page keeps its mean" {
+    provide { std.tasks.PoolTasks } {
+        // 400 by 400 grey pixels, black and white by columns, in hexadecimal
+        let row: Vec<u8> = []
+        for _x in 0..200 { row.push_bytes("00ff") }
+        let hex: Vec<u8> = []
+        for _y in 0..400 { hex.push_bytes(row) }
+        let text = str.from_utf8(hex) ?? ""
+        let px = drawn("/XObject<</I 5 0 R>>", "100 0 0 100 0 0 cm /I Do", "5 0 obj<</Type/XObject/Subtype/Image/Width 400/Height 400/BitsPerComponent 8/ColorSpace/DeviceGray/Filter/ASCIIHexDecode/Length ${text.len}>>stream\n$text\nendstream endobj\n")
+        for c in px { assert (c & 255) >= 126 && (c & 255) <= 129 }
+    }
+}
+
+test "a picture squeezed to nothing does not stop the page" {
+    provide { std.tasks.PoolTasks } {
+        // a pixel away is more samples away than an integer can count
+        for m in ["1e-20 0 0 50 10.5 20", "50 0 0 1e-20 10 20.5"] {
+            let px = drawn("/XObject<</I 5 0 R>>", "$m cm /I Do", "5 0 obj<</Type/XObject/Subtype/Image/Width 2/Height 2/BitsPerComponent 8/ColorSpace/DeviceGray/Filter/ASCIIHexDecode/Length 8>>stream\n00000000\nendstream endobj\n")
+            assert px[0] == 0xffffffff
+        }
+    }
+}
+
+test "a grey picture that shrinks is the same as one in colour, also partly out of the page" {
+    let grey = ""
+    let colour = ""
+    for i in 0u64..3600 {
+        let k = i * 7 % 256
+        let two = HEX[k / 16..k / 16 + 1]
+        two.push(HEX[k % 16..k % 16 + 1])
+        grey.push(two)
+        colour.push("$two$two$two")
+    }
+    let kind = "/Type/XObject/Subtype/Image/Width 60/Height 60/BitsPerComponent 8/Filter/ASCIIHexDecode"
+    let more = "5 0 obj<<$kind/ColorSpace/DeviceGray/Length ${grey.len}>>stream\n$grey\nendstream endobj\n6 0 obj<<$kind/ColorSpace/DeviceRGB/Length ${colour.len}>>stream\n$colour\nendstream endobj\n"
+    provide { std.tasks.PoolTasks } {
+        for m in ["50 0 0 50 20 20", "37 0 0 41 -12.5 -9.3", "37 0 0 41 80.2 77", "-40 0 0 40 60 10", "0 30 -30 0 60 80", "0 30 30 0 60 30", "0 -30 30 0 10 90", "0 -30 -30 0 90 90", "30 0 0 30 200 10"] {
+            let a = drawn("/XObject<</I 5 0 R>>", "0 1 0 rg 0 0 100 100 re f $m cm /I Do", more)
+            let b = drawn("/XObject<</I 6 0 R>>", "0 1 0 rg 0 0 100 100 re f $m cm /I Do", more)
+            // the sums of one channel and of four go in another order
+            for i in 0..10000 { for k in 0u32..4 {
+                let u = (a[i] >> (k * 8)) & 255
+                let v = (b[i] >> (k * 8)) & 255
+                assert u <= v + 1 && v <= u + 1
+            } }
+        }
+    }
+}
+
+const HEX: str = "0123456789abcdef"
+
+test "a picture drawn again is as if it were another one" {
+    // the same samples, each time under another number: what each drawing would give without the one before
+    let grey = "/Type/XObject/Subtype/Image/Width 4/Height 2/BitsPerComponent 8/Filter/ASCIIHexDecode"
+    let data = "/Length 16>>stream\n004080c0ff102030\nendstream endobj\n"
+    let mask = "/Type/XObject/Subtype/Image/Width 8/Height 2/ImageMask true/Filter/ASCIIHexDecode/Length 4>>stream\na55a\nendstream endobj\n"
+    // F is a form where the name of the colour space means another one: black where the page has white
+    let form = "20 0 0 20 70 10 cm /I Do"
+    let more = ""
+    for i in 0u64..2 {
+        let k = i * 10
+        more.push("${5 + k} 0 obj<<$grey/ColorSpace/C$data")
+        more.push("${6 + k} 0 obj<<$mask")
+        more.push("${7 + k} 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Resources<</ColorSpace<</C[/Indexed/DeviceGray 255 9 0 R]>>/XObject<</I ${5 + k} 0 R>>>>/Length ${form.len}>>stream\n$form\nendstream endobj\n")
+    }
+    let table = ""
+    for _i in 0..256 { table.push("33") }
+    more.push("9 0 obj<</Filter/ASCIIHexDecode/Length 512>>stream\n$table\nendstream endobj\n")
+    let res = "/ColorSpace<</C/DeviceGray>>/XObject<</I 5 0 R/J 15 0 R/M 6 0 R/N 16 0 R/F 7 0 R/G 17 0 R>>"
+    provide { std.tasks.PoolTasks } {
+        // where it is drawn first, and then: elsewhere, larger, upside down, turned, smaller than its samples, in a form
+        for q in ["30 0 0 30 40 10", "40 0 0 57 3.5 40", "20 0 0 -20 60 80", "0 20 -20 0 90 50", "3 0 0 1 50 90"] {
+            assert drawn(res, "q 20 0 0 20 5 5 cm /I Do Q $q cm /I Do", more) == drawn(res, "q 20 0 0 20 5 5 cm /J Do Q $q cm /I Do", more)
+            // a stencil takes the colour of each time
+            assert drawn(res, "1 0 0 rg q 20 0 0 20 5 5 cm /M Do Q 0 0 1 rg $q cm /M Do", more) == drawn(res, "1 0 0 rg q 20 0 0 20 5 5 cm /N Do Q 0 0 1 rg $q cm /M Do", more)
+        }
+        let two = drawn(res, "q 20 0 0 20 5 5 cm /I Do Q /F Do", more)
+        assert two == drawn(res, "q 20 0 0 20 5 5 cm /J Do Q /F Do", more)
+        assert two[80 * 100 + 80] == 0xff333333 && two[80 * 100 + 6] != 0xff333333
+        // read small first, all its samples are needed later
+        let hex = ""
+        for c in sample_jpeg(32, 32, [(1, 1)], 0) { hex.push(HEX[(c >> 4).to_u64()..(c >> 4).to_u64() + 1])
+            hex.push(HEX[(c & 15).to_u64()..(c & 15).to_u64() + 1]) }
+        let photo = "<</Type/XObject/Subtype/Image/Width 32/Height 32/BitsPerComponent 8/ColorSpace/DeviceGray/Filter[/ASCIIHexDecode/DCTDecode]/Length ${hex.len + 1}>>stream\n$hex>\nendstream endobj\n"
+        let both = "5 0 obj${photo}6 0 obj$photo"
+        for n in [8u64, 16, 17, 32, 40] {
+            let first = "q $n 0 0 $n 60 60 cm /I Do Q 55 0 0 55 2 2 cm"
+            assert drawn("/XObject<</I 5 0 R/J 6 0 R>>", "$first /I Do", both) == drawn("/XObject<</I 5 0 R/J 6 0 R>>", "$first /J Do", both)
+        }
+        // it is read once, and what the paints take has an end
+        let d = Doc.open(page_of(res, "", more))
+        let p = d.page(0) ?? return
+        let g = Gen.new(100, 100, 0)
+        base_spaces(mut g.s.spaces)
+        g.run(mut d, "q 20 0 0 20 5 5 cm /I Do Q q 30 0 0 30 40 40 cm /I Do Q 50 0 0 50 1 1 cm /J Do", p.res)
+        assert g.s.images.len() == 2 && g.s.paints.len() == 3 && !g.partial
+        g.s.held = MAX_HELD + 1
+        g.run(mut d, "50 0 0 50 1 1 cm /I Do", p.res)
+        assert g.partial && g.stop
+    }
+}
+
+test "a letter our fonts lack is a letter and its mark" {
+    provide { std.tasks.PoolTasks } {
+        let (a, b) = marks("A")
+        assert a == 0 && b == 0
+        let (c, e) = marks("B")
+        assert c == 0 && e > 20
+        let (f, g) = marks("C")
+        assert f > 10 && g == 0
+    }
+}
+
+/// Dark pixels over the capitals and under the base line.
+fn marks(text: str) -> (u64, u64) needs { std.tasks.Tasks } {
+    let font = "5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding<</Differences[65/A/Aogonek/Zdotaccent]>>>>endobj\n"
+    let px = drawn("/Font<</F 5 0 R>>", "BT /F 60 Tf 20 30 Td ($text) Tj ET", font)
+    let above: u64 = 0
+    let below: u64 = 0
+    // capitals reach from the base line, row 70, up to row 27
+    for y in 0u64..100 { for x in 0u64..100 { if px[y * 100 + x] & 255 < 128 { if y < 25 { above += 1 } else if y >= 71 { below += 1 } } } }
+    (above, below)
+}
+
+test "strips narrower than a pixel, side by side, leave no paper between them" {
+    let c = "0 g "
+    for i in 0..400 { c.push("${i.to_f64() / 4.0} 0 .25 50 re f ") }
+    provide { std.tasks.PoolTasks } {
+        let px = drawn("", c, "")
+        for x in 0..100 {
+            assert px[70 * 100 + x] == 0xff000000
+            assert px[20 * 100 + x] == 0xffffffff
+        }
+    }
+}
+
+test "a page that is not whole pixels is cut, not stretched" {
+    provide { std.tasks.PoolTasks } {
+        let c = "0 g 0 0 100 30.2 re f"
+        let d = Doc.open(std.bytes.of_str("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 60.4]/Contents 4 0 R>>endobj\n4 0 obj<</Length ${c.len}>>stream\n$c\nendstream endobj\ntrailer<</Root 1 0 R>>\n"))
+        let got = d.draw(0, 100, std.perf.now_ns() + 10000000000)
+        assert got is .Some(_)
+        if got is .Some(p) {
+            assert p.h == 60
+            assert p.px[0][29 * 100] == 0xffffffff
+            assert p.px[0][30 * 100] & 255 == 51
+        }
+    }
+}
+
+test "a sample with all its bits is a colour like the others" {
+    provide { std.tasks.PoolTasks } {
+        let px = drawn("/XObject<</I 5 0 R>>", "100 0 0 100 0 0 cm /I Do", "5 0 obj<</Type/XObject/Subtype/Image/Width 1/Height 1/BitsPerComponent 16/ColorSpace/DeviceCMYK/Filter/ASCIIHexDecode/Length 16>>stream\nffffffffffffffff\nendstream endobj\n")
+        for c in px { assert c & 255 < 60 && c >> 24 == 255 }
+    }
+}
+
+test "a group that takes the place of others blends with what is below them, and only where it paints" {
+    // over blue, red that a group with green in "Screen" replaces in part
+    let inner = "/S gs 0 1 0 rg 0 0 50 100 re f"
+    let outer = "1 0 0 rg 0 0 100 50 re f /X Do"
+    let more = "5 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency/K true>>/Resources<</XObject<</X 6 0 R>>>>/Length ${outer.len}>>stream\n$outer\nendstream endobj\n6 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency>>/Resources<</ExtGState<</S<</BM/Screen>>>>>>/Length ${inner.len}>>stream\n$inner\nendstream endobj\n"
+    provide { std.tasks.PoolTasks } {
+        let px = drawn("/XObject<</X 5 0 R>>", "0 0 1 rg 0 0 100 100 re f /X Do", more)
+        assert px[2020] == 0xffffff00 && px[7020] == 0xffffff00
+        assert px[2070] == 0xffff0000 && px[7070] == 0xff0000ff
+    }
+}
+
+test "a pile of translucent layers has their colour finer than a byte" {
+    provide { std.tasks.PoolTasks } {
+        // 104.4 of 255: over white 113.8, and with 104 it would be 113.4
+        let px = drawn("/ExtGState<</G<</ca .5/CA .5>>>>", "/G gs .409412 g .409412 G 100 w 0 0 100 100 re f 0 50 m 100 50 l S 0 0 100 100 re f 0 50 m 100 50 l S", "")
+        assert px[5050] == 0xff727272
+    }
+}
+
+/// A group of 64 by 64 with stripes of half a unit, or whole, drawn so many times that its next copies come from a picture.
+priv fn dear_group(whole: bool) -> str {
+    let s = if whole { "0 g 0 0 64 64 re " } else { "0 g " }
+    for x in 0..64 { s.push("$x 0 .5 64 re ") }
+    dear(move s)
+}
+
+/// The same with this content, that ends in the middle of a path.
+fn dear(move content: str) -> str {
+    let s = content
+    // many sides that cover next to nothing
+    for _i in 0..17000 { s.push("0 0 1 .001 re ") }
+    s.push("f")
+    "5 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 64 64]/Group<</S/Transparency/I true>>/Resources<</ExtGState<</H<</ca .5>>/N<</ca 1>>>>>>/Length ${s.len}>>stream\n$s\nendstream endobj\n"
+}
+
+test "copies of a group that takes long are blended point by point, and their edges fade only once" {
+    let first = "q .1 0 0 .1 0 0 cm /F Do /F Do /F Do Q"
+    provide { std.tasks.PoolTasks } {
+        // side by side the two of them leave nothing white, and one over the other half of it
+        for (shift, blend, want) in [("0.5", "Normal", 0u32), ("0.5", "Multiply", 0), ("0", "Multiply", 128)] {
+            let px = drawn("/ExtGState<</G<</BM/$blend>>>>/XObject<</F 5 0 R>>", "$first 1 0 0 1 10 20 cm /F Do 1 0 0 1 $shift 0 cm /G gs /F Do", dear_group(false))
+            let got = px[5040] & 255
+            assert got + 2 >= want && got <= want + 2
+        }
+        let px = drawn("/XObject<</F 5 0 R>>", "$first 1 0 0 1 10.125 20 cm /F Do", dear_group(true))
+        assert px[5011] & 255 == 0 && px[5010] & 255 >= 29 && px[5010] & 255 <= 35
+    }
+}
+
+test "a copy inside a knockout group sees all of each pixel of its picture" {
+    let w = "0 0 .5 .5 re f /F Do"
+    let more = "${dear_group(false)}6 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 64 64]/Group<</S/Transparency/K true>>/Resources<</XObject<</F 5 0 R>>>>/Length ${w.len}>>stream\n$w\nendstream endobj\n"
+    provide { std.tasks.PoolTasks } {
+        let px = drawn("/XObject<</F 5 0 R/W 6 0 R>>", "q .1 0 0 .1 0 0 cm /F Do /F Do /F Do Q 1 0 0 1 10.25 20 cm /W Do", more)
+        for x in 20u64..60 { assert px[5000 + x] & 255 >= 118 && px[5000 + x] & 255 <= 138 }
+    }
+}
+
+test "the picture of a group keeps what is under a crowd of specks" {
+    let s = "/H gs 0 1 0 rg 0 0 64 64 re f /N gs 1 0 0 rg "
+    for y in 0..200 { for x in 0..200 { s.push("${x.to_f64() * 0.32} ${y.to_f64() * 0.32} .256 .256 re f ") } }
+    s.push("0 0 1 rg 0 0 8 64 re ")
+    provide { std.tasks.PoolTasks } {
+        let px = drawn("/XObject<</F 5 0 R>>", "q .1 0 0 .1 0 0 cm /F Do /F Do /F Do Q .3 0 0 .3 40 40 cm /F Do", dear(move s))
+        // red in 0.64 of it, and half of the green and the paper in the rest
+        for (i, want) in [(0u32, 209u32), (8, 92), (16, 46)] {
+            let sum: u32 = 0
+            for y in 45u64..55 { for x in 46u64..56 { sum += (px[y * 100 + x] >> i) & 255 } }
+            assert sum / 100 >= want - 8 && sum / 100 <= want + 8
+        }
+    }
+}
+
+test "a large copy is drawn again and not taken from a picture, if that is less work" {
+    provide { std.tasks.PoolTasks } {
+        // a line of a tenth of a pixel, that a picture would spread to the next one
+        let px = drawn("/XObject<</F 5 0 R>>", "q .1 0 0 .1 0 0 cm /F Do /F Do /F Do Q 10 0 0 10 0 0 cm /F Do", dear("0 g 2.002 0 .01 64 re "))
+        assert px[5019] == 0xffffffff && px[5021] == 0xffffffff && px[5020] & 255 >= 227 && px[5020] & 255 <= 231
+    }
+}
+
+test "tiles through a stencil, and a soft mask on both" {
+    // the mask lets the left half through, the stencil its upper half; few cells and many go different ways
+    let half = "0 0 50 100 re f"
+    for step in [50u64, 2] {
+        let cell = "1 0 0 rg 0 0 $step $step re f"
+        let more = "5 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency>>/Length ${half.len}>>stream\n$half\nendstream endobj\n6 0 obj<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 $step $step]/XStep $step/YStep $step/Resources<<>>/Length ${cell.len}>>stream\n$cell\nendstream endobj\n7 0 obj<</Type/XObject/Subtype/Image/ImageMask true/Width 1/Height 2/BitsPerComponent 1/Filter/ASCIIHexDecode/Length 4>>stream\n0080\nendstream endobj\n"
+        provide { std.tasks.PoolTasks } {
+            let px = drawn("/ExtGState<</G<</SMask<</S/Alpha/G 5 0 R>>>>>>/Pattern<</P 6 0 R>>/XObject<</I 7 0 R>>", "/G gs /Pattern cs /P scn 100 0 0 100 0 0 cm /I Do", more)
+            assert px[2020] == 0xff0000ff && px[2070] == 0xffffffff && px[7020] == 0xffffffff
+        }
+    }
+}
+
+test "a page and a font written as streams are there, and a picture has the rows that the page says" {
+    provide { std.tasks.PoolTasks } {
+        let text = str.from_utf8(page_of("/Font<</F 5 0 R>>", "BT /F 99 Tf 0 10 Td (M) Tj ET", "5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Length 0>>stream\n\nendstream endobj\n")) ?? ""
+        let same = drawn("/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>", "BT /F 99 Tf 0 10 Td (M) Tj ET", "")
+        assert same.contains(0xff000000)
+        assert pixels(std.bytes.of_str(text.replace("/Contents 4 0 R>>", "/Contents 4 0 R/Length 0>>stream\n\nendstream ")), 1000000000) == same
+        let jpg = sample_jpeg(32, 32, [(1, 1)], 0)
+        let two: Vec<Vec<u32>> = []
+        for _i in 0..2 {
+            let hex = ""
+            for c in jpg { for v in [c >> 4, c & 15] { hex.push(HEX[v.to_u64()..v.to_u64() + 1]) } }
+            two.push(drawn("/XObject<</I 5 0 R>>", "90 0 0 90 5 5 cm /I Do", "5 0 obj<</Type/XObject/Subtype/Image/Width 32/Height 32/BitsPerComponent 8/ColorSpace/DeviceGray/Filter[/ASCIIHexDecode/DCTDecode]/Length ${hex.len + 1}>>stream\n$hex>\nendstream endobj\n"))
+            // the header says 65535 now
+            let at: u64 = 0
+            while jpg[at] != 255 || jpg[at + 1] != 0xc0 { at += 1 }
+            jpg[at + 5] = 255
+            jpg[at + 6] = 255
+        }
+        assert two[0] == two[1]
+    }
+}
+
+test "a page that asks for what is not there says that it is partial" {
+    let mark = "<</ShadingType 9/ColorSpace/DeviceRGB>>"
+    provide { std.tasks.PoolTasks } {
+        for t in [("/X Do", true), ("/S sh", true), ("/T sh", true), ("/Pattern cs /P scn 0 0 9 9 re f", true), ("BT (a) Tj ET", true),
+            // a font of ours stands in, and what would not be seen is not missed
+            ("BT /F 9 Tf (a) Tj ET", false),
+            ("BT /F 9 Tf 3 Tr (a) Tj ET", false), ("BT /F 9 Tf () Tj ET", false), ("/OC /L BDC /X Do /T sh BT /F 9 Tf (a) Tj ET EMC", false), ("0 0 0 0 0 0 cm /T sh", false), ("0 0 9 9 re f", false)] {
+            let file = page_of("/Shading<</T $mark>>/Properties<</L 5 0 R>>", t.0, "5 0 obj<</Type/OCG>>endobj\n6 0 obj<</Type/Catalog/Pages 2 0 R/OCProperties<</OCGs[5 0 R]/D<</OFF[5 0 R]>>>>>>endobj\n")
+            let (_px, partial) = told(std.bytes.of_str((str.from_utf8(file) ?? "").replace("trailer<</Root 1 0 R>>", "trailer<</Root 6 0 R>>")))
+            assert partial == t.1
+        }
+    }
+}

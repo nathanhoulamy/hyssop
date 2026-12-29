@@ -1,0 +1,70 @@
+/// Places to come back to: marks, and the list of jumps of Vim. They are kept in points of the pages, so they hold after a
+/// zoom and in another reading order.
+namespace reader
+
+const MOST_JUMPS: u64 = 100
+/// Points between two places that count as one.
+const SAME_PLACE: f64 = 12.0
+/// The mark of the place before the last jump, as in `''`.
+const LAST_JUMP: u32 = '\''
+
+@derive(Copy, Eq)
+struct Point { page: u64, x: f32, y: f32 }
+
+/// What is at the top of the window, and the cursor if it was shown.
+@derive(Copy, Eq)
+struct Place { page: u64, y: f64, cursor: Option<Point> = .None }
+
+fn Place.is_near(a: Place, b: Place) -> bool {
+    if a.cursor is .Some(p) { if b.cursor is .Some(q) { return p.page == q.page && std.f64.abs((p.y - q.y).to_f64()) < SAME_PLACE } }
+    a.page == b.page && std.f64.abs(a.y - b.y) < SAME_PLACE
+}
+
+/// `at` is where `Ctrl-o` and `Ctrl-i` are in the list, and its length when they have not been used since the last jump.
+struct Jumps { all: Vec<Place> = [], at: u64 = 0 }
+
+/// Keeps the place that a jump leaves. Each place is there once.
+fn Jumps.remember(mut j: Jumps, place: Place) {
+    let kept: Vec<Place> = [p for p in j.all if !p.is_near(place)]
+    kept.push(place)
+    if kept.len() > MOST_JUMPS { let _ = kept.try_remove(0) }
+    j.all = move kept
+    j.at = j.all.len()
+}
+
+/// The place that many jumps before. The first time it keeps `here`, so that `forward` can return to it.
+fn Jumps.back(mut j: Jumps, here: Place, times: u64) -> Option<Place> {
+    let at = j.at
+    if at == j.all.len() {
+        j.remember(here)
+        at = j.all.len() - 1
+    }
+    if at < times { return .None }
+    j.at = at - times
+    .Some(j.all[j.at])
+}
+
+fn Jumps.forward(mut j: Jumps, times: u64) -> Option<Place> {
+    if j.at + times >= j.all.len() { return .None }
+    j.at += times
+    .Some(j.all[j.at])
+}
+
+/// Whether there is a place to go back to from here, or to go forward to.
+fn Jumps.leads_back(j: Jumps, here: Place) -> bool { if j.at < j.all.len() { j.at > 0 } else { j.all.any { (p: Place) -> bool => !p.is_near(here) } } }
+fn Jumps.leads_forward(j: Jumps) -> bool { j.at + 1 < j.all.len() }
+
+test "places: back and forward go through the jumps" {
+    let j = Jumps {}
+    for page in [1u64, 5, 9] { j.remember(Place { page, y: 0.0 }) }
+    let here = Place { page: 20, y: 0.0 }
+    assert j.leads_back(here) && !j.leads_forward() && !(Jumps {}).leads_back(here)
+    assert j.back(here, 1) == .Some(Place { page: 9, y: 0.0 })
+    assert j.leads_forward()
+    assert j.back(here, 2) == .Some(Place { page: 1, y: 0.0 })
+    assert j.back(here, 1) is .None && !j.leads_back(here)
+    assert j.forward(3) == .Some(here)
+    assert j.forward(1) is .None && !j.leads_forward()
+    j.remember(Place { page: 5, y: 3.0 })
+    assert [p.page for p in j.all] == [1, 9, 20, 5]
+}

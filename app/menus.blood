@@ -1,0 +1,434 @@
+/// The menus: what is in them, what each item does, whether that can be done now, and which key it has. An item does what its key
+/// does, by the same command. Building and showing them is in `menus.m`, which knows only what comes from here.
+namespace reader
+
+shareable extern service Menus {
+    fn build(lines: [u8]) = "shell_build_menus";
+    fn show(states: [u8]) = "shell_show_menus";
+    fn label(keys: [u8]) = "shell_label_menus";
+    fn chosen(before: u64) -> u64 = "shell_take_choice";
+    fn reveal(path: [u8]) = "shell_reveal_file";
+}
+
+enum MenuChoice {
+    Does { command: Command }
+    /// Highlights the selection in one of `INKS`, or gives the colour to the highlight that is here.
+    Paint { ink: u64 }
+    Save
+    Wear { appearance: Appearance }
+    PutTabs { side: Side }
+    /// Shows the document in the Finder.
+    Reveal
+    /// Opens the settings, where the command line tool is installed.
+    ShowSettings
+    /// What a text field does by itself. Without one it is `action`, by the key with Cmd, or nothing.
+    Text { selector: str, action: Option<Action> }
+    /// The system does it, and knows whether it can.
+    System { selector: str }
+}
+
+struct MenuItem {
+    choice: MenuChoice
+    /// With a `|` it has two names, of which the second is for when it is on. Otherwise that is a check mark.
+    title: str
+    /// The key with Cmd. Capitals, `{` and `}` are with Shift. Without one the item shows the key of its action.
+    key: str = ""
+    /// What is typed with the key of the action, which is `K`, as in the help.
+    typed: str = "K"
+    /// The menu in this one that it is in, if any.
+    under: str = ""
+    menu: str = ""
+    /// A line is before it.
+    apart: bool = false
+}
+
+priv fn item(title: str, choice: MenuChoice, key: str) -> MenuItem { MenuItem { title: title.clone(), choice: choice.clone(), key: key.clone() } }
+priv fn does(title: str, action: Action, key: str) -> MenuItem { item(title, MenuChoice.Does { command: Command { action } }, key) }
+priv fn of_text(title: str, selector: str, action: Option<Action>, key: str) -> MenuItem { item(title, MenuChoice.Text { selector: selector.clone(), action }, key) }
+priv fn of_system(title: str, selector: str, key: str) -> MenuItem { item(title, MenuChoice.System { selector: selector.clone() }, key) }
+priv fn ink_named(title: str, ink: u64) -> MenuItem { MenuItem { typed: if ink == 0 { "K" } else { "${ink + 1}K" }, under: "Highlight", ..item(title, MenuChoice.Paint { ink }, "") } }
+priv fn worn(title: str, appearance: Appearance) -> MenuItem { MenuItem { under: "Appearance", ..item(title, MenuChoice.Wear { appearance }, "") } }
+priv fn at_side(title: str, side: Side) -> MenuItem { MenuItem { under: "Tab Bar Position", ..item(title, MenuChoice.PutTabs { side }, "") } }
+
+/// All menus but that of the application, with a line between the groups of each. What the system adds comes after them.
+priv fn all_menus() -> Vec<(str, Vec<Vec<MenuItem>>)> {
+    [
+        ("File", [
+            [does("New Tab", Action.Tabs { what: .New }, "t"), does("Open…", Action.Tabs { what: .OpenFile }, "o"), of_system("Open Recent", "openRecent:", "")]
+            [does("Close Tab", Action.Tabs { what: .Close }, "w"), of_system("Close Window", "performClose:", "W"), does("Reopen Closed Tab", Action.Tabs { what: .Reopen }, "T")]
+            [item("Save", .Save, "s"), does("Save a Copy…", Action.Tabs { what: .SaveCopy }, "S")]
+            [does("Print…", Action.Tabs { what: .Print }, "p")]
+            [item("Show in Finder", .Reveal, "")]
+        ])
+        ("Edit", [
+            [of_text("Undo", "undo:", .Some(.Undo), "z"), of_text("Redo", "redo:", .Some(.Redo), "Z")]
+            [of_text("Cut", "cut:", .None, "x"), of_text("Copy", "copy:", .Some(Action.Operate { operator: .Copy }), "c"), of_text("Paste", "paste:", .None, "v"), of_text("Select All", "selectAll:", .None, "a")]
+            [ink_named("Yellow", 0), ink_named("Green", 1), ink_named("Blue", 2), ink_named("Purple", 3), ink_named("Pink", 4), does("Add Note", .AddNote, ""), does("Edit Note", .EditNote, ""), does("Delete", .DeleteNote, "")]
+            [does("Find…", Action.OpenPrompt { kind: .SearchForward }, "f"), does("Find Next", Action.NextMatch { same_way: true }, "g"), does("Find Previous", Action.NextMatch { same_way: false }, "G")]
+        ])
+        ("View", [
+            [does("Zoom In", .ZoomIn, "+"), does("Zoom Out", .ZoomOut, "-")]
+            [
+                does("Original Colors", .SwitchColours, ""), worn("System", .System), worn("Light", .Light), worn("Dark", .Dark)
+                at_side("Top", .Top), at_side("Bottom", .Bottom), at_side("Left", .Left), at_side("Right", .Right)
+            ]
+            [does("Present|End Presentation", .Present, "")]
+            [of_system("Enter Full Screen", "toggleFullScreen:", "")]
+        ])
+        ("Go", [
+            [does("Next Page", .PageDown, ""), does("Previous Page", .PageUp, ""), does("First Page", .FirstPage, ""), does("Last Page", .LastPage, "")]
+            [MenuItem { typed: "K12", ..does("Go to Page…", Action.OpenPrompt { kind: .Command }, "") }]
+            [does("Back", .JumpBack, ""), does("Forward", .JumpForward, "")]
+            [does("Table of Contents", Action.Choose { listing: .Chapters }, ""), does("All Highlights and Notes", Action.Choose { listing: .Notes }, "")]
+        ])
+        ("Window", [
+            [of_system("Minimize", "performMiniaturize:", ""), of_system("Zoom", "performZoom:", "")]
+            [does("Next Tab", Action.Tabs { what: .Next }, "}"), does("Previous Tab", Action.Tabs { what: .Previous }, "{")]
+        ])
+        ("Help", [[does("Keyboard Shortcuts", .ShowKeys, "/"), item("Command-Line Tool…", .ShowSettings, "")]])
+    ]
+}
+
+/// The items one after the other. Their places here are their numbers in `menus.m`, from 1.
+fn menu_items() -> Vec<MenuItem> {
+    let out: Vec<MenuItem> = []
+    for (menu, groups) in all_menus() { for g in 0..groups.len() { for k in 0..groups[g].len() { out.push(MenuItem { menu: menu.clone(), apart: g > 0 && k == 0, ..groups[g][k].clone() }) } } }
+    out
+}
+
+/// What `menus.m` builds it of.
+priv fn MenuItem.line(i: MenuItem) -> str {
+    let selector = if i.choice is .Text { selector, .. } | .System { selector } { selector.clone() } else { "" }
+    std.text.join([i.menu.clone(), i.under.clone(), i.title.clone(), i.key.clone(), selector, if i.apart { "1" } else { "" }], "\t")
+}
+
+/// The action whose key an item has.
+fn MenuChoice.action(c: MenuChoice) -> Option<Action> {
+    match c {
+        .Does { command } => .Some(command.action)
+        .Paint { .. } => .Some(Action.Operate { operator: YELLOW })
+        .Text { action, .. } => action
+        _ => .None
+    }
+}
+
+/// The key that an item shows beside its name, as people read it, or nothing.
+priv fn MenuItem.key_shown(i: MenuItem, bindings: Vec<Binding>) -> str {
+    let action = i.choice.action() ?? return ""
+    let keys = keys_for(action, bindings)
+    if i.key.len() > 0 || keys.len() == 0 { "" } else { shown_keys(i.typed.replace("K", keys[0])) }
+}
+
+/// Where a choice counts.
+@derive(Copy, Eq)
+enum MenuPlace {
+    /// Also while something is typed, or the settings have the keys.
+    Anywhere
+    /// In a document, also among slides.
+    Slides
+    Pages
+}
+
+priv fn MenuChoice.place(c: MenuChoice) -> MenuPlace {
+    match c {
+        .Paint { .. } => .Pages
+        .Does { command } => match command.action {
+            .Tabs { .. } | .ShowKeys => .Anywhere
+            .PageDown | .PageUp | .FirstPage | .LastPage | .Present => .Slides
+            .OpenPrompt { kind } => if kind is .Command { .Slides } else { .Pages }
+            _ => .Pages
+        }
+        _ => .Anywhere
+    }
+}
+
+/// What has been handed over, so that it is only done again when something is different.
+struct MenuBar {
+    items: Vec<MenuItem> = menu_items()
+    states: Vec<u8> = []
+    /// Whether the items show the keys of now, and whether those are the ones among slides.
+    labelled: bool = false
+    of_slides: bool = false
+}
+
+/// A line of the prompt or a note has the keys.
+priv fn App.is_typing(a: App) -> bool { a.prompt.open is .Some(_) || a.tabs[a.at].session.notebook.draft is .Some(_) }
+
+/// Whether the window can take a choice as it is now. If there is nothing to do, it says so.
+fn App.takes(a: App, choice: MenuChoice) -> bool {
+    let place = choice.place()
+    // the way out is always open
+    if place == .Anywhere || a.presents() && choice.action() == .Some(.Present) { return true }
+    // a note is written on the page, which can be made larger for it
+    let is_free = !a.is_typing() || a.prompt.open is .None && (choice.action() == .Some(.ZoomIn) || choice.action() == .Some(.ZoomOut))
+    a.tabs[a.at].session.view.pages.len() > 0 && is_free && (place == .Slides || !a.presents())
+}
+
+/// The highlight or note that is here, and its colour.
+@derive(Copy)
+struct NoteHere { there: bool = false, color: Option<Rgb> = .None }
+
+priv fn Session.colour_here(s: Session) -> NoteHere {
+    let c = s.note_here() ?? return NoteHere {}
+    let found = s.notebook.find(c) ?? return NoteHere {}
+    NoteHere { there: true, color: found.color }
+}
+
+/// Whether there is something for a choice to do.
+priv fn App.offers(a: App, choice: MenuChoice, here: NoteHere) -> bool {
+    if !a.takes(choice) { return false }
+    let tab = a.tabs[a.at]
+    let notes = tab.session.notebook
+    let writes = notes.refusal is .None && !notes.saving
+    match choice {
+        .Does { command } => match command.action {
+            .Tabs { what } => match what {
+                .Reopen => a.closed.len() > 0
+                .Next | .Previous => a.tabs.len() > 1
+                .SaveCopy => !tab.is_empty()
+                .Print => tab.session.view.pages.len() > 0
+                .New | .Close | .OpenFile => true
+            }
+            .Undo => writes && notes.before.len() > 0
+            .Redo => writes && notes.undone.len() > 0
+            .Operate { .. } => tab.session.selection is .Some(_)
+            .AddNote => writes
+            .EditNote | .DeleteNote => writes && here.there
+            .NextMatch { .. } => tab.session.finder.phrase.len() > 0
+            .JumpBack => tab.session.jumps.leads_back(tab.session.here())
+            .JumpForward => tab.session.jumps.leads_forward()
+            _ => true
+        }
+        .Paint { .. } => writes && (here.there || tab.session.selection is .Some(_))
+        .Save => !notes.saving && (notes.unsaved() || notes.draft is .Some(_))
+        .Reveal => !tab.is_empty()
+        // neither is seen among slides
+        .Wear { .. } | .PutTabs { .. } => !a.presents()
+        .Text { action, .. } => a.is_typing() || action is .Some(what) && a.offers(MenuChoice.Does { command: Command { action: what } }, here)
+        .ShowSettings | .System { .. } => true
+    }
+}
+
+/// Whether what a choice switches is on.
+priv fn App.has_on(a: App, choice: MenuChoice, here: NoteHere) -> bool {
+    match choice {
+        .Does { command } => if command.action is .Present { a.presents() } else { command.action is .SwitchColours && a.tabs[a.at].session.original_colours }
+        // what is selected gets the colour first, and has none yet
+        .Paint { ink } => a.tabs[a.at].session.selection is .None && here.color is .Some(c) && c.is_like(INKS[ink])
+        .Wear { appearance } => a.preferences.appearance == appearance
+        .PutTabs { side } => a.preferences.tabs == side
+        _ => false
+    }
+}
+
+/// The bits of a state, as in `menus.m`.
+const MENU_CAN: u8 = 1
+const MENU_ON: u8 = 2
+const MENU_ANYWHERE: u8 = 4
+
+priv fn App.menu_states(a: App) -> Vec<u8> {
+    let here = a.tabs[a.at].session.colour_here()
+    [(if a.offers(i.choice, here) { MENU_CAN } else { 0 }) | (if a.has_on(i.choice, here) { MENU_ON } else { 0 }) | (if i.choice.place() == .Anywhere { MENU_ANYWHERE } else { 0 }) for i in a.menu_bar.items]
+}
+
+priv fn App.menu_keys(a: App) -> Vec<str> {
+    [if a.presents() { i.key_shown(a.talk.keys.bindings) } else { i.key_shown(a.keymap.bindings) } for i in a.menu_bar.items]
+}
+
+fn App.build_menus(a: App) needs { Menus } { Menus.build(std.bytes.of_str(std.text.join([i.line() for i in a.menu_bar.items], "\n"))) }
+
+/// Hands over how the menus are now, before one can be opened: the loop stands still while it is.
+fn App.show_menus(mut a: App) needs { Menus } {
+    let states = a.menu_states()
+    if states != a.menu_bar.states {
+        Menus.show(states.view_of())
+        a.menu_bar.states = move states
+    }
+    if a.menu_bar.labelled && a.menu_bar.of_slides == a.presents() { return }
+    Menus.label(std.bytes.of_str(std.text.join(a.menu_keys(), "\n")))
+    a.menu_bar.labelled = true
+    a.menu_bar.of_slides = a.presents()
+}
+
+/// Does what was chosen in the menus before this time, in nanoseconds of the clock of the events. A letter that was typed right
+/// after Cmd-F is for the field that this opens.
+fn App.obey_menus(mut a: App, before: u64) needs { Menus, Defaults } {
+    loop {
+        let number = Menus.chosen(before)
+        if number == 0 || number > a.menu_bar.items.len() { return }
+        a.choose_in_menu(a.menu_bar.items[number - 1].choice.clone())
+    }
+}
+
+priv fn App.choose_in_menu(mut a: App, choice: MenuChoice) needs { Menus, Defaults } {
+    if !a.takes(choice) { return }
+    a.changed = true
+    a.keymap.forget()
+    a.tabs[a.at].session.guide.hints = .None
+    match choice {
+        .Does { command } => a.perform(command)
+        .Paint { ink } => a.tabs[a.at].use_tool(Tool.Ink { ink })
+        .Save => a.obey(.Save)
+        .Wear { appearance } => Defaults.write(b"theme", std.bytes.of_str(appearance.stored()))
+        .PutTabs { side } => Defaults.write(b"tabs", std.bytes.of_str(side.stored()))
+        .Reveal => if !a.tabs[a.at].is_empty() { Menus.reveal(std.bytes.of_str(a.tabs[a.at].path)) }
+        .ShowSettings => Defaults.open()
+        // these come as keys, or go to the system
+        .Text { .. } | .System { .. } => {}
+    }
+}
+
+/// The names of the items that can be chosen, or of those that are on.
+priv fn App.named_with(a: App, bit: u8) -> Vec<str> {
+    let states = a.menu_states()
+    [a.menu_bar.items[i].title.clone() for i in 0..states.len() if states[i] & bit != 0]
+}
+priv fn App.lacks(a: App, names: [str]) -> bool { !a.named_with(MENU_CAN).any { (n: str) -> bool => is_among(n, names) } }
+priv fn App.can(a: App, names: [str]) -> bool {
+    let all = a.named_with(MENU_CAN)
+    for name in names { if !all.contains(name) { return false } }
+    true
+}
+/// Chooses an item by its name.
+priv fn App.choose_named(mut a: App, name: str) needs { Menus, Defaults } {
+    for i in menu_items() { if i.title == name { a.choose_in_menu(i.choice) } }
+}
+priv fn App.key_named(a: App, name: str) -> str {
+    let keys = a.menu_keys()
+    for i in 0..keys.len() { if a.menu_bar.items[i].title == name { return keys[i].clone() } }
+    "no such item"
+}
+
+test "menus: each item is there once and does something, and no two have one key" {
+    let (names, keys): (Vec<str>, Vec<str>) = ([], [])
+    for i in menu_items() {
+        assert i.title.len() > 0 && !names.contains(i.title) && !i.line().contains("\n") && i.line().split("\t").len() == 6
+        names.push(i.title.clone())
+        if i.key.len() > 0 {
+            assert !keys.contains(i.key)
+            keys.push(i.key.clone())
+        }
+        // what a key does as well is said by one of the two
+        if i.choice is .Does { command } { assert i.key.len() > 0 || i.key_shown(default_bindings()).len() > 0 }
+    }
+}
+
+test "menus: an item with Cmd has the key that the help tells for its action, and the others that of the keymap" {
+    for i in menu_items() {
+        let action = i.choice.action() ?? continue
+        // the brackets of the tabs are only here
+        if i.key.len() == 0 || i.key == "{" || i.key == "}" { continue }
+        let told: Vec<str> = []
+        for g in help_of(default_bindings()) { for r in g.rows {
+            if !r.ways.any({ (w: HelpWay) -> bool => w.action == action.name() }) { continue }
+            for w in r.ways { for k in w.keys { told.push(shown_keys(k)) } }
+        } }
+        let shift = if i.key != i.key.lower() { "\u{21e7}" } else { "" }
+        if !told.contains("$shift\u{2318}${i.key.upper()}") { assert "${i.title}: ${std.text.join(told, " ")}" == "" }
+    }
+    let a = with_tabs(["/a.pdf"])
+    let usual = [
+        ("Yellow", "s"), ("Pink", "5s"), ("Add Note", "a"), ("Edit Note", "c"), ("Delete", "d"), ("Original Colors", "F8"), ("Present|End Presentation", "gp"), ("Next Page", "Ctrl-f"), ("Previous Page", "Ctrl-b")
+        ("First Page", "gg"), ("Last Page", "G"), ("Go to Page…", ":12"), ("Back", "Ctrl-o"), ("Forward", "Tab"), ("Table of Contents", "gO"), ("All Highlights and Notes", "gh"), ("Undo", ""), ("New Tab", ""), ("Show in Finder", "")
+    ]
+    for (name, key) in usual { assert "$name: ${a.key_named(name)}" == "$name: $key" }
+    // the reader's own, and none where there is none
+    a.keymap.bindings = bindings_with("map <C-n> page-down\nunmap <C-f>\nunmap <PageDown>\nunmap gh\nunmap s\nmap gs highlight").0
+    assert a.key_named("Next Page") == "Ctrl-n" && a.key_named("All Highlights and Notes") == "" && a.key_named("Green") == "2gs"
+    a.present()
+    assert a.key_named("Next Page") != "Ctrl-n" && a.key_named("Present|End Presentation") == "gp" && a.key_named("Green") == ""
+}
+
+test "menus: what can be chosen is what there is to do" {
+    let a = with_tabs([""])
+    let of_document = ["Save", "Save a Copy…", "Print…", "Show in Finder", "Undo", "Redo", "Copy", "Yellow", "Add Note", "Edit Note", "Delete", "Find…", "Find Next", "Zoom In", "Original Colors", "Present|End Presentation", "Next Page", "Go to Page…", "Back", "Forward", "Table of Contents", "Next Tab", "Reopen Closed Tab"]
+    assert a.lacks(of_document) && a.can(["New Tab", "Open…", "Close Tab", "Dark", "Left", "Keyboard Shortcuts", "Command-Line Tool…"])
+    a = with_tabs(["/a.pdf", "/b.pdf"])
+    a.tabs[0].session = noting()
+    assert a.can(["Save a Copy…", "Print…", "Show in Finder", "Add Note", "Find…", "Zoom In", "Next Page", "Go to Page…", "Next Tab"]) && a.lacks(["Save", "Undo", "Redo", "Copy", "Cut", "Paste", "Select All", "Yellow", "Edit Note", "Delete", "Find Next", "Back", "Forward", "Reopen Closed Tab"])
+    // selected, then highlighted
+    a.types("wve")
+    assert a.can(["Copy", "Yellow", "Pink"]) && a.lacks(["Edit Note", "Delete"])
+    a.types("3sb")
+    assert a.can(["Save", "Undo", "Yellow", "Edit Note", "Delete"]) && a.lacks(["Copy", "Redo"]) && a.named_with(MENU_ON).contains("Blue") && !a.named_with(MENU_ON).contains("Yellow")
+    a.types("u")
+    assert a.can(["Redo"]) && a.lacks(["Save", "Undo", "Delete"])
+    // one that cannot be changed
+    a.tabs[0].session.notebook.refusal = .Some(.Encrypted)
+    a.types("ve")
+    assert a.can(["Copy", "Show in Finder"]) && a.lacks(["Yellow", "Add Note", "Undo", "Redo"])
+    // while something is typed, the text has the keys
+    a.types("/")
+    assert a.can(["Undo", "Redo", "Cut", "Copy", "Paste", "Select All", "New Tab", "Print…"]) && a.lacks(["Yellow", "Find…", "Zoom In", "Next Page", "Add Note", "Present|End Presentation"])
+    a.prompt.open = .None
+    a.tabs[0].session.notebook.refusal = .None
+    a.types("a")
+    assert a.can(["Save", "Undo", "Paste", "Zoom In"]) && a.lacks(["Add Note", "Delete", "Next Page"])
+}
+
+test "menus: among slides there are the ways to turn them, and the way out" {
+    let a = with_tabs(["/a.pdf", "/b.pdf"])
+    provide { Menus, Defaults } {
+        a.choose_named("Present|End Presentation")
+        assert a.presents() && a.named_with(MENU_ON).contains("Present|End Presentation")
+        assert a.can(["Next Page", "Last Page", "Go to Page…", "Next Tab", "Present|End Presentation"]) && a.lacks(["Find…", "Zoom In", "Original Colors", "Add Note", "Dark", "Left", "Back", "Table of Contents"])
+        a.choose_named("Last Page")
+        a.choose_named("Zoom In")
+        a.choose_named("Find…")
+        assert a.presents() && a.tabs[0].session.view.page == 1 && a.prompt.open is .None
+        // the way out is open while the page is typed too
+        a.choose_named("Go to Page…")
+        assert a.prompt.open is .Some(.Command) && a.can(["Present|End Presentation"]) && a.lacks(["Next Page"])
+        a.choose_named("Present|End Presentation")
+        assert !a.presents()
+    }
+}
+
+test "menus: a choice does what its key does, and nothing where it is grey" {
+    provide { Menus, Defaults } {
+        for (name, keys) in [("Next Page", "\u{6}"), ("Last Page", "G"), ("Yellow", "s"), ("Green", "2s"), ("Add Note", "a"), ("Find…", "/"), ("Go to Page…", ":"), ("Zoom In", "+"), ("Original Colors", ""), ("Keyboard Shortcuts", "g?")] {
+            let (by_menu, by_keys) = (with_tabs(["/a.pdf"]), with_tabs(["/a.pdf"]))
+            by_menu.tabs[0].session = noting()
+            by_keys.tabs[0].session = noting()
+            for start in ["wse", "ve"] {
+                by_menu.types(start)
+                by_keys.types(start)
+            }
+            // half a key is forgotten
+            by_menu.types("g")
+            by_menu.choose_named(name)
+            if name == "Original Colors" { by_keys.key(.F { n: 8 }, ui.Mods {}) } else { by_keys.types(keys) }
+            let x = by_menu.tabs[0].session
+            let y = by_keys.tabs[0].session
+            assert by_menu.prompt.open == by_keys.prompt.open && x.view.page == y.view.page && x.view.scale == y.view.scale && x.original_colours == y.original_colours
+            assert "$name ${x.notebook.on_page(0).len()} ${x.notebook.before.len()}" == "$name ${y.notebook.on_page(0).len()} ${y.notebook.before.len()}" && (x.notebook.draft is .Some(_)) == (y.notebook.draft is .Some(_))
+        }
+        // the toolkit sends these as keys, for its fields
+        let b = with_tabs(["/a.pdf"])
+        b.tabs[0].session = noting()
+        b.types("wse")
+        for (shift, left) in [(false, 0u64), (true, 1)] {
+            b.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift })
+            assert b.tabs[0].session.notebook.on_page(0).len() == left
+        }
+        // and so does it with all of that menu
+        b.key(.Char { ch: 'f' }, ui.Mods { cmd: true })
+        assert b.prompt.open is .Some(.SearchForward)
+        b.prompt.open = .None
+        b.present()
+        b.key(.Char { ch: 'f' }, ui.Mods { cmd: true })
+        assert b.prompt.open is .None && b.presents()
+        // a choice that was made before a field took the keys
+        let a = with_tabs(["/a.pdf"])
+        a.types("/")
+        a.choose_named("Last Page")
+        assert a.tabs[0].session.view.page == 0 && a.prompt.open is .Some(.SearchForward)
+    }
+}
+
+test "menus: what the settings are given is what they read" {
+    let sides: [Side; 4] = [.Top, .Bottom, .Left, .Right]
+    let worn: [Appearance; 3] = [.System, .Light, .Dark]
+    for side in sides { assert preferred([("tabs", side.stored())]).tabs == side && menu_items().any({ (i: MenuItem) -> bool => i.choice is .PutTabs { side: of } && of == side }) }
+    for appearance in worn { assert preferred([("theme", appearance.stored())]).appearance == appearance && menu_items().any({ (i: MenuItem) -> bool => i.choice is .Wear { appearance: of } && of == appearance }) }
+}

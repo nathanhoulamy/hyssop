@@ -1,0 +1,267 @@
+/// What can be done with the application and how, in the words and the order for somebody who is new: every action with its
+/// description, the commands of `:`, the keys with Cmd, and the mouse. The keys are those of the reader.
+namespace reader
+
+/// How something is done. Keys are written as in the reader's own file, with `<D-x>` for Cmd, and `<...>` around what is no key.
+priv enum Way {
+    /// By the keys of an action.
+    Does { action: Action }
+    /// By typing them with something else: `K` stands for the key, as in `12K` or `KK`.
+    With { action: Action, typed: str }
+    /// By keys that stay as they are.
+    Always { keys: Vec<str> }
+}
+
+/// Something to do. Words with `|` between them are for the first way, the second one, and so on: `Zoom in|out`.
+priv struct Entry { words: str, ways: Vec<Way> }
+
+priv fn entry(words: str, actions: Vec<Action>) -> Entry { Entry { words: words.clone(), ways: [Way.Does { action } for action in actions] } }
+priv fn motions(words: str, all: Vec<Motion>) -> Entry { entry(words, [Action.Move { motion } for motion in all]) }
+priv fn part_of_text(words: str, object: TextObject) -> Entry { entry(words, [inside(object), around(object)]) }
+priv fn typed(words: str, action: Action, all: Vec<str>) -> Entry { Entry { words: words.clone(), ways: [Way.With { action, typed: one.clone() } for one in all] } }
+priv fn always(words: str, keys: Vec<str>) -> Entry { Entry { words: words.clone(), ways: [Way.Always { keys: keys.clone() }] } }
+priv fn Entry.and(move e: Entry, keys: Vec<str>) -> Entry {
+    e.ways.push(Way.Always { keys: keys.clone() })
+    move e
+}
+
+/// The first group, which has again what matters most.
+const START: str = "Getting started"
+
+/// All there is to do. A new action needs its place here.
+priv fn all_entries() -> Vec<(str, Vec<Entry>)> {
+    let copy = Action.Operate { operator: .Copy }
+    let highlight = Action.Operate { operator: YELLOW }
+    [
+        (START, [
+            motions("Scroll down|up", [.Down, .Up])
+            entry("Zoom in|out", [.ZoomIn, .ZoomOut])
+            entry("Search", [Action.OpenPrompt { kind: .SearchForward }])
+            entry("Follow a link by its letters", [Action.ShowHints { preview: false }])
+            entry("Go back", [.JumpBack])
+            entry("Highlight the selection", [highlight])
+            entry("Add a note", [.AddNote])
+            always("Save highlights and notes", ["<D-s>", ":w"])
+            entry("Open a PDF", [Action.Choose { listing: .Documents }]).and(["<D-o>"])
+            entry("Show or hide keyboard shortcuts", [.ShowKeys]).and(["<D-/>"])
+        ])
+        ("Moving around", [
+            motions("Down|Up a line", [.Down, .Up])
+            motions("Left|Right", [.Left, .Right])
+            entry("Half a page down|up", [.HalfPageDown, .HalfPageUp])
+            entry("A page down|up", [.PageDown, .PageUp])
+            entry("First|Last page", [.FirstPage, .LastPage])
+            typed("Go to page 12", .LastPage, ["12K"]).and([":12"])
+            entry("Next|Previous chapter", [Action.NextChapter { forward: true }, Action.NextChapter { forward: false }])
+            motions("Next|Previous word", [.Word, .Back])
+            motions("End of word", [.End])
+            motions("Next|Previous sentence", [.NextSentence, .PrevSentence])
+            motions("Next|Previous paragraph", [.Next, .Prev])
+            motions("Start|End of line", [.First, .Last])
+            entry("Show page number", [.ShowPlace])
+        ])
+        ("Select and copy", [
+            entry("Select letters|lines|block", [Action.Select { shape: .Letters }, Action.Select { shape: .Lines }, Action.Select { shape: .Block }])
+            entry("Go to other end of selection", [.SwapEnds])
+            entry("Copy selection or motion", [copy]).and(["<D-c>"])
+            typed("Copy whole lines", copy, ["KK"])
+        ])
+        ("After copy, highlight or select", [
+            part_of_text("Word without|with space", .Word)
+            part_of_text("Sentence without|with space", .Sentence)
+            part_of_text("Paragraph without|with space", .Paragraph)
+            part_of_text("Inside|Around ( )", .Parentheses)
+            part_of_text("Inside|Around [ ]", .Brackets)
+            part_of_text("Inside|Around quotes", .Quotes)
+        ])
+        ("Highlights and notes", [
+            entry("Highlight selection or motion", [highlight])
+            typed("In green|blue|purple|pink", highlight, ["2K", "3K", "4K", "5K"])
+            typed("Highlight whole lines", highlight, ["KK"])
+            entry("Add a note", [.AddNote])
+            entry("Edit|Delete highlight or note", [.EditNote, .DeleteNote])
+            entry("Next|Previous highlight or note", [Action.NextNote { forward: true }, Action.NextNote { forward: false }])
+            entry("Show all highlights and notes", [Action.Choose { listing: .Notes }])
+            entry("Undo|Redo", [.Undo, .Redo]).and(["<D-z>", "<D-S-z>"])
+        ])
+        ("Documents", [
+            entry("Find a PDF on this Mac", [Action.Choose { listing: .Documents }]).and([":e"])
+            always("Open in current tab instead, or a new one", ["<D-Enter>"])
+            entry("Open a file", [Action.Tabs { what: .OpenFile }]).and(["<D-o>", ":e file"])
+            always("Save highlights and notes", ["<D-s>", ":w"])
+            entry("Save a copy", [Action.Tabs { what: .SaveCopy }]).and(["<D-S-s>", ":w file"])
+            entry("Print", [Action.Tabs { what: .Print }]).and(["<D-p>", ":print"])
+            always("Close with or without saving", [":wq", ":q!"])
+            always("Quit", ["<D-q>", ":qa"])
+        ])
+        ("Tabs", [
+            entry("New tab", [Action.Tabs { what: .New }]).and(["<D-t>", ":tabnew"])
+            entry("Close tab", [Action.Tabs { what: .Close }]).and(["<D-w>", ":q"])
+            entry("Reopen closed tab", [Action.Tabs { what: .Reopen }]).and(["<D-S-t>"])
+            entry("Next|Previous tab", [Action.Tabs { what: .Next }, Action.Tabs { what: .Previous }]).and(["<C-Tab>"])
+            typed("Third|Last tab", Action.Tabs { what: .Next }, ["3K"]).and(["<D-9>"])
+        ])
+        ("Search", [
+            entry("Search forward|backward", [Action.OpenPrompt { kind: .SearchForward }, Action.OpenPrompt { kind: .SearchBackward }]).and(["<D-f>"])
+            entry("Next|Previous match", [Action.NextMatch { same_way: true }, Action.NextMatch { same_way: false }]).and(["<D-g>", "<D-S-g>"])
+            entry("Next|Previous use of this word", [Action.SearchWord { forward: true }, Action.SearchWord { forward: false }])
+        ])
+        ("References and jumps", [
+            entry("Follow|Preview a link by its letters", [Action.ShowHints { preview: false }, Action.ShowHints { preview: true }])
+            entry("Follow|Preview link at cursor", [Action.Follow { preview: false }, Action.Follow { preview: true }])
+            entry("Go back|forward", [.JumpBack, .JumpForward])
+            entry("Set|Visit a mark, then its letter", [.SetMark, .GoToMark])
+            entry("Table of contents", [Action.Choose { listing: .Chapters }])
+        ])
+        ("Zoom, colors and presentation", [
+            entry("Zoom in|out", [.ZoomIn, .ZoomOut]).and(["<D-+>", "<D-->"])
+            entry("Switch between original and theme colors", [.SwitchColours])
+            entry("Start or end presentation", [.Present]).and([":present"])
+            always("Next or previous slide, black screen", ["l", "h", "."])
+        ])
+        ("Commands and help", [
+            entry("Type a command", [Action.OpenPrompt { kind: .Command }])
+            typed("Repeat five times", Action.Move { motion: .Down }, ["5K"])
+            entry("Close or cancel", [.Cancel])
+            entry("Change reading order", [.ChangeOrder])
+            always("Settings", ["<D-,>"])
+            entry("Keyboard shortcuts", [.ShowKeys]).and(["<D-/>", ":help", ":keys"])
+        ])
+        ("Mouse and trackpad", [
+            always("Select", ["<drag>"])
+            always("Select a word", ["<double click>"])
+            always("Select a paragraph", ["<triple click>"])
+            always("Extend selection", ["<S-click>"])
+            always("Follow a link, or show a note", ["<click>"])
+            always("Select a word or highlight", ["<right click>"])
+            always("Zoom", ["<pinch>", "<D-scroll>"])
+        ])
+    ]
+}
+
+/// One way to do something: what it does, in words, and its keys, of which there may be none.
+@derive(Eq)
+struct HelpWay {
+    /// What the reader's own file calls it. Empty for what cannot be given another key.
+    action: str
+    words: str
+    /// As they are written in that file, `gg` or `<C-d>`. With them stand `<D-s>` for Cmd, `:w`, and `<drag>`.
+    keys: Vec<str>
+    /// The keys that come with the application, and whether the reader has changed them.
+    usual: Vec<str>
+    own: bool
+}
+
+/// What belongs together on one line, such as the next chapter and the previous one, with the words for all of it.
+@derive(Eq)
+struct HelpRow { words: str, ways: Vec<HelpWay> }
+
+@derive(Eq)
+struct HelpGroup { title: str, rows: Vec<HelpRow> }
+
+/// Everything, with the keys that these bindings give it. The first group has again what matters most.
+fn help_of(bindings: Vec<Binding>) -> Vec<HelpGroup> {
+    let usual = default_bindings()
+    [HelpGroup { title: title.clone(), rows: [HelpRow { words: words_for(e.words, .None), ways: [e.ways[k].told(words_for(e.words, .Some(k)), bindings, usual) for k in 0..e.ways.len()] } for e in entries] } for (title, entries) in all_entries()]
+}
+
+priv fn HelpWay.of(action: str, words: str, move keys: Vec<str>, move usual: Vec<str>) -> HelpWay { HelpWay { action: action.clone(), words: words.clone(), own: keys != usual, keys, usual } }
+
+priv fn Way.told(w: Way, words: str, bindings: Vec<Binding>, usual: Vec<Binding>) -> HelpWay {
+    match w {
+        .Always { keys } => HelpWay.of("", words, keys.clone(), keys.clone())
+        .Does { action } => HelpWay.of(action.name(), words, keys_for(action, bindings), keys_for(action, usual))
+        .With { action, typed } => HelpWay.of("", words, [typed.replace("K", key) for key in keys_for(action, bindings)], [typed.replace("K", key) for key in keys_for(action, usual)])
+    }
+}
+
+/// The keys of an action, in the notation of the file.
+fn keys_for(action: Action, bindings: Vec<Binding>) -> Vec<str> { [std.text.join([notation_of(code) for code in b.keys], "") for b in bindings if b.action == action] }
+
+/// The words for one of the ways, or for all of them together: `Undo|Redo` is `Undo or redo`.
+priv fn words_for(said: str, way: Option<u64>) -> str {
+    let out: Vec<str> = []
+    for word in said.split(" ") {
+        let each = word.split("|")
+        // a way beside those that the words are about, such as one with Cmd, does what all of them do
+        if way is .Some(k) { if k < each.len() && each.len() > 1 {
+            out.push(each[k].clone())
+            continue
+        } }
+        let both = each[0].clone()
+        for k in 1..each.len() { both.push("${if k + 1 < each.len() { "," } else { " or" }} ${std.text.ascii_lower_str(each[k])}") }
+        out.push(move both)
+    }
+    std.text.join(out, " ")
+}
+
+/// How keys are shown to people: `Ctrl-d` for `<C-d>`, and signs as in the menus for Cmd and the arrows.
+fn shown_keys(keys: str) -> str {
+    let out: Vec<str> = []
+    let named = false
+    let rest = keys.clone()
+    while rest.len() > 0 {
+        let end: Option<u64> = if rest.starts_with("<") { try rest.find(">") } else { .None }
+        if end is .Some(at) {
+            // of `<D->>` the first `>` is the key
+            let last = if at + 1 < rest.len() && rest.byte(at + 1) == '>' { at + 1 } else { at }
+            let name = rest[1..last].clone()
+            out.push(name_shown(name))
+            named = true
+            rest = rest[last + 1..rest.len()].clone()
+        } else {
+            let first = std.text.decode_char(rest, 0).len
+            out.push(rest[0..first].clone())
+            rest = rest[first..rest.len()].clone()
+        }
+    }
+    std.text.join(out, if named { " " } else { "" })
+}
+
+priv fn name_shown(name: str) -> str {
+    for (known, sign) in [("Up", "\u{2191}"), ("Down", "\u{2193}"), ("Left", "\u{2190}"), ("Right", "\u{2192}"), ("PageUp", "PgUp"), ("PageDown", "PgDn"), ("lt", "<")] { if name == known { return sign.clone() } }
+    for (short, long) in [("C-", "Ctrl-"), ("S-", "Shift-")] { if name.starts_with(short) { return "$long${name[short.len..name.len]}" } }
+    if !name.starts_with("D-") { return name.clone() }
+    if name.starts_with("D-S-") { return "\u{21e7}\u{2318}${std.text.ascii_upper_str(name[4..name.len].clone())}" }
+    if name == "D-Enter" { return "\u{2318}\u{21a9}" }
+    let letter = name[2..name.len].clone()
+    "\u{2318}${if letter.len == 1 { std.text.ascii_upper_str(letter) } else { letter }}"
+}
+
+/// The line of a group that has this action.
+priv fn row_with(groups: Vec<HelpGroup>, action: str) -> HelpWay {
+    for g in groups { if g.title != START { for r in g.rows { for w in r.ways { if w.action == action { return w.clone() } } } } }
+    HelpWay.of("", "", [], [])
+}
+
+test "help: every action has a description and one place, and nothing else has a name" {
+    let named: Vec<str> = []
+    for g in help_of(default_bindings()) { for r in g.rows { for w in r.ways {
+        assert w.words.len() > 0 && !w.words.contains("|") && !w.own
+        // an action without a key has one with Cmd beside it
+        assert w.keys.len() > 0 || r.ways.len() > 1
+        if g.title != START && w.action.len() > 0 { named.push(w.action.clone()) }
+    } } }
+    let lacking: Vec<str> = [b.action.name() for b in default_bindings() if !named.contains(b.action.name())]
+    for action in actions_without_keys() { if !named.contains(action.name()) { lacking.push(action.name()) } }
+    // each of these actions needs an entry in `all_entries`
+    assert std.text.join(lacking, " ") == ""
+    for name in named { assert action_named(name) is .Some(_) && [true for n in named if n == name].len() == 1 }
+}
+
+test "help: the keys are those of the reader, and what was changed is told" {
+    let groups = help_of(bindings_with("map <C-f> half-page-down\nmap t next-match\nunmap n\nunmap s\nmap <F5> copy").0)
+    assert row_with(groups, "half-page-down") == HelpWay { action: "half-page-down", words: "Half a page down", keys: ["<C-d>", "<C-f>"], usual: ["<C-d>"], own: true } && row_with(groups, "page-down").keys == ["<PageDown>"]
+    assert row_with(groups, "next-match").keys == ["t"] && row_with(groups, "previous-match") == HelpWay { action: "previous-match", words: "Previous match", keys: ["N"], usual: ["N"], own: false }
+    assert row_with(groups, "highlight").own && row_with(groups, "highlight").keys.len() == 0
+    let lines: Vec<str> = []
+    for g in groups { for r in g.rows { if r.words.ends_with("whole lines") { lines.push("${r.words}: ${std.text.join([shown_keys(k) for k in r.ways[0].keys], ", ")}") } } }
+    assert lines == ["Copy whole lines: yy, F5 F5", "Highlight whole lines: "]
+}
+
+test "help: words for each way and for all, and keys as people read them" {
+    assert words_for("Select letters|lines|block", .None) == "Select letters, lines or block" && words_for("Select letters|lines|block", .Some(1)) == "Select lines"
+    assert words_for("Zoom in|out", .Some(2)) == "Zoom in or out"
+    let said = ["gg", "<C-d>", "<D-s>", "<D-->", "<Down>", "<lt>x", "g<Space>", ":e file", "<S-click>", "<double click>", "]h", "<", ">>"]
+    assert [shown_keys(k) for k in said] == ["gg", "Ctrl-d", "\u{2318}S", "\u{2318}-", "\u{2193}", "< x", "g Space", ":e file", "Shift-click", "double click", "]h", "<", ">>"]
+}

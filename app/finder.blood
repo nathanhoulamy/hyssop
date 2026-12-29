@@ -1,0 +1,188 @@
+/// Searching inside a session: from a phrase that is being typed to the cursor on a match. Finding is in `search`; this
+/// decides where to begin, where to go, and what comes back if the search is given up.
+namespace reader
+
+/// A match to go to, that may have to wait for the text of some pages: so many from letter `at` of `page`.
+@derive(Copy)
+struct Goal { page: u64, at: Option<u64>, count: u64, forward: bool }
+
+/// Where the reader was when the search was opened.
+@derive(Copy)
+struct Origin { place: Place, page: u64, at: Option<u64> }
+
+struct Finder {
+    search: Search = Search.new(0)
+    /// The last phrase that was accepted, for `n`, and whether it is a whole word.
+    phrase: str = ""
+    whole_word: bool = false
+    forward: bool = true
+    goal: Option<Goal> = .None
+    /// There while a phrase is being typed.
+    origin: Option<Origin> = .None
+    /// Whether matches are marked on the pages, and whether their number is told.
+    marking: bool = false
+    counting: bool = false
+}
+
+fn Finder.look_for_accepted(mut f: Finder, page: u64) {
+    f.search.look_for(if f.whole_word { Phrase.whole_word(f.phrase) } else { Phrase.typed(f.phrase) }, page, f.forward)
+}
+
+/// Where a search that goes that way begins: the cursor, or else the first line that is seen whole.
+fn Session.search_start(s: Session, forward: bool) -> (u64, Option<u64>) { s.start_of(if forward { .Word } else { .Back }) }
+
+fn Session.begin_search(mut s: Session, forward: bool) {
+    let (page, at) = s.search_start(forward)
+    s.finder.origin = .Some(Origin { place: s.here(), page, at })
+    s.finder.forward = forward
+}
+
+/// Shows the first match of what has been typed so far.
+fn Session.type_search(mut s: Session, said: str) {
+    let origin = s.finder.origin ?? return
+    s.message = .None
+    s.finder.search.look_for(Phrase.typed(said), origin.page, s.finder.forward)
+    s.finder.marking = said.len > 0
+    s.finder.goal = if said.len > 0 { .Some(Goal { page: origin.page, at: origin.at, count: 1, forward: s.finder.forward }) } else { .None }
+    if said.len == 0 { s.return_to(origin.place) }
+}
+
+/// Stays at the match. An empty phrase looks for the last one again.
+fn Session.accept_search(mut s: Session, said: str) {
+    let origin = s.finder.origin ?? return
+    s.finder.origin = .None
+    if said.len > 0 {
+        s.finder.phrase = said.clone()
+        s.finder.whole_word = false
+    } else {
+        s.finder.look_for_accepted(origin.page)
+        s.finder.goal = .Some(Goal { page: origin.page, at: origin.at, count: 1, forward: s.finder.forward })
+    }
+    if s.finder.phrase.len == 0 {
+        s.finder.goal = .None
+        return
+    }
+    s.leave_place(origin.place)
+    s.tell_matches()
+}
+
+/// Goes back to where the reader was, with the phrase of before.
+fn Session.give_up_search(mut s: Session) {
+    let origin = s.finder.origin ?? return
+    s.finder.origin = .None
+    s.finder.goal = .None
+    s.finder.marking = false
+    s.finder.look_for_accepted(origin.page)
+    s.return_to(origin.place)
+}
+
+fn Session.tell_matches(mut s: Session) {
+    s.finder.marking = true
+    s.finder.counting = true
+}
+
+/// `n` goes the way of the last search, `N` the other way.
+fn Session.next_match(mut s: Session, same_way: bool, times: u64) {
+    if s.finder.phrase.len == 0 {
+        s.message = .Some("No previous search")
+        return
+    }
+    let forward = s.finder.forward == same_way
+    let (page, at) = s.search_start(forward)
+    s.leave_place(s.here())
+    s.finder.goal = .Some(Goal { page, at, count: times, forward })
+    s.tell_matches()
+}
+
+/// Looks for the word under the cursor.
+fn Session.search_word(mut s: Session, forward: bool, times: u64) {
+    let c = s.cursor ?? return
+    let text = s.texts.get_view(c.page) ?? return
+    let word = text.word_at(c.at)
+    let start = text.word_start(c.at)
+    if word.len == 0 {
+        s.message = .Some("No word at the cursor")
+        return
+    }
+    s.finder.phrase = word
+    s.finder.whole_word = true
+    s.finder.forward = forward
+    s.finder.look_for_accepted(c.page)
+    s.leave_place(s.here())
+    s.finder.goal = .Some(Goal { page: c.page, at: .Some(start), count: times, forward })
+    s.tell_matches()
+}
+
+/// Goes on searching until the time `until`. True if there is more to do with the texts that are here.
+fn Session.search_on(mut s: Session, until: u64) -> bool {
+    let more = s.finder.search.advance(until)
+    let goal = s.finder.goal ?? return more
+    let step = s.finder.search.go(goal.page, goal.at, goal.count, goal.forward)
+    if step is .Wait { return more }
+    s.finder.goal = .None
+    if step is .Found(found) { s.land(found.page, Spot.Letter { at: found.a }) } else if s.finder.origin is .Some(origin) { s.return_to(origin.place) }
+    more
+}
+
+/// Such as "3 of 120", or what is known while pages are still being read.
+fn Session.tally(s: Session) -> str {
+    let (all, pages) = s.finder.search.known()
+    let of = s.finder.search.leaves.len()
+    let number = ""
+    if s.cursor is .Some(c) { if s.finder.search.number_of(Match { page: c.page, a: c.at, b: c.at }) is .Some(n) { number = "$n of " } }
+    let progress = if pages < of { ", ${pages * 100 / of}% searched" } else { "" }
+    "$number$all$progress"
+}
+
+/// The same with what is looked for.
+fn Session.match_status(s: Session) -> str { if s.finder.search.known() == (0, s.finder.search.leaves.len()) { "Not found: ${s.finder.phrase}" } else { "${s.finder.phrase}: ${s.tally()}" } }
+
+/// What to mark on a page, as `selected_on` gives it.
+fn Session.matches_on(s: Session, page: u64) -> Vec<(u64, u64)> {
+    if !s.finder.marking { return [] }
+    let text = s.texts.get_view(page) ?? return []
+    s.finder.search.marks(page, text)
+}
+
+priv fn searching() -> Session {
+    let s = reading()
+    s.open(s.view.pages.clone())
+    s.finder.search.add(0, s.texts.get_view(0) ?? Text {})
+    s.finder.search.add(1, s.texts.get_view(1) ?? Text {})
+    s
+}
+
+priv fn Session.finish_search(mut s: Session) { while s.search_on(std.u64.MAX) {} }
+
+test "finder: typing shows a match, giving up comes back, accepting stays" {
+    let s = searching()
+    s.begin_search(true)
+    s.type_search("fo")
+    s.finish_search()
+    assert s.cursor == .Some(Cursor { page: 1, at: 11 })
+    s.give_up_search()
+    assert s.cursor is .None && s.view.page == 0
+    s.begin_search(true)
+    s.type_search("is")
+    s.finish_search()
+    s.accept_search("is")
+    assert s.cursor == .Some(Cursor { page: 0, at: 4 }) && s.match_status() == "is: 1 of 2"
+    let _ = s.type_keys("n")
+    s.finish_search()
+    assert s.cursor == .Some(Cursor { page: 1, at: 16 }) && s.match_status() == "is: 2 of 2"
+    let _ = s.type_keys("N")
+    s.finish_search()
+    assert s.cursor == .Some(Cursor { page: 0, at: 4 })
+}
+
+test "finder: the word under the cursor, and a phrase that is not there" {
+    let s = searching()
+    let _ = s.type_keys("w2w*")
+    s.finish_search()
+    assert s.finder.phrase == "here" && s.cursor == .Some(Cursor { page: 1, at: 5 })
+    s.begin_search(true)
+    s.type_search("zebra")
+    s.accept_search("zebra")
+    s.finish_search()
+    assert s.match_status() == "Not found: zebra" && s.cursor == .Some(Cursor { page: 1, at: 5 })
+}

@@ -1,0 +1,392 @@
+/// Giving a talk: one page in the whole window on black, and nothing else, with keys of its own that go from one to the next. The
+/// pages are those of the viewport, which fits them into the window meanwhile, so they are asked for and drawn ahead as always.
+namespace reader
+
+/// The pointer goes out of sight when it has not moved for so long.
+const POINTER_RESTS_NS: u64 = 2_000_000_000
+/// Points that two fingers go before the slide changes.
+const FLICK: f64 = 20.0
+/// A wheel that says nothing for so long has been let go, and the next notch is another turn.
+const WHEEL_RESTS_NS: u64 = 250_000_000
+
+/// The talk of now, or the last one. Whether there is one is said by `fitted` in the viewport.
+struct Talk {
+    /// Where the reader was, and the slide that this has become.
+    from: Place = Place { page: 0, y: 0.0 }
+    slide: u64 = 0
+    /// Nothing is seen.
+    black: bool = false
+    keys: Keymap = Keymap {}
+    flick: Flick = Flick {}
+    /// When the pointer last moved, or 0 when it is out of sight.
+    moved: u64 = 0
+}
+
+/// Two fingers, or a turn of the wheel: one step, however far they go and whatever fades after them.
+@derive(Copy)
+struct Flick { gone: Travel = Travel {}, last: u64 = 0, done: bool = false }
+
+/// Which way the slides go with this event, if they do: true is forward.
+priv fn Flick.take(mut f: Flick, t: Turn) -> Option<bool> {
+    // a wheel does not say when it begins
+    let wheel = t.phase is .None && t.fade is .None
+    if t.touches() || wheel && t.now > f.last + WHEEL_RESTS_NS { f = Flick {} }
+    f.last = t.now
+    if f.done || t.zooms || !(t.fade is .None) { return .None }
+    f.gone = f.gone.plus(t.by)
+    let far = if f.gone.axis(false) is .Across { f.gone.across } else { f.gone.down }
+    if far == 0.0 || !wheel && std.f64.abs(far) < FLICK { return .None }
+    f.done = true
+    .Some(far > 0.0)
+}
+
+/// The keys among slides, and beside them those that the reader has begun with. The others mean nothing there.
+priv fn slide_bindings(ours: Vec<Binding>) -> Vec<Binding> {
+    let all: Vec<Binding> = [
+        binding("gg", .FirstPage), binding("G", .LastPage), binding(".", .Blacken)
+        binding("gp", .Present), Binding { keys: [ESCAPE], action: .Present }
+        binding(":", Action.OpenPrompt { kind: .Command })
+    ]
+    let (forward, back): (Vec<u32>, Vec<u32>) = (['l', 'j', ' ', RIGHT_KEY, DOWN_KEY, PAGE_DOWN_KEY], ['h', 'k', LEFT_KEY, UP_KEY, PAGE_UP_KEY])
+    for key in forward { all.push(Binding { keys: [key], action: .PageDown }) }
+    for key in back { all.push(Binding { keys: [key], action: .PageUp }) }
+    for b in ours { if b.action is .Present { all.push(b.clone()) } }
+    all
+}
+
+/// The code of a key among slides, where some more keys turn them.
+priv fn slide_code(key: ui.KeyIn, mods: ui.Mods) -> u32 { if key is .Enter { PAGE_DOWN_KEY } else if key is .Backspace || key is .Space && mods.shift { PAGE_UP_KEY } else { code_of(key, mods) } }
+
+fn App.presents(a: App) -> bool { a.tabs[a.at].session.view.fitted }
+
+/// Begins with the page that takes most of the window, or ends.
+fn App.present(mut a: App) {
+    if a.presents() { a.end_talk() } else if a.tabs[a.at].session.view.pages.len() > 0 { a.begin_talk() }
+}
+
+priv fn App.begin_talk(mut a: App) {
+    let slide = a.tabs[a.at].session.view.main_page()
+    a.talk = Talk { from: a.tabs[a.at].session.here(), slide, keys: Keymap { bindings: slide_bindings(a.keymap.bindings) }, flick: Flick { done: true }, moved: std.perf.now_ns() }
+    a.keymap.forget()
+    a.tabs[a.at].mouse.press = .None
+    a.tabs[a.at].session.show_slide(slide)
+    a.changed = true
+}
+
+/// What goes on ends, or it would move the slides.
+priv fn Session.show_slide(mut s: Session, page: u64) {
+    s.accept_note()
+    s.abandon()
+    let _ = s.guide.close()
+    s.guide.hints = .None
+    s.message = .None
+    s.finder.counting = false
+    s.view.fitted = true
+    s.view.go(page, 0.0)
+}
+
+/// Back to the pages one under another, at the slide where we are: just as it was if that is the first one, and else at its top.
+fn App.end_talk(mut a: App) {
+    if !a.presents() { return }
+    a.tabs[a.at].session.view.fitted = false
+    // the strip of tabs takes its room again before we go anywhere, as the end of a document depends on that
+    let (scale, zoom) = (a.tabs[a.at].session.view.scale, a.tabs[a.at].session.view.zoom)
+    let window = ui.Rect.new(0.0, 0.0, (a.tabs[a.at].session.view.width / scale).to_f32(), (a.tabs[a.at].session.view.height / scale).to_f32())
+    let room = a.areas(window).1
+    let _ = a.tabs[a.at].session.view.resize(std.f64.floor(room.w.to_f64() * scale), std.f64.floor(room.h.to_f64() * scale), scale, zoom)
+    a.tabs[a.at].session.leave_slides(a.talk.from, a.talk.slide)
+    // what fades of a gesture was for the slides
+    a.wheel = Wheel { spent: true }
+    a.changed = true
+}
+
+priv fn Session.leave_slides(mut s: Session, from: Place, slide: u64) {
+    if s.view.page == slide {
+        s.view.go(from.page, from.y)
+        return
+    }
+    s.leave_place(from)
+    s.return_to(Place { page: s.view.page, y: 0.0 })
+}
+
+/// A question, a list or the sheet of keys needs the window as it was.
+fn App.end_talk_for_others(mut a: App) {
+    let has_panel = if a.prompt.open is .Some(kind) { !(kind is .Command) } else { a.tabs[a.at].session.chooser.listing is .Some(_) }
+    if has_panel || a.asking is .Some(_) { a.end_talk() }
+}
+
+/// Shows a slide, or the last one if there are not so many, also when the window was black.
+fn App.show_slide(mut a: App, page: u64) {
+    a.talk.black = false
+    a.tabs[a.at].session.view.go(page, 0.0)
+    a.changed = true
+}
+
+priv fn App.turn_slides(mut a: App, forward: bool, times: u64) {
+    let page = a.tabs[a.at].session.view.page
+    a.show_slide(if forward { page + times } else { page.saturating_sub(times) })
+}
+
+fn App.slide_key(mut a: App, key: ui.KeyIn, mods: ui.Mods) {
+    let code = slide_code(key, mods)
+    if code == 0 { return }
+    if a.talk.keys.press(code, false) is .Some(command) { a.perform(command) }
+}
+
+/// What a command does among slides. Those that begin a talk end it.
+fn App.perform_on_slides(mut a: App, command: Command) {
+    match command.action {
+        .PageDown => a.turn_slides(true, command.times())
+        .PageUp => a.turn_slides(false, command.times())
+        .FirstPage => a.show_slide(command.times() - 1)
+        .LastPage => a.show_slide((if command.count > 0 { command.count } else { a.tabs[a.at].session.view.pages.len() }) - 1)
+        .Blacken => a.talk.black = !a.talk.black
+        .OpenPrompt { kind } => a.prompt.start(kind, "")
+        _ => {}
+    }
+    a.changed = true
+}
+
+/// The link of the file at a point of the window. What only the text mentions is none here, or a click would go anywhere but forward.
+priv fn App.link_under(a: App, x: f64, y: f64) -> Option<LinkGoal> {
+    if a.talk.black { return .None }
+    let (page, across, down) = a.tabs[a.at].point_at(x, y) ?? return .None
+    for link in a.tabs[a.at].session.guide.links.get_view(page) ?? return .None { if !(link.to is .Refused) && contains_point(link.box, across, down) { return .Some(link.to.clone()) } }
+    .None
+}
+
+/// A click follows a link, and goes forward anywhere else.
+fn App.press_slide(mut a: App, x: f64, y: f64) {
+    let link = a.link_under(x, y)
+    if link is .Some(.Place { at }) { a.show_slide(at.page) } else if link is .Some(.Web { address }) { a.tabs[a.at].session.guide.address = .Some(address) } else { a.turn_slides(true, 1) }
+}
+
+/// The pointer has moved, and has this shape now.
+fn App.point_at_slide(mut a: App, x: f64, y: f64) -> ui.PointerCursor {
+    a.talk.moved = std.perf.now_ns()
+    if a.link_under(x, y) is .Some(_) { .Pointer } else { .Default }
+}
+
+/// Lets the pointer go out of sight once it rests.
+fn App.rest_pointer(mut a: App, now: u64) needs { Mac } {
+    if !a.presents() || a.talk.moved == 0 || now < a.talk.moved + POINTER_RESTS_NS { return }
+    a.talk.moved = 0
+    Mac.hide_pointer()
+}
+
+fn App.wheel_slides(mut a: App, turn: Turn) { if a.talk.flick.take(turn) is .Some(forward) { a.turn_slides(forward, 1) } }
+
+/// The slide in the middle of the window, on black, and the line of `:` while something is typed there. It goes by the size that the
+/// window has in this frame, for which the pages may not be laid out yet.
+fn draw_slide(a: App, tab: Tab, mut v: ui.View<Msg>) {
+    let ground = v.style(ui.Style { bg: colour(0), clip_children: true })
+    let view = tab.session.view
+    let (width, height) = (std.f64.floor(v.width().to_f64() * view.scale), std.f64.floor(v.height().to_f64() * view.scale))
+    v.stack("root", ui.Box { style: ground, w: .Fill, h: .Fill }) { v =>
+        if !a.talk.black && tab.sheets.index_of(view.page) is .Some(i) {
+            let size = fitted_size(view.pages[view.page], width, height)
+            let (w, h) = ((size.width / view.scale).to_f32(), (size.height / view.scale).to_f32())
+            // on whole pixels, or the letters blur
+            let (left, top) = (std.f64.floor((width - size.width) * 0.5) / view.scale, std.f64.floor((height - size.height) * 0.5) / view.scale)
+            let paper = v.style(ui.Style { bg: colour(tab.sheets.all[i].look.paper), clip_children: true })
+            v.col("slide", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: left.to_f32(), top: top.to_f32() } }) { v => v.stack("paper", ui.Box { style: paper, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { v => draw_ink(tab, mut v, view.page, w, h) } }
+        }
+        if a.prompt.open is .Some(_) { draw_bar(a, tab, mut v) }
+    }
+}
+
+/// Ten pages in a window that is lower than one of them, a little down the second.
+priv fn before_talk() -> App {
+    let a = with_tabs(["/slides.pdf", "/paper.pdf"])
+    for i in 0..2u64 {
+        a.tabs[i].session.view.pages = Vec.filled<(f64, f64)>(10, (200.0, 100.0))
+        let _ = a.tabs[i].session.view.resize(400.0, 150.0, 1.0, 1.5)
+        a.tabs[i].session.view.go(1, 20.0)
+        a.tabs[i].session.view.pan(40.0)
+    }
+    a
+}
+
+priv fn App.page(a: App) -> u64 { a.tabs[a.at].session.view.page }
+
+test "present: keys go from slide to slide, with counts, and no further than the ends" {
+    let a = before_talk()
+    a.types("gp")
+    assert a.presents() && a.page() == 1
+    for (keys, page) in [("l", 2u64), ("3l", 5), ("jj", 7), ("9l", 9), ("l", 9), ("h", 8), ("2k", 6), ("gg", 0), ("h", 0), ("4h", 0), ("4gg", 3), ("G", 9), ("7G", 6), ("99G", 9)] {
+        a.types(keys)
+        assert a.page() == page
+    }
+    a.types("gg")
+    for key in [ui.KeyIn.Right, .Down, .PageDown, .Space, .Enter] { a.key(key, ui.Mods {}) }
+    assert a.page() == 5
+    for key in [ui.KeyIn.Left, .Up, .PageUp, .Backspace] { a.key(key, ui.Mods {}) }
+    a.key(.Space, ui.Mods { shift: true })
+    assert a.page() == 0
+    a.obey(Order.GoToPage { number: 4 })
+    assert a.page() == 3 && a.presents()
+    // all others mean nothing, and say nothing
+    a.types("saduvKf/?n*+-m1'1oy")
+    a.key(.F { n: 8 }, ui.Mods {})
+    a.shortcut('+')
+    assert a.presents() && a.page() == 3 && a.prompt.open is .None && a.tabs[0].session.message is .None && a.tabs[0].session.selection is .None && !a.tabs[0].session.original_colours && !a.tabs[0].session.notebook.unsaved()
+}
+
+test "present: Escape gives back the zoom and the place, and the top of the page after another slide" {
+    let a = before_talk()
+    let (offset, aside) = (a.tabs[0].session.view.offset, a.tabs[0].session.view.aside)
+    for keys in ["", "ll.hh", "G2G"] {
+        a.types("gp")
+        // the window grows meanwhile, as when it fills the screen
+        let _ = a.tabs[0].session.view.resize(400.0, 190.0, 1.0, 1.5)
+        a.types(keys)
+        a.key(.Escape, ui.Mods {})
+        let view = a.tabs[0].session.view
+        assert !a.presents() && view.zoom == 1.5 && view.page == 1 && std.f64.abs(view.offset - offset) < 0.001 && std.f64.abs(view.aside - aside) < 0.001
+        // with the tabs over them again
+        assert view.height == 150.0
+    }
+    a.types("gp4lgp")
+    assert !a.presents() && a.page() == 5 && a.tabs[0].session.view.offset == 0.0 && a.tabs[0].session.view.aside == aside && a.tabs[0].session.view.zoom == 1.5
+    a.key(.Char { ch: 'o' }, ui.Mods { ctrl: true })
+    assert a.page() == 1
+}
+
+test "present: black until a key that shows a slide" {
+    let a = before_talk()
+    a.types("gp.")
+    assert a.talk.black && a.page() == 1
+    a.types("s")
+    assert a.talk.black
+    a.types(".")
+    assert !a.talk.black && a.page() == 1
+    a.types(".l")
+    assert !a.talk.black && a.page() == 2
+    a.types("G.l")
+    assert !a.talk.black && a.page() == 9
+    // nor is the next talk black
+    a.types(".gpgp")
+    assert a.presents() && !a.talk.black
+}
+
+test "present: another tab, a question and a panel end it, and nothing is lost by that" {
+    provide { Documents } {
+        for way in 0..10u64 {
+            let a = before_talk()
+            a.tabs[0].session = reading()
+            let _ = a.tabs[0].session.view.resize(400.0, 150.0, 1.0, 1.0)
+            if way == 2 { a.tabs[0].session.perform(Command { action: .AddNote }) }
+            let _ = a.tabs[0].session.type_keys("wss")
+            a.types("gp")
+            if way == 0 { a.shortcut('2') }
+            if way == 1 { a.act(.New, 0) }
+            if way == 2 { a.act(.Close, 0) }
+            if way == 3 { a.shortcut('q') }
+            if way == 4 { a.obey(.Keys) }
+            if way == 5 { a.obey(.Documents) }
+            if way == 6 { a.open_all(["/c"], .Tab) }
+            if way == 7 {
+                a.act(.OpenFile, 0)
+                // the picker holds the window as it is, so the pages come first
+                provide { std.sys.Host, std.os.Libc } { a.open_documents("") }
+                assert a.to_pick
+            }
+            if way == 8 {
+                a.act(.SaveCopy, 0)
+                provide { std.sys.Host, std.os.Libc } { a.open_documents("") }
+                assert a.to_place
+            }
+            if way == 9 { a.act(.Print, 0) }
+            a.see_off()
+            a.end_talk_for_others()
+            assert !a.presents() && !a.tabs[0].session.view.fitted && a.tabs[0].session.notebook.unsaved() && (a.asking is .Some(_)) == (way == 2 || way == 3)
+        }
+        // and these do not
+        let a = before_talk()
+        a.types("gp:")
+        a.shortcut('1')
+        a.shortcut('s')
+        a.see_off()
+        a.end_talk_for_others()
+        assert a.presents() && a.prompt.open is .Some(.Command)
+    }
+}
+
+test "present: the slides have the whole window, and a key of the reader's own ends them too" {
+    let a = before_talk()
+    let window = ui.Rect.new(0.0, 0.0, 1000.0, 800.0)
+    a.keymap.bindings = bindings_with("map p present\nmap l up").0
+    assert a.areas(window).1.h < 800.0
+    a.types("pl")
+    assert a.areas(window).1.h == 800.0 && a.page() == 2
+    a.types("p")
+    assert !a.presents()
+    // without a document there is nothing to show
+    let empty = with_tabs([""])
+    empty.obey(.Present)
+    assert !empty.presents()
+}
+
+test "present: two fingers and a turn of the wheel are one step each, whatever fades after them" {
+    let f = Flick {}
+    let ms: u64 = 1_000_000
+    let fingers = Turn { by: Travel { down: 9.0 }, phase: .Changed, now: 1000 * ms }
+    let ways: Vec<bool> = []
+    for (across, down) in [(0.0f64, 9.0f64), (0.0, -9.0), (9.0, 1.0), (-9.0, 1.0)] {
+        ways.clear()
+        assert f.take(Turn { by: Travel {}, phase: .Began, now: 1000 * ms }) is .None
+        for i in 0..40u64 { if f.take(Turn { by: Travel { across, down }, now: (1000 + i * 8) * ms, ..fingers }) is .Some(way) { ways.push(way) } }
+        for i in 0..90u64 { if f.take(Turn { by: Travel { across, down }, phase: .None, fade: .Changed, now: (1400 + i * 8) * ms }) is .Some(way) { ways.push(way) } }
+        assert ways == [across + down > 2.0]
+    }
+    // a hand that only rests there
+    let _ = f.take(Turn { by: Travel {}, phase: .Began, now: 5000 * ms })
+    assert f.take(fingers) is .None
+    // one notch is enough, a quick turn is one step, and the next turn another
+    let notch = Turn { by: Travel { down: -4.0 } }
+    assert f.take(Turn { now: 9000 * ms, ..notch }) == .Some(false) && f.take(Turn { now: 9100 * ms, ..notch }) is .None && f.take(Turn { now: 9300 * ms, ..notch }) is .None
+    assert f.take(Turn { now: 9600 * ms, ..notch }) == .Some(false) && f.take(Turn { zooms: true, now: 9999 * ms, ..notch }) is .None
+}
+
+test "present: a click follows a link of the file, and goes forward anywhere else" {
+    let a = before_talk()
+    a.types("gp")
+    let place = LinkGoal.Place { at: LinkPlace { page: 7, x: 0.0, y: 0.0 } }
+    a.tabs[0].session.guide.links.insert(1, [PageLink { box: [10.0, 10.0, 20.0, 20.0], to: place }, PageLink { box: [30.0, 10.0, 40.0, 20.0], to: LinkGoal.Web { address: "https://a.org" } }, PageLink { box: [50.0, 10.0, 60.0, 20.0], to: .Refused }])
+    // the slide is 300 wide, so half as large again as its page, and begins 50 from the left
+    assert a.point_at_slide(72.0, 22.0) is .Pointer && a.point_at_slide(132.0, 22.0) is .Default && a.point_at_slide(5.0, 5.0) is .Default
+    a.press_slide(102.0, 22.0)
+    assert a.page() == 1 && a.tabs[0].session.guide.address == .Some("https://a.org")
+    a.press_slide(132.0, 22.0)
+    assert a.page() == 2
+    a.types("h.")
+    a.press_slide(72.0, 22.0)
+    assert a.page() == 2
+    a.types("h")
+    a.press_slide(72.0, 22.0)
+    assert a.page() == 7
+}
+
+test "present: the last slide stays until the next one is there, for which a small picture is not enough" {
+    let a = before_talk()
+    a.tabs[0].sheets.all.push(blank_sheet(1, 8))
+    a.types("gp")
+    assert !a.holds(1) && a.on_screen.slides
+    a.types("4l")
+    assert a.holds(1) && a.holds(LONGEST_HOLD_NS * 100)
+    a.tabs[0].sheets.all.push(Sheet { small: true, ..blank_sheet(5, 8) })
+    assert a.holds(LONGEST_HOLD_NS * 100)
+    a.tabs[0].sheets.all.push(blank_sheet(5, 8))
+    assert !a.holds(1)
+    // nor does one that was seen just now come back empty
+    a.tabs[0].sheets.all.clear()
+    assert a.holds(1)
+    a.tabs[0].sheets.all.push(blank_sheet(5, 8))
+    // black does not wait
+    a.types("ll.")
+    assert !a.holds(1)
+    a.types("hh")
+    // back among the pages they are looked at as before
+    a.types("gp")
+    assert !a.holds(3) && !a.on_screen.slides
+}

@@ -1,0 +1,342 @@
+/// The colours of a drawn page turned into those of a theme: white becomes the page of the theme, black its text, greys a blend
+/// of both, and colours keep their hue. Photographs stay as they are. What comes out is the ink alone, over paper that can be
+/// seen through, so that a selection or a highlight goes under the letters.
+namespace reader
+
+/// Points of the table along each channel, less one.
+const STEPS: u32 = 32
+const SIDE: u64 = 33
+/// Pixels are 0xAABBGGRR.
+const WHITE: u32 = 0xffffffff
+/// Chroma from which a colour takes nothing of the tint that the greys of the theme have.
+const VIVID: f32 = 0.08
+/// On a dark page yellow, orange and cyan would sink into it as the light greys do, and lines and bars have those colours.
+/// From the first chroma on, that of pale boxes behind text, to the second they rise to this lightness, which
+/// stands out from the page as much as the text of the theme does from it.
+const PALE_BOX: f32 = 0.05
+const PLOTTED: f32 = 0.19
+const RAISED: f32 = 0.55
+
+/// What every colour becomes.
+struct Recolour {
+    greys: Vec<u32>
+    /// Red goes fastest, then green, then blue. Empty if colours stay.
+    cells: Vec<u32>
+    /// The greys as ink.
+    inked: Vec<u32>
+    ink: Ink
+}
+
+/// Lightness, and how much of green to red and of blue to yellow: see https://bottosson.github.io/posts/oklab.
+@derive(Copy)
+struct Oklab { l: f32, a: f32, b: f32 }
+
+fn to_linear(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) } }
+fn from_linear(v: f32) -> f32 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f32.pow(v, 1.0 / 2.4) - 0.055 } }
+
+fn linear_of(c: [f32; 3]) -> [f32; 3] { [to_linear(c[0]), to_linear(c[1]), to_linear(c[2])] }
+
+/// From red, green and blue of 0 to 1.
+priv fn Oklab.of(c: [f32; 3]) -> Oklab {
+    let light = linear_of(c)
+    let (r, g, b) = (light[0], light[1], light[2])
+    let l = std.f32.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    let m = std.f32.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    let s = std.f32.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    Oklab { l: 0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s, a: 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s, b: 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s }
+}
+
+/// Linear light, which leaves 0 to 1 for a colour that no screen has.
+priv fn Oklab.linear(c: Oklab) -> [f32; 3] {
+    let l = c.l + 0.3963377774 * c.a + 0.2158037573 * c.b
+    let m = c.l - 0.1055613458 * c.a - 0.0638541728 * c.b
+    let s = c.l - 0.0894841775 * c.a - 1.291485548 * c.b
+    let (x, y, z) = (l * l * l, m * m * m, s * s * s)
+    [4.0767416621 * x - 3.3077115913 * y + 0.2309699292 * z, -1.2684380046 * x + 2.6097574011 * y - 0.3413193965 * z, -0.0041960863 * x - 0.7034186147 * y + 1.707614701 * z]
+}
+
+priv fn Oklab.shown(c: Oklab) -> bool {
+    for v in c.linear() { if v < -0.0005 || v > 1.0005 { return false } }
+    true
+}
+
+/// The same lightness and hue, with `k` times the chroma.
+priv fn Oklab.muted(c: Oklab, k: f32) -> Oklab { Oklab { l: c.l, a: c.a * k, b: c.b * k } }
+
+/// The same lightness and hue, with as much of the chroma as a screen can show.
+priv fn Oklab.fitted(c: Oklab) -> Oklab {
+    if c.shown() { return c }
+    let (fits, over): (f32, f32) = (0.0, 1.0)
+    for _step in 0..10 {
+        let k = (fits + over) * 0.5
+        if c.muted(k).shown() { fits = k } else { over = k }
+    }
+    c.muted(fits)
+}
+
+fn channels(rgb: u32) -> [f32; 3] { [((rgb >> 16) & 255).to_f32() / 255.0, ((rgb >> 8) & 255).to_f32() / 255.0, (rgb & 255).to_f32() / 255.0] }
+
+priv fn pixel(c: [f32; 3]) -> u32 {
+    let out: u32 = 0xff000000
+    for i in 0..3 { out |= (std.f32.clamp(c[i], 0.0, 1.0) * 255.0 + 0.5).to_u32() << (i * 8).to_u32() }
+    out
+}
+
+/// What a grey of 0 to 1 becomes: the blend that a letter in the colours of the theme has at a side that covers part of a pixel.
+priv fn blend(page: [f32; 3], text: [f32; 3], grey: f32) -> [f32; 3] {
+    let out = text
+    for i in 0..3 { out[i] += (page[i] - text[i]) * grey }
+    out
+}
+
+priv fn themed(page: [f32; 3], text: [f32; 3], c: [f32; 3]) -> u32 {
+    let from = Oklab.of(c)
+    let chroma = std.f32.hypot(from.a, from.b)
+    // the grey that is as light
+    let grey = std.f32.clamp(from_linear(from.l * from.l * from.l), 0.0, 1.0)
+    let to = Oklab.of(blend(page, text, grey))
+    let tint = 1.0 - std.f32.smoothstep(0.0, VIVID, chroma)
+    let dark = Oklab.of(page).l < Oklab.of(text).l
+    let l = if dark && to.l < RAISED { std.f32.lerp(to.l, RAISED, std.f32.smoothstep(PALE_BOX, PLOTTED, chroma)) } else { to.l }
+    let vivid = Oklab { l, a: to.a * tint + from.a, b: to.b * tint + from.b }
+    let light = vivid.fitted().linear()
+    pixel([from_linear(std.f32.max(light[0], 0.0)), from_linear(std.f32.max(light[1], 0.0)), from_linear(std.f32.max(light[2], 0.0))])
+}
+
+/// Steps of light in the table of `Ink`. Fewer would show in the darkest colours.
+const LIGHTS: u64 = 4096
+
+/// Separates ink from paper of one colour. In linear light, as the graphics card puts them together again.
+struct Ink { paper: [f32; 3], linear: Vec<f32>, encoded: Vec<u32> }
+
+fn Ink.on(paper: [f32; 3]) -> Ink {
+    Ink { paper: linear_of(paper), linear: [to_linear(v.to_f32() / 255.0) for v in 0u32..256], encoded: [(from_linear(v.to_f32() / (LIGHTS - 1).to_f32()) * 255.0 + 0.5).to_u32() for v in 0..LIGHTS] }
+}
+
+/// The thinnest ink that makes an opaque colour on the paper, with alpha apart from the colour. It is no darker than `low` nor
+/// lighter than `high`, which are linear.
+fn Ink.lift(k: Ink, c: u32, low: [f32; 3], high: [f32; 3]) -> u32 {
+    let light: [f32; 3] = [k.linear[(c & 255).to_u64()], k.linear[((c >> 8) & 255).to_u64()], k.linear[((c >> 16) & 255).to_u64()]]
+    let cover: f32 = 0.0
+    for i in 0..3 {
+        let room = (if light[i] < k.paper[i] { low[i] } else { high[i] }) - k.paper[i]
+        if room != 0.0 { cover = std.f32.max(cover, (light[i] - k.paper[i]) / room) }
+    }
+    let alpha = std.num.min<u32>(std.f32.ceil(cover * 255.0 - 0.01).to_u32(), 255)
+    if alpha == 0 { return 0 }
+    let out = alpha << 24
+    for i in 0..3 {
+        let v = k.paper[i] + (light[i] - k.paper[i]) * 255.0 / alpha.to_f32()
+        out |= k.encoded[(std.f32.clamp(v, 0.0, 1.0) * (LIGHTS - 1).to_f32() + 0.5).to_u64()] << (i * 8).to_u32()
+    }
+    out
+}
+
+const NO_LIGHT: [f32; 3] = [0.0; 3]
+const ALL_LIGHT: [f32; 3] = [1.0; 3]
+
+/// The colours that a page has, on white paper.
+fn Recolour.none() -> Recolour {
+    let ink = Ink.on(ALL_LIGHT)
+    let greys = [0xff000000 | v * 0x010101 for v in 0u32..256]
+    let inked = [ink.lift(c, NO_LIGHT, ALL_LIGHT) for c in greys]
+    Recolour { greys, cells: [], inked, ink }
+}
+
+/// For a page and a text of those colours, 0xRRGGBB.
+fn Recolour.to(page: u32, text: u32) -> Recolour needs { std.tasks.Tasks } {
+    let (p, t) = (channels(page), channels(text))
+    let greys = [pixel(blend(p, t, v.to_f32() / 255.0)) for v in 0u32..256]
+    let cells: Vec<u32> = Vec.filled(SIDE * SIDE * SIDE, 0)
+    std.tasks.par_for_chunks_mut(mut cells, SIDE * SIDE) { b, mut slice =>
+        for i in 0..slice.len() {
+            let c: [f32; 3] = [(i % SIDE).to_f32(), (i / SIDE).to_f32(), b.to_f32()]
+            for k in 0..3 { c[k] /= STEPS.to_f32() }
+            slice[i] = themed(p, t, c)
+        }
+    }
+    let ink = Ink.on(p)
+    // the text is solid, and its sides have its colour
+    let solid = linear_of(t)
+    let inked = [ink.lift(c, solid, solid) for c in greys]
+    // paper has the colour of the text too, though none of it is seen: a page that is stretched blends them
+    inked[255] = greys[0] & 0xffffff
+    Recolour { greys, cells, inked, ink }
+}
+
+/// The four channels of `c` by k / 255.
+@inline(always)
+@overflow(wrap)
+priv fn part(c: u32, k: u32) -> u32 {
+    let a = (c & 0xff00ff) * k + 0x800080
+    let b = ((c >> 8) & 0xff00ff) * k + 0x800080
+    (((a + ((a >> 8) & 0xff00ff)) >> 8) & 0xff00ff) | ((b + ((b >> 8) & 0xff00ff)) & 0xff00ff00)
+}
+
+/// The point of the table before a channel, and how far it is to the next one, over 255.
+@inline(always)
+@overflow(wrap)
+priv fn place(v: u32) -> (u64, u32) {
+    if v == 255 { return ((STEPS - 1).to_u64(), 255) }
+    let at = v * STEPS
+    ((at / 255).to_u64(), at % 255)
+}
+
+/// An opaque colour, between the four points of the table that are around it.
+@overflow(wrap)
+fn Recolour.colour(q: Recolour, c: u32) -> u32 {
+    if (c ^ (c >> 8)) & 0xffff == 0 { return q.greys[(c & 255).to_u64()] }
+    let (r, kr) = place(c & 255)
+    let (g, kg) = place((c >> 8) & 255)
+    let (b, kb) = place((c >> 16) & 255)
+    let (dr, dg, db): (u64, u64, u64) = (1, SIDE, SIDE * SIDE)
+    // from the corner next to black to the one next to white, along the channel with most left first
+    let (k0, k1, k2, d0, d1) = if kr >= kg { if kg >= kb { (kr, kg, kb, dr, dg) } else if kr >= kb { (kr, kb, kg, dr, db) } else { (kb, kr, kg, db, dr) } } else if kr >= kb { (kg, kr, kb, dg, dr) } else if kg >= kb { (kg, kb, kr, dg, db) } else { (kb, kg, kr, db, dg) }
+    let at = r * dr + g * dg + b * db
+    let corners = [q.cells[at], q.cells[at + d0], q.cells[at + d0 + d1], q.cells[at + dr + dg + db]]
+    let weights = [255 - k0, k0 - k1, k1 - k2, k2]
+    let (rb, ga): (u32, u32) = (0x800080, 0x800080)
+    for i in 0..4 {
+        rb += (corners[i] & 0xff00ff) * weights[i]
+        ga += ((corners[i] >> 8) & 0xff00ff) * weights[i]
+    }
+    (((rb + ((rb >> 8) & 0xff00ff)) >> 8) & 0xff00ff) | ((ga + ((ga >> 8) & 0xff00ff)) & 0xff00ff00)
+}
+
+/// A pixel with part of a photograph in it, premultiplied: the rest of the pixel changes and the photograph does not.
+/// What is drawn over a photograph counts as part of it, so that a white label stays white.
+@overflow(wrap)
+fn Recolour.beside(q: Recolour, c: u32, photo: u32) -> u32 {
+    let rest = 255 - (photo >> 24)
+    if rest == 0 { return c }
+    let under: u32 = 0xff000000
+    for shift in [0u32, 8, 16] {
+        let (all, mine) = ((c >> shift) & 255, (photo >> shift) & 255)
+        under |= std.num.min<u32>(if all > mine { (all - mine) * 255 / rest } else { 0 }, 255) << shift
+    }
+    (photo & 0xffffff | 0xff000000) + (part(q.colour(under), rest) & 0xffffff)
+}
+
+/// The ink of an opaque colour.
+fn Recolour.inked_of(q: Recolour, c: u32) -> u32 {
+    if (c ^ (c >> 8)) & 0xffff == 0 { return q.inked[(c & 255).to_u64()] }
+    q.ink.lift(if q.cells.len() == 0 { c } else { q.colour(c) }, NO_LIGHT, ALL_LIGHT)
+}
+
+fn Recolour.plain(q: Recolour, mut px: [u32]) {
+    let white = std.simd.u32x8.splat(WHITE)
+    let paper = std.simd.u32x8.splat(q.inked[255])
+    let (last, becomes) = (WHITE, q.inked[255])
+    let i: u64 = 0
+    while i < px.len() {
+        // most of a page is paper
+        if i + 8 <= px.len() && (std.simd.u32x8.load_slice(px, i) == white).bitmask() == 255 {
+            std.simd.u32x8.store_slice(paper, mut px, i)
+            i += 8
+            continue
+        }
+        for k in i..std.num.min<u64>(i + 8, px.len()) {
+            if px[k] != last {
+                last = px[k]
+                becomes = q.inked_of(last)
+            }
+            px[k] = becomes
+        }
+        i += 8
+    }
+}
+
+/// Changes a page that comes in strips. `photos` has the photographs alone in strips of the same size, or nothing.
+fn Recolour.page(q: Recolour, mut strips: Vec<Vec<u32>>, photos: Vec<Vec<u32>>) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut strips, 1) { i, mut one =>
+        if photos.len() == 0 { q.plain(mut one[0]) } else {
+            for k in 0..one[0].len() { one[0][k] = if photos[i][k] >> 24 == 0 { q.inked_of(one[0][k]) } else { q.beside(one[0][k], photos[i][k]) } }
+        }
+    }
+}
+
+/// How far two colours are in the channel where they differ most.
+priv fn apart(a: u32, b: u32) -> u32 {
+    let most: u32 = 0
+    for shift in [0u32, 8, 16] {
+        let (x, y) = ((a >> shift) & 255, (b >> shift) & 255)
+        most = std.num.max<u32>(most, if x > y { x - y } else { y - x })
+    }
+    most
+}
+
+priv fn oklab_of(px: u32) -> Oklab { Oklab.of([(px & 255).to_f32() / 255.0, ((px >> 8) & 255).to_f32() / 255.0, ((px >> 16) & 255).to_f32() / 255.0]) }
+
+test "recolour: white is the page, black the text, and a grey as far between them as it was" {
+    provide { std.tasks.PoolTasks } {
+        for t in [theme_named("Flexoki", false), theme_named("Gruvbox", true)] {
+            let q = Recolour.to(t.page, t.text)
+            assert q.colour(WHITE) == pixel(channels(t.page)) && q.colour(0xff000000) == pixel(channels(t.text))
+            for v in 0u32..256 {
+                let grey = q.colour(0xff000000 | v * 0x010101)
+                assert apart(grey, pixel(blend(channels(t.page), channels(t.text), v.to_f32() / 255.0))) == 0
+                // a colour next to a grey does not jump
+                if v < 255 { assert apart(q.colour(0xff000000 | (v * 0x010101 + 1)), grey) <= 12 }
+            }
+        }
+    }
+}
+
+test "recolour: a colour keeps its hue and can be seen on the page" {
+    // red, green, blue, yellow, cyan, orange, magenta, a dark blue and a dark red, as 0xAABBGGRR
+    let vivid = [0xff0000ffu32, 0xff00ff00, 0xffff0000, 0xff00ffff, 0xffffff00, 0xff00a5ff, 0xffff00ff, 0xff800000, 0xff000080]
+    provide { std.tasks.PoolTasks } {
+        for t in [theme_named("Flexoki", false), theme_named("Gruvbox", true)] {
+            let q = Recolour.to(t.page, t.text)
+            for c in vivid {
+                let (from, to) = (oklab_of(c), oklab_of(q.colour(c)))
+                let turn = std.f32.abs(std.f32.atan2(from.a * to.b - from.b * to.a, from.a * to.a + from.b * to.b))
+                assert turn < 0.12 && std.f32.hypot(to.a, to.b) > 0.05
+                if t.look().is_dark() { assert to.l > 0.5 }
+            }
+        }
+    }
+}
+
+test "recolour: a photograph stays, and only what is around it changes" {
+    provide { std.tasks.PoolTasks } {
+        let q = Recolour.to(0x1d2021, 0xebdbb2)
+        assert q.beside(0xff123456, 0xff123456) == 0xff123456
+        // half a dark photograph over grey leaves half of what the grey becomes
+        assert apart(q.beside(0xff606060, 0x7f202020), part(q.colour(0xff808080), 128) + 0x202020) <= 2
+        // 19 pixels: two whole runs and a rest, with one that is not paper in the second
+        let line: Vec<u32> = Vec.filled(19, WHITE)
+        line[9] = 0xff000000
+        line[18] = 0xff0000ff
+        let kept: Vec<u32> = Vec.filled(19, 0)
+        kept[9] = 0xff000000
+        let (all, with): (Vec<Vec<u32>>, Vec<Vec<u32>>) = ([line.clone()], [line.clone()])
+        q.page(mut all, [])
+        q.page(mut with, [kept])
+        for i in 0..19 {
+            assert all[0][i] == q.inked_of(line[i])
+            assert with[0][i] == (if i == 9 { line[i] } else { q.inked_of(line[i]) })
+        }
+    }
+}
+
+/// What is seen of ink over paper of a colour.
+priv fn Ink.over(k: Ink, ink: u32) -> u32 {
+    let alpha = (ink >> 24).to_f32() / 255.0
+    let out: [f32; 3] = [0.0; 3]
+    for i in 0..3 { out[i] = from_linear(k.paper[i] * (1.0 - alpha) + k.linear[((ink >> (i * 8).to_u32()) & 255).to_u64()] * alpha) }
+    pixel(out)
+}
+
+test "recolour: ink over its paper gives the colours back, paper is clear and text is solid" {
+    provide { std.tasks.PoolTasks } {
+        for q in [Recolour.none(), Recolour.to(0xfffcf0, 0x100f0f), Recolour.to(0x1d2021, 0xebdbb2)] {
+            for v in 0u32..256 { assert apart(q.ink.over(q.inked[v.to_u64()]), q.greys[v.to_u64()]) <= 2 }
+            for i in 0u32..4096 {
+                let c = 0xff000000 | (i & 15) * 17 | ((i >> 4) & 15) * 17 << 8 | ((i >> 8) & 15) * 17 << 16
+                assert apart(q.ink.over(q.inked_of(c)), if q.cells.len() == 0 { c } else { q.colour(c) }) <= 2
+            }
+            assert q.inked[255] >> 24 == 0 && q.inked[0] >> 24 == 255
+        }
+    }
+}

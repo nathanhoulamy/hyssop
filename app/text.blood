@@ -1,0 +1,635 @@
+/// The text of a page and the Vim motions over it. Nothing here knows about windows or processes.
+namespace reader
+
+@derive(Copy)
+struct Letter {
+    u: u32
+    /// In points from the top left corner of the page: left, top, right, bottom.
+    box: [f32; 4]
+}
+
+/// Letters `a..b`, without the line feed that follows them.
+@derive(Copy)
+struct Line {
+    a: u64
+    b: u64
+    box: [f32; 4]
+    /// Size of most of its letters, and where they stand.
+    em: f32 = 1.0
+    base: f32 = 0.0
+    /// It begins a paragraph, a heading, an item of a list...
+    fresh: bool = false
+}
+
+struct Text {
+    letters: Vec<Letter> = []
+    lines: Vec<Line> = []
+    /// Size of most of the page.
+    body: f32 = 1.0
+}
+
+fn height(b: [f32; 4]) -> f32 { b[3] - b[1] }
+fn wide(b: [f32; 4]) -> f32 { b[2] - b[0] }
+fn joined(a: [f32; 4], b: [f32; 4]) -> [f32; 4] { [std.f32.min(a[0], b[0]), std.f32.min(a[1], b[1]), std.f32.max(a[2], b[2]), std.f32.max(a[3], b[3])] }
+/// Where the middle of a box is, across and down.
+fn center(b: [f32; 4]) -> f32 { (b[0] + b[2]) * 0.5 }
+fn center_y(b: [f32; 4]) -> f32 { (b[1] + b[3]) * 0.5 }
+fn by(a: f32, b: f32) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Whether two boxes share most of the height of the lower one.
+fn level(a: [f32; 4], b: [f32; 4]) -> bool { std.f32.min(a[3], b[3]) - std.f32.max(a[1], b[1]) >= std.f32.min(height(a), height(b)) * 0.5 }
+
+/// Whether the line that begins at letter `i` has writing from right to left.
+fn goes_left(raw: Vec<Letter>, i: u64) -> bool {
+    for j in i..raw.len() {
+        if raw[j].u == 10 { return false }
+        if sg.rtl(raw[j].u) { return true }
+    }
+    false
+}
+
+/// The engine gives lines whose letters are in order, but guesses the order of the lines from where they are, and a figure
+/// beside a column can mix them. The order of the content stream is nearly always the one of the author, so the pieces
+/// follow it. `from` is the place of each letter there.
+/// Most programs write a line of Hebrew or Arabic from its left end, so that the content goes against the reading: such a line is only
+/// cut where a column may end.
+/// For the pages written out of order, `go` gives instead the order of the engine: then `from` just counts the letters.
+fn Text.of(raw: Vec<Letter>, from: Vec<u32>) -> Text {
+    let bits: Vec<(u32, u64, u64)> = []
+    let a: u64 = 0
+    let against = false
+    for i in 0..=raw.len() {
+        if i == 0 || raw[i - 1].u == 10 { against = goes_left(raw, i) }
+        let cut = i == raw.len() || raw[i].u == 10
+        if !cut && raw[i].u == 32 && i > a && i + 1 < raw.len() {
+            // a space as wide as a letter is high may be the hole between two columns, and so may one where the content jumps
+            let jump = if from[i + 1] > from[i - 1] { from[i + 1] - from[i - 1] } else { 99 }
+            cut = wide(raw[i].box) >= height(raw[i].box) * 0.95 || jump > 3 && !against
+        }
+        if !cut { continue }
+        if i > a { bits.push((from[a], a, i)) }
+        a = i + 1
+    }
+    bits.sort_by { (p: (u32, u64, u64), q: (u32, u64, u64)) -> Ordering => if p.0 != q.0 { if p.0 < q.0 { .Less } else { .Greater } } else if p.1 < q.1 { .Less } else { .Greater } }
+    let t = Text {}
+    for (_, a, b) in bits {
+        let box = raw[a].box
+        for i in a..b { box = joined(box, raw[i].box) }
+        let n = t.lines.len()
+        if n > 0 {
+            let last = t.lines[n - 1].box
+            // what comes next in the content and touches the line is part of it, even an exponent or a root
+            let near = box[0] - last[2] < height(box) && std.f32.min(last[3], box[3]) - std.f32.max(last[1], box[1]) > std.f32.min(height(last), height(box)) * 0.15
+            if (level(last, box) || near) && box[0] >= last[2] - height(box) * 0.5 {
+                if box[0] - last[2] > height(box) * 0.15 { t.letters.push(Letter { u: 32, box: [last[2], std.f32.max(last[1], box[1]), std.f32.max(box[0], last[2]), std.f32.min(last[3], box[3])] }) }
+                for i in a..b { t.letters.push(raw[i]) }
+                t.lines[n - 1].b = t.letters.len()
+                t.lines[n - 1].box = joined(last, box)
+                continue
+            }
+            let end = t.letters[t.letters.len() - 1].box
+            t.letters.push(Letter { u: 10, box: [end[2], end[1], end[2], end[3]] })
+        }
+        let at = t.letters.len()
+        for i in a..b { t.letters.push(raw[i]) }
+        t.lines.push(Line { a: at, b: t.letters.len(), box })
+    }
+    t.measure()
+    let all: Vec<bool> = [t.begins(k) for k in 0..t.lines.len()]
+    for k in 0..t.lines.len() { t.lines[k].fresh = all[k] }
+    t
+}
+
+fn middle(mut v: Vec<f32>) -> f32 {
+    if v.len() == 0 { return 0.0 }
+    v.sort_by { (a: f32, b: f32) -> Ordering => by(a, b) }
+    v[v.len() / 2]
+}
+
+fn Text.measure(mut t: Text) {
+    let all: Vec<f32> = [height(l.box) for l in t.letters]
+    t.body = middle(mut all)
+    for k in 0..t.lines.len() {
+        let l = t.lines[k]
+        let em: Vec<f32> = []
+        for i in l.a..l.b { if t.letters[i].u != 32 { em.push(height(t.letters[i].box)) } }
+        let size = middle(mut em)
+        let base: Vec<f32> = []
+        for i in l.a..l.b { if t.letters[i].u != 32 && height(t.letters[i].box) > size * 0.9 { base.push(t.letters[i].box[3]) } }
+        t.lines[k].em = std.f32.max(size, 0.1)
+        t.lines[k].base = middle(mut base)
+    }
+}
+
+/// Whether two lines are one above the other in the same column.
+fn below(p: Line, l: Line) -> bool {
+    l.base > p.base + p.em * 0.3 && std.f32.min(p.box[2], l.box[2]) - std.f32.max(p.box[0], l.box[0]) > std.f32.min(wide(p.box), wide(l.box)) * 0.3
+}
+
+/// Sides of the column where line `k` is: those of the lines around it that are of its size.
+fn Text.column(t: Text, k: u64) -> (f32, f32) {
+    let l = t.lines[k]
+    let x0 = l.box[0]
+    let x1 = l.box[2]
+    for up in [true, false] {
+        let j = k
+        for _n in 0..12 {
+            if up && j == 0 || !up && j + 1 >= t.lines.len() { break }
+            let next = if up { j - 1 } else { j + 1 }
+            let (p, q) = if up { (t.lines[next], t.lines[j]) } else { (t.lines[j], t.lines[next]) }
+            if !below(p, q) || q.base - p.base > l.em * 6.0 { break }
+            j = next
+            if std.f32.abs(t.lines[j].em / l.em - 1.0) > 0.12 { continue }
+            x0 = std.f32.min(x0, t.lines[j].box[0])
+            x1 = std.f32.max(x1, t.lines[j].box[2])
+        }
+    }
+    (x0, x1)
+}
+
+/// The usual distance between lines around line `k`, in ems.
+fn Text.leading(t: Text, k: u64) -> f32 {
+    let all: Vec<f32> = []
+    for j in 1..t.lines.len() {
+        if below(t.lines[j - 1], t.lines[j]) && std.f32.abs(t.lines[j].em / t.lines[k].em - 1.0) < 0.05 && std.f32.abs(t.lines[j - 1].em / t.lines[k].em - 1.0) < 0.05 { all.push((t.lines[j].base - t.lines[j - 1].base) / t.lines[k].em) }
+    }
+    if all.len() < 3 { return 1.25 }
+    // gaps and formulas only make it larger
+    all.sort_by { (a: f32, b: f32) -> Ordering => by(a, b) }
+    std.f32.clamp(all[all.len() / 3], 0.9, 2.5)
+}
+
+fn opener(u: u32) -> bool { u == '(' || u == '[' || u == 34 || u == 39 || u == 0x201c || u == 0x2018 || u == 0xab }
+fn closer(u: u32) -> bool { u == ')' || u == ']' || u == 34 || u == 39 || u == 0x201d || u == 0x2019 || u == 0xbb }
+fn digit(u: u32) -> bool { u >= 48 && u <= 57 }
+fn lower(u: u32) -> bool { u >= 97 && u <= 122 || u >= 0xdf && u <= 0xff && u != 0xf7 || u >= 0x3b1 && u <= 0x3c9 || u >= 0xfb00 && u <= 0xfb06 }
+fn upper(u: u32) -> bool { u >= 65 && u <= 90 || u >= 0xc0 && u <= 0xde && u != 0xd7 }
+/// The kinds of Vim, with its own ideas of what is a letter: 0 blank, 1 signs, 2 letters.
+fn kind(u: u32) -> u8 {
+    if u <= 32 || u == 0xa0 { return 0 }
+    if u < 128 { return if digit(u) || upper(u) || u == 95 || u >= 97 && u <= 122 { 2 } else { 1 } }
+    if u < 0xc0 && u != 0xaa && u != 0xb5 && u != 0xba || u >= 0x2000 && u < 0x2070 || u >= 0x20a0 && u < 0x2c00 || u >= 0x3000 && u < 0x3005 || u >= 0xe000 && u < 0xf900 || u == 0xfffd { 1 } else { 2 }
+}
+
+/// A formula on a line of its own: hardly any word, and a sign that only formulas have.
+fn Text.formula(t: Text, k: u64) -> bool {
+    let l = t.lines[k]
+    let words: u64 = 0
+    let run: u64 = 0
+    let sign = false
+    for i in l.a..l.b {
+        let u = t.letters[i].u
+        run = if upper(u) || lower(u) && u < 0x300 { run + 1 } else { 0 }
+        if run == 4 { words += 1 }
+        sign = sign || u == '=' || u == '<' || u == '>' || u == '+' || u == 0x2212 || u >= 0x2190 && u < 0x22ff
+    }
+    let (x0, x1) = t.column(k)
+    // what begins with a word at the side of the column is prose, full of signs as it may be
+    let word = upper(t.letters[l.a].u) && l.b - l.a > 4 && lower(t.letters[l.a + 1].u) && lower(t.letters[l.a + 2].u) && lower(t.letters[l.a + 3].u)
+    if word && l.box[0] < x0 + l.em * 0.5 { return false }
+    // set apart from both sides of the column, some words are allowed
+    sign && (words < 3 || words < 6 && l.box[0] > x0 + l.em * 3.0 && l.box[2] < x1 - l.em * 3.0)
+}
+
+/// Whether there is a word in it, of three letters at least.
+fn Text.wordy(t: Text, l: Line) -> bool {
+    let run: u64 = 0
+    for i in l.a..l.b {
+        let u = t.letters[i].u
+        run = if kind(u) == 2 && !digit(u) { run + 1 } else { 0 }
+        if run == 3 || u >= 0x2e80 && run > 0 { return true }
+    }
+    false
+}
+
+/// Whether line `k` is nothing to stop at: a number of a page or of a formula, a label inside a figure, writing that goes up.
+fn Text.minor(t: Text, k: u64) -> bool {
+    let l = t.lines[k]
+    if l.b - l.a > 3 && height(l.box) > wide(l.box) { return true }
+    if !t.wordy(l) { return true }
+    if l.em > t.body * 0.93 { return false }
+    // small and short, and nothing goes on under it
+    l.b - l.a < 24 && (k + 1 == t.lines.len() || !below(l, t.lines[k + 1]) || t.lines[k + 1].b - t.lines[k + 1].a < 24 || t.lines[k + 1].em > l.em * 1.08)
+}
+
+/// Whether it begins like `[12] `, as the items of a bibliography.
+fn Text.numbered(t: Text, l: Line) -> bool {
+    let i = l.a + 1
+    while i < l.b && digit(t.letters[i].u) { i += 1 }
+    t.letters[l.a].u == '[' && i > l.a + 1 && i + 1 < l.b && t.letters[i].u == ']' && t.letters[i + 1].u == 32
+}
+
+/// Whether line `k` begins something: a paragraph, a heading, an item. A paragraph that goes on after a formula, or in the
+/// next column, does not begin there.
+fn Text.begins(t: Text, k: u64) -> bool {
+    let l = t.lines[k]
+    let first = t.letters[l.a].u
+    if lower(first) || t.minor(k) { return false }
+    if k == 0 { return true }
+    let p = t.lines[k - 1]
+    let (x0, x1) = t.column(k)
+    let (_, p1) = t.column(k - 1)
+    let inside = l.box[0] > x0 + l.em * 0.7
+    let short = p.box[2] < p1 - p.em * 2.0
+    let end = t.ends_sentence(p.b)
+    // more of the same line, too far to be joined
+    if level(p.box, l.box) && l.box[0] > p.box[0] && l.box[0] - p.box[2] < l.em * 2.0 { return false }
+    // the next column after a footnote or a caption
+    if !below(p, l) && p.em < t.body * 0.95 && std.f32.abs(l.em / t.body - 1.0) < 0.05 { return inside }
+    if std.f32.abs(l.em / p.em - 1.0) > 0.08 && !t.formula(k) && !t.formula(k - 1) { return true }
+    // the marks of a list
+    if first == 0x2022 || first == 0x2023 || first == 0x25aa || first == 0x25cf { return true }
+    if t.numbered(l) && (short || end) { return true }
+    if t.formula(k) { return false }
+    if !below(p, l) { return inside || short && end }
+    let far = l.base - p.base > l.em * t.leading(k) * 1.3
+    if (t.formula(k - 1) || !t.wordy(p)) && p.box[0] > x0 + l.em * 3.0 { return inside }
+    if far { return true }
+    // an indent, that the next line does not have
+    if inside && p.box[0] < l.box[0] - l.em * 0.5 {
+        if t.numbered(p) { return false }
+        if k + 1 == t.lines.len() { return true }
+        let n = t.lines[k + 1]
+        return !below(l, n) || n.box[0] < l.box[0] - l.em * 0.5 || end && short
+    }
+    end && short && l.box[2] > x1 - (x1 - x0) * 0.3
+}
+
+/// Whether what ends at `b` ends with a full stop or the like.
+fn Text.ends_sentence(t: Text, b: u64) -> bool {
+    let i = b
+    while i > 0 {
+        i -= 1
+        let u = t.letters[i].u
+        if u == 32 || u == 10 || closer(u) || digit(u) { continue }
+        return u == '.' || u == '!' || u == '?' || u == ':'
+    }
+    false
+}
+
+/// Whether a word is cut at the hyphen `i` and goes on in the next line.
+fn Text.cut(t: Text, i: u64) -> bool {
+    let u = t.letters[i].u
+    (u == '-' || u == 0x2010 || u == 0xad) && i > 0 && i + 2 < t.letters.len() && t.letters[i + 1].u == 10 && kind(t.letters[i - 1].u) == 2 && lower(t.letters[i + 2].u)
+}
+
+/// The first letter of the word at letter `i`.
+fn Text.word_start(t: Text, i: u64) -> u64 {
+    let a = i
+    while a > 0 && t.kind_at(a) == 2 && t.kind_at(a - 1) == 2 { a -= 1 }
+    a
+}
+
+/// The kind of letter `i`. A word cut at the end of a line is one word, with its hyphen and the line feed.
+fn Text.kind_at(t: Text, i: u64) -> u8 { if t.cut(i) || i > 0 && t.letters[i].u == 10 && t.cut(i - 1) { 2 } else { kind(t.letters[i].u) } }
+
+fn Text.starts_word(t: Text, i: u64) -> bool {
+    let k = t.kind_at(i)
+    k != 0 && (i == 0 || t.kind_at(i - 1) != k)
+}
+
+fn Text.ends_word(t: Text, i: u64) -> bool {
+    let k = t.kind_at(i)
+    k != 0 && (i + 1 == t.letters.len() || t.kind_at(i + 1) != k)
+}
+
+fn Text.line_of(t: Text, i: u64) -> u64 {
+    let k: u64 = 0
+    while k + 1 < t.lines.len() && t.lines[k + 1].a <= i { k += 1 }
+    k
+}
+
+fn is_among(word: str, words: [str]) -> bool {
+    for w in words { if w == word { return true } }
+    false
+}
+
+/// Whether the word that ends with the full stop `i` is short for something, or the initial of a name.
+fn Text.shortened(t: Text, i: u64) -> bool {
+    let word = ""
+    let a = i
+    while a > 0 && (kind(t.letters[a - 1].u) == 2 || t.letters[a - 1].u == '.') { a -= 1 }
+    if i - a > 6 { return false }
+    if i == a + 1 && upper(t.letters[a].u) { return true }
+    for j in a..i { std.text.push_char(mut word, std.text.Char(t.letters[j].u)) }
+    is_among(word, ["Fig", "Figs", "fig", "Eq", "Eqs", "eq", "Eqn", "Sec", "Secs", "Sect", "Ref", "Refs", "Tab", "Ch", "Chap", "App", "Thm", "Prop", "Def", "Lem", "Cor", "No", "Vol", "vol", "pp", "p", "ed", "eds", "al", "e.g", "i.e", "cf", "Cf", "vs", "etc", "resp", "approx", "viz", "w.r.t", "a.k.a", "Dr", "Mr", "Mrs", "Ms", "Prof", "St", "Jr", "Inc", "Ltd", "U.S", "Ph.D"])
+}
+
+/// Whether the full stop `i` ends the number of an item or of a heading, such as `2.`, `1.1.` or `IV.` at the start of a line.
+fn Text.is_label(t: Text, i: u64) -> bool {
+    for j in t.lines[t.line_of(i)].a..i {
+        let u = t.letters[j].u
+        if !digit(u) && u != '.' && u != 'I' && u != 'V' && u != 'X' { return false }
+    }
+    true
+}
+
+/// Whether what begins at `i` is a word that opens sentences and is no name.
+fn Text.opens(t: Text, i: u64) -> bool {
+    let word = ""
+    let j = i
+    while j < t.letters.len() && j < i + 9 && kind(t.letters[j].u) == 2 {
+        std.text.push_char(mut word, std.text.Char(t.letters[j].u))
+        j += 1
+    }
+    is_among(word, ["The", "We", "This", "These", "That", "Those", "There", "Then", "They", "In", "It", "Its", "If", "For", "From", "Let", "To", "On", "Our", "By", "As", "At", "An", "And", "But", "So", "Since", "Such", "When", "While", "With", "However", "Here", "Hence", "Thus", "Now", "Note", "One", "Each", "Both", "Also", "All", "Suppose", "Show", "What", "Which", "Where", "How"])
+}
+
+/// Whether a sentence begins at `i`, as in Vim: a paragraph, or what follows `.`, `!` or `?` and a blank. Papers are full of
+/// "Fig. 3" and "J. Smith", so here a small letter or a digit begins none, and after an abbreviation only a word like "The" does.
+fn Text.starts_sentence(t: Text, i: u64) -> bool {
+    if kind(t.letters[i].u) == 0 { return false }
+    if i == 0 || t.letters[i - 1].u == 10 { if t.lines[t.line_of(i)].fresh { return true } }
+    if i == 0 || kind(t.letters[i - 1].u) != 0 { return false }
+    let first = i
+    while first + 1 < t.letters.len() && opener(t.letters[first].u) { first += 1 }
+    if lower(t.letters[first].u) || kind(t.letters[first].u) != 2 || digit(t.letters[first].u) { return false }
+    let j = i
+    let note = false
+    while j > 0 {
+        j -= 1
+        let u = t.letters[j].u
+        if kind(u) == 0 {
+            // a number that stands alone is the one of a heading
+            if note { return false }
+            continue
+        }
+        if closer(u) { continue }
+        // the number of a note, or of a citation, just after the stop
+        if digit(u) {
+            note = true
+            continue
+        }
+        if u != '.' && u != '!' && u != '?' { return false }
+        if note && j > 0 && digit(t.letters[j - 1].u) { return false }
+        return u != '.' || !t.is_label(j) && (!t.shortened(j) || t.opens(first))
+    }
+    false
+}
+
+/// The motions of Vim: `w b e j k } { ) ( h l 0 $`.
+@derive(Copy, Eq)
+enum Motion { Word, Back, End, Down, Up, Next, Prev, NextSentence, PrevSentence, Left, Right, First, Last }
+
+fn Motion.forward(m: Motion) -> bool { m is .Word | .End | .Down | .Next | .NextSentence }
+
+/// Whether it never leaves its line.
+fn Motion.in_line(m: Motion) -> bool { m is .Left | .Right | .First | .Last }
+
+/// Where the motion goes from letter `i`, or none if it leaves the page. From `.None` it enters the page, from its top if
+/// it goes forward. `x` is where the lines are gone through.
+fn Text.move_by(t: Text, m: Motion, i: Option<u64>, x: f32) -> Option<u64> {
+    let n = t.letters.len()
+    if n == 0 { return .None }
+    match m {
+        .Word | .End => {
+            for j in (if i is .Some(k) { k + 1 } else { 0 })..n { if if m is .Word { t.starts_word(j) } else { t.ends_word(j) } { return .Some(j) } }
+            .None
+        }
+        .Back => {
+            let j = i ?? n
+            while j > 0 {
+                j -= 1
+                if t.starts_word(j) { return .Some(j) }
+            }
+            .None
+        }
+        .Next => {
+            for l in t.lines { if l.fresh && (if i is .Some(k) { l.a > k } else { true }) { return .Some(l.a) } }
+            .None
+        }
+        .Prev => {
+            let got: Option<u64> = .None
+            for l in t.lines { if l.fresh && (if i is .Some(k) { l.a < k } else { true }) { got = .Some(l.a) } }
+            got
+        }
+        .NextSentence => {
+            for j in (if i is .Some(k) { k + 1 } else { 0 })..n { if t.starts_sentence(j) { return .Some(j) } }
+            .None
+        }
+        .PrevSentence => {
+            let j = i ?? n
+            while j > 0 {
+                j -= 1
+                if t.starts_sentence(j) { return .Some(j) }
+            }
+            .None
+        }
+        // these stay in the line
+        .Left | .Right | .First | .Last => {
+            let at = i ?? 0
+            let l = t.lines[t.line_of(at)]
+            .Some(if m is .First { l.a } else if m is .Last { l.b - 1 } else if m is .Left { std.num.max(at, l.a + 1) - 1 } else { std.num.min(at + 1, l.b - 1) })
+        }
+        .Down | .Up => {
+            let k: u64 = 0
+            if i is .Some(at) {
+                let now = t.line_of(at)
+                if m is .Down && now + 1 >= t.lines.len() || m is .Up && now == 0 { return .None }
+                k = if m is .Down { now + 1 } else { now - 1 }
+            } else if m is .Up { k = t.lines.len() - 1 }
+            .Some(t.nearest(t.lines[k], x))
+        }
+    }
+}
+
+/// The letter of a line that is under `x`, or the nearest one.
+fn Text.nearest(t: Text, l: Line, x: f32) -> u64 {
+    let best = l.a
+    let least: f32 = 3e38
+    for i in l.a..l.b {
+        let b = t.letters[i].box
+        if t.letters[i].u == 32 { continue }
+        let far = if x < b[0] { b[0] - x } else if x > b[2] { x - b[2] } else { 0.0 }
+        if far < least {
+            least = far
+            best = i
+        }
+    }
+    best
+}
+
+/// The first letter of the first line that is not above a height.
+fn Text.first_below(t: Text, y: f32) -> Option<u64> {
+    for l in t.lines { if l.box[1] >= y - 0.5 { return .Some(l.a) } }
+    .None
+}
+
+/// The letter nearest to a point of the page.
+fn Text.near(t: Text, x: f32, y: f32) -> u64 {
+    let best: u64 = 0
+    let least: f32 = 3e38
+    for k in 0..t.lines.len() {
+        let b = t.lines[k].box
+        // a line beside the point is nearer than one under it
+        let far = std.f32.max(std.f32.max(b[0] - x, x - b[2]), 0.0) + 3.0 * std.f32.max(std.f32.max(b[1] - y, y - b[3]), 0.0)
+        if far < least {
+            least = far
+            best = k
+        }
+    }
+    t.nearest(t.lines[best], x)
+}
+
+/// What is chosen from letter `a` to `b`, both included: of each line, its letters `.0 .. .1`. `whole` takes all of the lines.
+fn Text.select_range(t: Text, a: u64, b: u64, whole: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for l in t.lines {
+        if l.b <= a || l.a > b { continue }
+        out.push(if whole { (l.a, l.b) } else { (std.num.max(l.a, a), std.num.min(l.b, b + 1)) })
+    }
+    out
+}
+
+/// The box around letters `.0 .. .1`.
+fn Text.box_around(t: Text, letters: (u64, u64)) -> [f32; 4] {
+    let box = t.letters[letters.0].box
+    for i in letters.0..letters.1 { box = joined(box, t.letters[i].box) }
+    box
+}
+
+/// What is chosen by a rectangle.
+fn Text.select_block(t: Text, r: [f32; 4]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for l in t.lines {
+        let y = l.base - l.em * 0.5
+        if y < r[1] || y > r[3] { continue }
+        let a = l.b
+        let b = l.a
+        for i in l.a..l.b {
+            let x = (t.letters[i].box[0] + t.letters[i].box[2]) * 0.5
+            if x < r[0] || x > r[2] { continue }
+            a = std.num.min(a, i)
+            b = i + 1
+        }
+        if a < b { out.push((a, b)) }
+    }
+    out
+}
+
+/// The letters of one of the ligatures U+FB00 to U+FB06.
+fn ligature(u: u32) -> str { ["ff", "fi", "fl", "ffi", "ffl", "st", "st"][(u - 0xfb00).to_u64()].clone() }
+
+/// Adds what is chosen to a copy. If it flows, the lines of a paragraph become one, and the words cut between them whole.
+/// ponytail: "well-" at the end of a line loses its hyphen too; only a dictionary knows which ones are to stay.
+fn Text.append_copy(t: Text, all: [(u64, u64)], flow: bool, mut out: Vec<u32>) {
+    for (a, b) in all {
+        let n = out.len()
+        if n > 0 {
+            let u = out[n - 1]
+            if flow && n > 1 && (u == '-' || u == 0x2010 || u == 0xad) && kind(out[n - 2]) == 2 && lower(t.letters[a].u) {
+                let _ = out.try_pop()
+            } else {
+                let l = t.lines[t.line_of(a)]
+                out.push(if !flow || l.fresh && l.a == a { 10 } else { 32 })
+            }
+        }
+        let end = b
+        while end > a && kind(t.letters[end - 1].u) == 0 { end -= 1 }
+        for i in a..end {
+            let u = t.letters[i].u
+            if u >= 0xfb00 && u <= 0xfb06 {
+                for c in letters_of(ligature(u)) { out.push(c) }
+            } else { out.push(if u == 0xa0 { 32 } else { u }) }
+        }
+    }
+}
+
+/// Points at the top of a page where a running title is.
+const HEADER: f32 = 62.0
+/// The bottom of the running title: the first line of the page, if it is near the edge and apart from the rest.
+fn Text.running_title(t: Text) -> f32 {
+    let first: u64 = 0
+    for k in 1..t.lines.len() { if t.lines[k].box[1] < t.lines[first].box[1] { first = k } }
+    if t.lines.len() == 0 { return 0.0 }
+    let bottom = t.lines[first].box[3]
+    if bottom > HEADER { return 0.0 }
+    // what is beside it, or its second line
+    for _n in 0..2 { for l in t.lines { if l.box[1] < bottom && l.box[3] < HEADER { bottom = std.f32.max(bottom, l.box[3]) } } }
+    let room: f32 = 1000.0
+    for l in t.lines { if l.box[3] > bottom { room = std.f32.min(room, l.box[1] - bottom) } }
+    if room > t.lines[first].em * 0.8 { bottom } else { 0.0 }
+}
+
+fn letters_of(s: str) -> Vec<u32> { [c.to_u64().to_u32() for c in s.chars()] }
+fn string_of(letters: [u32]) -> str {
+    let out = ""
+    for u in letters { std.text.push_char(mut out, std.text.Char(u)) }
+    out
+}
+
+priv fn Text.trail(t: Text, m: Motion, start: u64) -> str {
+    let out = ""
+    let at = t.move_by(m, .Some(start), 0.0)
+    while at is .Some(i) {
+        std.text.push_char(mut out, std.text.Char(t.letters[i].u))
+        at = t.move_by(m, .Some(i), 0.0)
+    }
+    out
+}
+
+test "text: words stop where Vim stops, and a word cut by the end of a line is one" {
+    let t = said([("The inter-", 0.0, 0.0), ("national well-known f(x), y.", 0.0, 12.0)])
+    assert t.trail(.Word, 0) == "iw-kf(x)y."
+    assert t.trail(.End, 0) == "ell-nf(x,y."
+    assert t.trail(.Back, t.letters.len() - 1) == "y)x(fk-wiT"
+}
+
+test "text: a paragraph begins with an indent or a gap, not after a formula" {
+    let full = "xxxx xxxx xxxx xxxx xxxx xxxx xxxx xxxx."
+    let t = said([(full.clone(), 0.0, 0.0), (full.clone(), 0.0, 12.0), ("Indented xx xxxx xxxx xxxx xxxx xxxx.", 15.0, 24.0), (full.clone(), 0.0, 36.0), ("a = b + c", 80.0, 56.0), ("where it goes on xxxx xxxx xxxx xxxx xxx.", 0.0, 76.0), ("Gap xxxx xxxx xxxx xxxx xxxx xxxx xxxxxx.", 0.0, 100.0)])
+    assert t.trail(.Next, 0) == "IG"
+    assert t.trail(.Prev, t.letters.len() - 1) == "GI"
+}
+
+test "text: the order is the one of the content, and columns are not mixed" {
+    // the engine gives both columns as one line, with a wide space between them
+    let raw: Vec<Letter> = []
+    let from: Vec<u32> = []
+    let all: Vec<(u32, f32, f32, u32)> = [(65, 0.0, 0.0, 0), (32, 5.0, 0.0, 0), (67, 100.0, 0.0, 2), (10, 105.0, 0.0, 0), (66, 0.0, 12.0, 1), (32, 5.0, 12.0, 0), (68, 100.0, 12.0, 3), (10, 105.0, 12.0, 0)]
+    for (u, x, y, f) in all {
+        raw.push(Letter { u, box: [x, y, if u == 32 { 100.0 } else { x + 5.0 }, y + 10.0] })
+        from.push(f)
+    }
+    let t = Text.of(raw, from)
+    let s = ""
+    for l in t.letters { std.text.push_char(mut s, std.text.Char(l.u)) }
+    assert s == "A\nB\nC\nD"
+}
+
+test "text: a line from right to left stays in the order in which it is read" {
+    // alef bet, 12, gimel dalet: written from the left end, with the number in its own direction
+    let raw: Vec<Letter> = []
+    let from: Vec<u32> = []
+    for (u, at) in [(0x5d0u32, 7u32), (0x5d1, 6), (32, 0), (49, 3), (50, 4), (32, 0), (0x5d2, 1), (0x5d3, 0), (10, 0)] {
+        raw.push(Letter { u, box: [at.to_f32() * 5.0, 0.0, at.to_f32() * 5.0 + 5.0, 10.0] })
+        from.push(at)
+    }
+    let t = Text.of(raw, from)
+    assert t.lines.len() == 1 && [l.u for l in t.letters] == [0x5d0, 0x5d1, 32, 49, 50, 32, 0x5d2, 0x5d3]
+}
+
+test "text: a sentence begins after a stop, but not after an abbreviation or an initial" {
+    let t = said([("As in Fig. 3 of J. Smith et al. (see Eq. Four) it", 0.0, 0.0), ("is 3.5 GHz. Yes (or no.) \"Quoted!\" But for all X. We", 0.0, 12.0), ("cite.12 Good e.g. Paris, end? No", 0.0, 24.0)])
+    assert t.trail(.NextSentence, 0) == "Y\"BWGN"
+    assert t.trail(.PrevSentence, t.letters.len() - 1) == "NGWB\"YA"
+    let headings = said([("Now x. Then", 0.0, 0.0), ("1. Item", 0.0, 12.0), ("goes on. 4 Why", 0.0, 24.0)])
+    assert headings.trail(.NextSentence, 0) == "T"
+}
+
+priv fn Text.copied(t: Text, all: [(u64, u64)], flow: bool) -> str {
+    let got: Vec<u32> = []
+    t.append_copy(all, flow, mut got)
+    string_of(got.view_of())
+}
+
+test "text: a copy joins the lines of a paragraph, or keeps them, or takes a column" {
+    let t = said([("The inter-", 0.0, 0.0), ("national \u{fb01}eld", 0.0, 12.0), ("ends.", 0.0, 24.0), ("Far away", 0.0, 60.0)])
+    let last = t.letters.len() - 1
+    assert t.copied(t.select_range(4, last, false), true) == "international field ends.\nFar away"
+    assert t.copied(t.select_range(4, 12, true), false) == "The inter-\nnational \u{fb01}eld".replace("\u{fb01}", "fi")
+    assert t.copied(t.select_block([0.0, 0.0, 15.0, 34.0]), false) == "The\nnat\nend"
+    assert t.near(1000.0, 61.0) == last
+    assert t.move_by(.Last, .Some(2), 0.0) == .Some(9)
+    assert t.move_by(.Right, .Some(9), 0.0) == .Some(9)
+}

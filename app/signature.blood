@@ -1,0 +1,112 @@
+/// Whether a document is signed, and has not been changed since: what is added at its end then makes other readers say that it was.
+/// Nothing is said about whether a signature is genuine. It runs in the engine process.
+namespace reader.engine
+
+/// Fields that are looked at for signatures, and how deep they may lie in one another. The longest forms have some thousands.
+const MOST_FIELDS: u64 = 50_000
+const DEEPEST_FIELD: u64 = 32
+
+/// Fields that are in the same one, or the outermost, with what they have from it.
+@derive(Copy)
+struct FieldGroup { fields: sg.Obj, signs: bool = false, value: sg.Obj = sg.Obj {}, depth: u64 = 0 }
+
+/// What a save takes from this document, if anything. Those without a form or rights are not looked into.
+fn seal_of(mut d: sg.Doc) -> Option<reader.Seal> {
+    let root = d.trail("Root")
+    if d.st.raw(root, "AcroForm").is_null() && d.st.raw(root, "Perms").is_null() { return .None }
+    // apart, as `d` would do a repair for a field that is broken, and draw other pages after it
+    let apart = sg.Doc.open_strict(d.file)
+    let end = apart.file.len()
+    while end > 0 && sg.is_space(apart.file[end - 1]) { end -= 1 }
+    let rights = apart.get(apart.trail("Root"), "Perms")
+    let certificate = apart.get(rights, "DocMDP")
+    let signatures = signed_fields(mut apart)
+    for s in [certificate, apart.get(rights, "UR3")] { if !s.is_null() { signatures.push(s) } }
+    for s in signatures { if reaches(mut apart, s, end) { return .Some(if certificate.is_null() { .Signed } else { .Certified }) } }
+    .None
+}
+
+/// The values of the fields for signatures that have one.
+fn signed_fields(mut d: sg.Doc) -> Vec<sg.Obj> {
+    let out: Vec<sg.Obj> = []
+    let form = d.get(d.trail("Root"), "AcroForm")
+    let todo: Vec<FieldGroup> = [FieldGroup { fields: d.get(form, "Fields") }]
+    let seen: u64 = 0
+    while todo.try_pop() is .Some(group) {
+        for i in 0..if group.fields.k == sg.ARR { group.fields.a.to_u64() } else { 0 } {
+            seen += 1
+            if seen > MOST_FIELDS { return out }
+            let field = d.at(group.fields, i)
+            let (kind, value, kids) = (d.get(field, "FT"), d.get(field, "V"), d.get(field, "Kids"))
+            // a field has what it does not say from the one that it is in
+            let signs = if kind.is_null() { group.signs } else { d.is(kind, "Sig") }
+            if value.is_null() { value = group.value }
+            if signs && !value.is_null() { out.push(value) }
+            if kids.k == sg.ARR && group.depth < DEEPEST_FIELD { todo.push(FieldGroup { fields: kids, signs, value, depth: group.depth + 1 }) }
+        }
+    }
+    out
+}
+
+/// Whether a signature is for all of the file up to `end`, so that nothing was added after it. One that does not say so in the usual
+/// way, as two parts with itself between them, is taken for one that is: to ask in vain does no harm.
+fn reaches(mut d: sg.Doc, signature: sg.Obj, end: u64) -> bool {
+    let range = d.get(signature, "ByteRange")
+    if range.k != sg.ARR || range.a != 4 { return true }
+    let v: [u64; 4] = [0; 4]
+    for i in 0..4 {
+        let n = d.at(range, i)
+        if n.k != sg.INT || n.int() < 0 || n.int().to_u64() > d.file.len() { return true }
+        v[i] = n.int().to_u64()
+    }
+    let is_usual = v[0] == 0 && v[1] > 0 && v[2] > v[1] && v[3] > 0
+    !is_usual || v[2] + v[3] >= end
+}
+
+/// What is seen in a document with this in its catalog, these objects from 4 on, with `|` between them, and with `more` behind its end.
+priv fn seal_in(catalog: str, objects: str, more: str) -> Option<reader.Seal> {
+    let all: Vec<str> = ["<</Type/Catalog/Pages 2 0 R$catalog>>", "<</Type/Pages/Count 1/Kids[3 0 R]/MediaBox[0 0 9 9]>>", "<</Type/Page/Parent 2 0 R>>"]
+    for o in objects.split("|") { if o.len > 0 { all.push(o.clone()) } }
+    let file = sample_file(all, false)
+    // stands for the length of the second part, as many digits as it takes
+    let text = str.from_utf8(file) ?? ""
+    text = text.replace("REST", "${padded(file.len() - 20, 4)}")
+    let d = sg.Doc.open(std.bytes.of_str("$text$more"))
+    let seal = seal_of(mut d)
+    assert !d.repaired && d.page_count() == 1
+    seal
+}
+
+test "signature: a field with a value is one, wherever it says so, and rights and certificates are too" {
+    let whole = "<</Type/Sig/ByteRange[0 10 20 REST]>>"
+    assert seal_in("", "", "") is .None && seal_in("/AcroForm<</Fields[]>>", "", "") is .None && seal_in("/Perms<<>>", "", "") is .None
+    for (catalog, objects) in [
+        ("/AcroForm<</Fields[<</FT/Sig/V 4 0 R>>]>>", whole.clone())
+        ("/AcroForm 5 0 R", "$whole|<</Fields[<</FT/Tx/V(a)>><</Kids[<</FT/Sig/T(b)/V 4 0 R>>]>>]>>")
+        ("/AcroForm<</Fields 5 0 R>>", "$whole|[<</FT/Sig/Kids[<</V 4 0 R>>]>>]")
+        ("/AcroForm<</Fields[<</V 4 0 R/Kids[<</FT/Sig>>]>>]>>", whole.clone())
+        ("/Perms<</UR3 4 0 R>>", whole.clone())
+    ] { assert seal_in(catalog, objects, "") == .Some(.Signed) && seal_in(catalog, objects, " \r\n\0") == .Some(.Signed) && seal_in(catalog, objects, "\nmore") is .None }
+    assert seal_in("/Perms 5 0 R", "$whole|<</DocMDP 4 0 R>>", "") == .Some(.Certified)
+    // an empty field, a text, and a value that leads nowhere
+    for field in ["/FT/Sig", "/FT/Tx/V 4 0 R", "/FT/Sig/V 99 0 R", "/FT/Sig/V null", "/FT/Btn/Kids[<</V 4 0 R>>]"] { assert seal_in("/AcroForm<</Fields[<<$field>>]>>", whole, "") is .None }
+}
+
+test "signature: one that is not the last thing in the file has nothing to lose, unless its range makes no sense" {
+    let field = "/AcroForm<</Fields[<</FT/Sig/V 4 0 R>><</FT/Sig/V 5 0 R>>]>>"
+    let (old, whole) = ("<</ByteRange[0 10 20 30]>>", "<</ByteRange[0 10 20 REST]>>")
+    assert seal_in(field, "$old|$old", "") is .None
+    // one of two is enough, and a certificate is told by its name
+    assert seal_in(field, "$old|$whole", "") == .Some(.Signed) && seal_in("$field/Perms<</DocMDP 4 0 R>>", "$old|$whole", "") == .Some(.Certified)
+    assert seal_in("$field/Perms<</DocMDP 4 0 R>>", "$old|$old", "") is .None
+    for range in ["", "/ByteRange 7", "/ByteRange[]", "/ByteRange[0 10 20]", "/ByteRange[0 10 20 30 40 50]", "/ByteRange[0 10 20 -30]", "/ByteRange[0 10 20 30.5]", "/ByteRange[0 0 0 0]", "/ByteRange[1 9 20 30]"
+        "/ByteRange[0 20 10 30]", "/ByteRange[0 10 20 99999999999999]", "/ByteRange[0 10 20(a)]", "/ByteRange[0 10 20 99 0 R]"] { assert seal_in(field, "$old|<<$range>>", "\nmore") == .Some(.Signed) }
+}
+
+test "signature: a form that leads back to itself, or lies too deep, comes to an end" {
+    assert seal_in("/AcroForm<</Fields 4 0 R>>", "[<</FT/Sig/Kids 4 0 R>><</Kids 4 0 R>>]", "") is .None
+    let deep = "<</FT/Sig/V<<>>>>"
+    for _i in 0..DEEPEST_FIELD { deep = "<</Kids[$deep]>>" }
+    assert seal_in("/AcroForm<</Fields[$deep]>>", "", "") == .Some(.Signed)
+    assert seal_in("/AcroForm<</Fields[<</Kids[$deep]>>]>>", "", "") is .None
+}

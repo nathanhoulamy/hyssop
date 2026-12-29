@@ -1,0 +1,135 @@
+/// Scrolls as two fingers on a trackpad and the wheels of mice do, by events that come when they would, whatever the window does
+/// meanwhile, and writes down where the page is in every frame. `tools/check_scrolling.py` judges that.
+namespace reader
+
+/// How often a trackpad tells where the fingers are.
+const TOUCH_NS: u64 = 8_000_000
+/// How long fingers move.
+const TOUCHES: u64 = 30
+/// How soon what goes on after them fades to a third.
+const FADING_NS: f64 = 325e6
+/// Points of an event at which it has faded.
+const FADED: f64 = 0.1
+const NOTCH_NS: u64 = 50_000_000
+/// Points of an event of a wheel with high resolution.
+const FINE_NOTCH: f64 = 4.0
+/// The phases of Core Graphics.
+const BEGAN: u32 = 1
+const CHANGED: u32 = 2
+const ENDED: u32 = 4
+const MAY_BEGIN: u32 = 128
+/// What fades has other numbers.
+const FADE_BEGAN: u32 = 1
+const FADES: u32 = 2
+const FADE_ENDED: u32 = 3
+
+/// Each gesture of `script` begins when the one before has been sent, but for what fades. Points and lines are those of AppKit, so
+/// fingers up have a minus.
+///
+///     h X Y      the pointer is there
+///     t DX DY    two fingers go so far and lift
+///     f DX DY    the same, and it fades
+///     g DX DY    the same, and nothing tells that they lift, until `u 0 0`
+///     l 0 0      they are laid down without moving
+///     n DX DY    so many notches of a wheel, and `z DX DY` with Cmd
+///     r DX DY    a wheel with high resolution
+///     k CODE 0   a key
+///     d X Y      the button of the mouse goes down there, and `e X Y` up
+///     m X Y      the pointer moves there with the button down
+///     c X Y      a click with the button in the middle
+///     C 1 0      Cmd is held, until `C 0 0`
+///     R 1 0      the system is set to reduce motion, until `R 0 0`
+///     o 0 0      files are dropped
+///     p MS 0     a pause
+///     b MS 0     the Mac is so busy that the window stands still for so long
+///     s 0 0      until all is still
+struct Swipes {
+    script: Vec<Gesture> = []
+    next: u64 = 0
+    /// When what was sent is over, but for what fades.
+    sent: u64 = 0
+    /// Since when nothing moves, and nothing is on its way.
+    still: u64 = 0
+    began: u64 = 0
+    lines: Vec<str> = []
+}
+
+const STILL_NS: u64 = 300_000_000
+
+/// Takes its turn in the loop, before a frame is drawn, unless the one of before is `held`. False when it is over.
+fn Swipes.turn(mut s: Swipes, a: App, now: u64, held: bool) -> bool needs { Probe } {
+    if s.began == 0 { s.began = now }
+    let ms = (now - s.began).to_f64() / 1e6
+    let view = a.tabs[a.at].session.view
+    if !held && a.is_to_draw() {
+        s.still = now
+        let gone = if view.pages.len() > 0 { 0.0 - view.top_of(0) } else { 0.0 }
+        s.lines.push("F $ms ${a.at} $gone ${view.aside} ${view.zoom} ${a.key_sheet.top} ${a.strip.gone} ${a.tabs[a.at].session.chooser.row_shown()} ${a.tabs[a.at].session.chooser.shown_from} ${if a.worst_seen(a.at) is .Missing { 1u64 } else { 0u64 }}")
+    }
+    if now < s.sent { return true }
+    let over = s.next == s.script.len()
+    if over || s.script[s.next].what == 's' {
+        // a Mac that is busy brings events late, and that is no end of the movement
+        if Probe.wheels_coming() || view.moves() || a.strip.moves() { s.still = now }
+        if now - s.still < STILL_NS { return true }
+        if over { return false }
+    }
+    let g = s.script[s.next]
+    s.lines.push("G $ms ${string_of([g.what])} ${g.x} ${g.y}")
+    s.next += 1
+    s.sent = now
+    s.make(g, now)
+    true
+}
+
+/// The row that is drawn as the chosen one.
+priv fn Chooser.row_shown(c: Chooser) -> u64 {
+    for shown in c.shown { if shown.chosen { return shown.row } }
+    0
+}
+
+fn Swipes.make(mut s: Swipes, g: Gesture, now: u64) needs { Probe } {
+    if g.what == 'k' { Probe.press(g.x.to_u32()) }
+    if g.what == 'h' || g.what == 'd' || g.what == 'm' || g.what == 'c' || g.what == 'C' || g.what == 'R' { Probe.point(g.what, g.x, g.y) }
+    if g.what == 'e' { Probe.point('u', g.x, g.y) }
+    if g.what == 'o' { Probe.point('f', 0.0, 0.0) }
+    if g.what == 'p' { s.sent = now + (g.x * 1e6).to_u64() }
+    if g.what == 'b' { Probe.be_busy(g.x.to_u32()) }
+    if g.what == 'l' { Probe.wheel(0, 0.0, 0.0, MAY_BEGIN, 0, true, false) }
+    if g.what == 'u' { Probe.wheel(0, 0.0, 0.0, ENDED, 0, true, false) }
+    if g.what == 't' || g.what == 'f' || g.what == 'g' {
+        Probe.wheel(0, 0.0, 0.0, BEGAN, 0, true, false)
+        for i in 1..=TOUCHES { Probe.wheel(i * TOUCH_NS, g.x / TOUCHES.to_f64(), g.y / TOUCHES.to_f64(), CHANGED, 0, true, false) }
+        s.sent = now + (TOUCHES + 1) * TOUCH_NS
+        if g.what != 'g' { Probe.wheel(s.sent - now, 0.0, 0.0, ENDED, 0, true, false) }
+        if g.what == 'f' { s.fade(g.x / TOUCHES.to_f64(), g.y / TOUCHES.to_f64(), now) }
+    }
+    if g.what == 'n' || g.what == 'z' {
+        let count = std.f64.max(std.f64.abs(g.x), std.f64.abs(g.y))
+        for i in 0..count.to_u64() { Probe.wheel(i * NOTCH_NS, g.x / count, g.y / count, 0, 0, false, g.what == 'z') }
+        s.sent = now + count.to_u64() * NOTCH_NS
+    }
+    if g.what == 'r' {
+        let count = std.f64.max(std.f64.abs(g.x), std.f64.abs(g.y)) / FINE_NOTCH
+        for i in 0..count.to_u64() { Probe.wheel(i * TOUCH_NS, g.x / count, g.y / count, 0, 0, true, false) }
+        s.sent = now + count.to_u64() * TOUCH_NS
+    }
+}
+
+/// What goes on after the fingers, from their last speed.
+fn Swipes.fade(mut s: Swipes, dx: f64, dy: f64, now: u64) needs { Probe } {
+    let i: u64 = 1
+    let (across, down): (f64, f64) = (0.0, 0.0)
+    loop {
+        let part = std.f64.exp(0.0 - (i * TOUCH_NS).to_f64() / FADING_NS)
+        if std.f64.max(std.f64.abs(dx), std.f64.abs(dy)) * part < FADED { break }
+        Probe.wheel(s.sent - now + i * TOUCH_NS, dx * part, dy * part, 0, if i == 1 { FADE_BEGAN } else { FADES }, true, false)
+        across += dx * part
+        down += dy * part
+        i += 1
+    }
+    Probe.wheel(s.sent - now + i * TOUCH_NS, 0.0, 0.0, 0, FADE_ENDED, true, false)
+    s.lines.push("M $across $down")
+}
+
+fn Swipes.report(s: Swipes) -> str { std.text.join(s.lines, "\n") }

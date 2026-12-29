@@ -1,0 +1,282 @@
+/// The pages with all that is marked on them, and what floats over them beside a place or at the bottom.
+namespace reader
+
+/// Of the line that is typed into over the pages, and of a message, which is as wide as what it says up to that.
+const BAR_WIDTH: f32 = 420.0
+const MESSAGE_WIDTH: f32 = 560.0
+const MESSAGE_HEIGHT: f32 = 32.0
+/// Between what floats and what it is about.
+const PANEL_GAP: f32 = 8.0
+/// Of a highlight that cannot go under the ink.
+const OVER_PICTURE: f32 = 0.4
+/// How much stronger than a highlight the sign of a note is.
+const SIGN_STRENGTH: f32 = 1.8
+/// Between the edge of a preview and its picture.
+const PREVIEW_PAD: f32 = 8.0
+/// Of the letters of a hint, in points, and beside them.
+const HINT_SIZE: f32 = 12.0
+const HINT_PAD: f32 = 4.0
+
+enum Msg { Typed { text: str }, Use { tool: Tool }, Chosen { row: u64 }, Act { what: TabAction }, ShowTab { at: u64 } }
+
+@derive(Copy)
+struct Styles { desk: ui.StyleId, selection: ui.StyleId, found: ui.StyleId, cursor: ui.StyleId, panel: ui.StyleId, arrived: ui.StyleId, hint: ui.StyleId, note: ui.StyleId, dim: ui.StyleId, under_pointer: ui.StyleId, underline: Option<ui.StyleId> }
+
+fn tint(t: Tint) -> ui.Style { ui.Style { bg: .Some(ui.Color.from_rgb(t.rgb, t.alpha)) } }
+
+/// The colours of what lies on a page: of the theme, or if the page has its own, those that suit white paper.
+fn App.theme_on(a: App, look: Look) -> Theme { if look.kept { PLAIN_LIGHT } else { a.theme } }
+
+/// What lies over a page suits the page, and the rest of the window the system.
+fn Styles.of(a: App, tab: Tab, mut v: ui.View<Msg>) -> Styles {
+    let around = a.theme
+    let page = a.theme_on(tab.sheets.look)
+    Styles {
+        desk: v.style(ui.Style { bg: colour(around.ground(tab.sheets.look, a.preferences.seamless)), clip_children: true }),
+        selection: v.style(tint(page.selection)),
+        found: v.style(tint(page.found)),
+        cursor: v.style(tint(page.cursor)),
+        arrived: v.style(tint(page.found_here)),
+        under_pointer: v.style(tint(page.under_pointer())),
+        underline: if a.preferences.links is .Underline { .Some(v.style(tint(page.underline()))) } else { .None },
+        hint: v.style(ui.Style { bg: colour(page.hint), color: colour(page.hint_text), border: .Some(ui.Color.from_rgb(page.hint_text, 0.25)), border_w: HAIRLINE, radius: 5.0, corners: .Squircle, font: ui.Font.sized(HINT_SIZE, ui.FACE_SEMIBOLD) }),
+        // the lines of the system, or a note would change its height when it has been written
+        note: v.style(ui.Style { color: colour(read_on(around.text, around.raised)), font: ui.Font { size_pt: LIST_TEXT, line_height: 16.0 } }),
+        dim: v.style(ui.Style { color: colour(read_on(around.bar_dim, around.raised)) }),
+        panel: v.style(raised(around)),
+    }
+}
+
+/// What is beside the strip: the pages, and all that lies over them.
+fn root() -> ui.Id { ui.key("window").child("below").child("root") }
+
+/// Whether what lies over the bottom of the pages would hide the line of the cursor, which a search has just found: at the end of a
+/// document, and in a low window.
+priv fn Tab.hides_cursor(tab: Tab, height: f32) -> bool {
+    let c = tab.session.cursor ?? return false
+    let text = tab.session.texts.get_view(c.page) ?? return false
+    let view = tab.session.view
+    if c.at >= text.letters.len() { return false }
+    let bottom = view.top_of(c.page) + text.letters[c.at].box[3].to_f64() * view.page_scale(c.page)
+    bottom <= view.height && bottom > view.height - (height + PANEL_MARGIN + PANEL_GAP).to_f64() * view.scale
+}
+
+/// The line over the bottom of the pages: what is typed after `:` and `/`, a message, or how many matches there are.
+fn draw_bar(a: App, tab: Tab, mut v: ui.View<Msg>) {
+    let t = a.theme
+    let room = std.f32.max((if a.presents() { v.width() } else { a.room().0 }) - PANEL_MARGIN * 2.0, 0.0)
+    let kind = a.prompt.open
+    let height = if kind is .Some(_) { FIELD_HEIGHT } else { MESSAGE_HEIGHT }
+    // what is typed after `:` is about no place, and a slide has no cursor
+    let above = !(kind is .Some(.Command)) && !a.presents() && tab.hides_cursor(height)
+    // it is small, and lies on lines of text that would seem to be cut off where it ends: so its edge and its shadow are stronger
+    let material = ui.Style { bg: colour(t.bar), border: colour(mixed(t.bar, t.bar_text, 0.34)), radius: height * 0.5, corners: .Rounded, shadow_blur: 18.0, shadow_dy: 4.0, shadow_alpha: 0.4, ..raised(t) }
+    v.col("bar", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: if above { .Start } else { .End }, pad: ui.Insets { top: PANEL_MARGIN, bottom: PANEL_MARGIN } }) { v =>
+        if kind is .Some(kind) {
+            let words = FieldWords { sign: if kind is .Command { ":" } else { "" }, empty: kind.name(), end: if !(kind is .Command) && a.prompt.text.len > 0 { tab.session.tally() } else { "" } }
+            v.col("panel", ui.Box { style: v.style(material), w: .Fixed { pt: std.f32.min(room, BAR_WIDTH) } }) { v => draw_field(mut v, t, t.bar, a.prompt.text, words, true) }
+        } else {
+            let font = ui.Font.sized(LIST_TEXT, ui.FACE_REGULAR)
+            let said = tab.session.message.clone() ?? tab.session.match_status()
+            let words = v.style(ui.Style { color: colour(read_on(t.bar_text, t.bar)), font: ui.Font { line_height: MESSAGE_HEIGHT * 0.5, ..font } })
+            let width = std.f32.min(std.f32.ceil(v.measure_text(said, font)), std.f32.min(room, MESSAGE_WIDTH) - INSET * 2.0)
+            // a long one takes more lines
+            v.row("message", ui.Box { style: v.style(material), w: .Hug, h: .Hug, pad: ui.Insets { left: INSET, right: INSET, top: MESSAGE_HEIGHT * 0.25, bottom: MESSAGE_HEIGHT * 0.25 } }) { v => v.text_box("text", said, .Fixed { pt: std.f32.max(width, 0.0) }, .Hug, words) }
+        }
+    }
+}
+
+/// The place of the field, which every surface has in the first line of its panel.
+fn App.prompt_field(a: App, kind: PromptKind) -> ui.Id {
+    let around = match kind {
+        .Command | .SearchForward | .SearchBackward => "bar"
+        .Keys => "keys"
+        .Choice => if a.tabs[a.at].is_empty() { "start" } else { "choosing" }
+    }
+    root().child(around).child("panel").child("line").child("prompt")
+}
+
+/// The pages in as much room as they have now. While the strip beside them unfolds that is not as wide as it will be: they are laid out
+/// and drawn once, for the width that they get, and until then the picture is stretched. `lower` is how much further down they still are.
+priv fn Viewport.stretch_in(v: Viewport, room: (f32, f32)) -> f32 { if v.width > 0.0 { room.0 / (v.width / v.scale).to_f32() } else { 1.0 } }
+
+/// Pixels of the pages that are seen in so much room, from the top to the bottom.
+fn Viewport.height_in(v: Viewport, room: (f32, f32)) -> f64 { (room.1 / v.stretch_in(room)).to_f64() * v.scale }
+
+fn draw_pages(tab: Tab, mut v: ui.View<Msg>, styles: Styles, room: (f32, f32), lower: f32) {
+    let view = tab.session.view
+    let scale = view.stretch_in(room)
+    let (width, height) = (room.0 / scale, room.1 / scale)
+    let (first, end): (u64, u64) = if view.pages.len() > 0 { view.visible_in(view.height_in(room)) } else { (0, 0) }
+    // on whole pixels, or the letters blur
+    let top = 0.0 - std.f64.floor(0.5 - view.top_of(first)) / view.scale
+    let at = ui.ListAt { first, end, anchor: first, top: top.to_f32() + lower, sticky: .None, count: view.pages.len() }
+    let desk = v.style(ui.Style { clip_children: true, scale, anchor_x: 0.0, anchor_y: 0.0 })
+    v.list("pages", ui.Box { style: desk, w: .Fixed { pt: width }, h: .Fixed { pt: height } }, at) { v => for page in first..end { draw_page(tab, mut v, styles, page) } }
+}
+
+fn draw_page(tab: Tab, mut v: ui.View<Msg>, styles: Styles, page: u64) {
+    let view = tab.session.view
+    let size = view.size(page)
+    let left = (view.left_of(page) / view.scale).to_f32()
+    let width = (size.width / view.scale).to_f32()
+    let height = (size.height / view.scale).to_f32()
+    let sheet = tab.sheets.index_of(page)
+    // until the page comes in other colours, it lies on the paper that it was made for
+    let look = if sheet is .Some(i) { tab.sheets.all[i].look } else { tab.sheets.look }
+    let covered = if sheet is .Some(i) { tab.sheets.all[i].picture.covered } else { false }
+    let paper = v.style(ui.Style { bg: colour(look.paper), clip_children: true })
+    // a row that ends where the page ends, since what does not fit in it goes out at the left
+    v.row_ix(page, ui.Box { w: .Fixed { pt: left + width }, h: .Fixed { pt: (view.height_with_gap(page) / view.scale).to_f32() }, justify: .End }) { v =>
+        v.stack("paper", ui.Box { style: paper, w: .Fixed { pt: width }, h: .Fixed { pt: height } }) { v =>
+            if !covered { draw_marks(tab, mut v, styles, page, look, 1.0) }
+            draw_ink(tab, mut v, page, width, height)
+            if covered { draw_marks(tab, mut v, styles, page, look, OVER_PICTURE) }
+            draw_signs(tab, mut v, page, look)
+            draw_hints(tab, mut v, styles, page)
+        }
+    }
+}
+
+/// The picture of a page. One of another size is stretched until the right one comes.
+fn draw_ink(tab: Tab, mut v: ui.View<Msg>, page: u64, width: f32, height: f32) {
+    let i = tab.sheets.index_of(page) ?? return
+    let sheet = tab.sheets.all[i]
+    let (across, down) = (width.to_f64() / sheet.picture.width.to_f64(), height.to_f64() / sheet.picture.height.to_f64())
+    for k in 0..sheet.strips.len() {
+        let strip = sheet.strips[k] ?? continue
+        let image = strip.image ?? continue
+        let (from, to) = sheet.rows_of(k)
+        let pad = ui.Insets { left: (strip.left.to_f64() * across).to_f32(), top: (from.to_f64() * down).to_f32() }
+        v.col("ink $k", ui.Box { w: .Fill, h: .Fill, pad }) { v => v.image("image", ui.Size { w: (strip.width.to_f64() * across).to_f32(), h: ((to - from).to_f64() * down).to_f32() }, image) }
+    }
+}
+
+/// Our highlights. The other annotations are in the picture of the page.
+fn draw_highlights(tab: Tab, mut v: ui.View<Msg>, page: u64, look: Look, alpha: f32) {
+    let scale = (tab.session.view.page_scale(page) / tab.session.view.scale).to_f32()
+    let k: u64 = 0
+    for note in tab.session.notebook.on_page(page) {
+        k += 1
+        if !(note.kind is .Highlight) { continue }
+        let rgb = look.highlight(note.color ?? INK, if tab.session.is_here(page, note) { STRONG } else { 1.0 })
+        let paper = v.style(tint(Tint { rgb, alpha }))
+        for i in 0..note.quads.len() { draw_box(mut v, "highlight $k $i", paper, Area.covering(note.quads[i]).edges(), scale) }
+    }
+}
+
+/// Where there is a note to read.
+fn draw_signs(tab: Tab, mut v: ui.View<Msg>, page: u64, look: Look) {
+    let scale = (tab.session.view.page_scale(page) / tab.session.view.scale).to_f32()
+    let k: u64 = 0
+    for note in tab.session.notebook.on_page(page) {
+        k += 1
+        if !(note.kind is .Note) && (note.contents.len == 0 || !note.is_ours()) { continue }
+        let sign = v.style(ui.Style { bg: colour(look.highlight(note.color ?? INK, SIGN_STRENGTH)), radius: 2.0 })
+        draw_box(mut v, "note $k", sign, note.sign_box(), scale)
+    }
+}
+
+/// What to type for each thing that can be followed, over its beginning.
+fn draw_hints(tab: Tab, mut v: ui.View<Msg>, styles: Styles, page: u64) {
+    let hints = tab.session.guide.hints ?? return
+    let scale = (tab.session.view.page_scale(page) / tab.session.view.scale).to_f32()
+    for h in hints.all {
+        if h.sign.page != page { continue }
+        let box = h.sign.boxes[0]
+        // most of it above the line, so that the thing can still be read
+        let pad = ui.Insets { left: std.f32.max(box[0] * scale - HINT_SIZE * 0.5, 0.0), top: std.f32.max(box[1] * scale - HINT_SIZE, 0.0) }
+        v.col("hint ${h.keys}", ui.Box { w: .Fill, h: .Fill, pad }) { v =>
+            v.row("keys", ui.Box { style: styles.hint, w: .Hug, h: .Hug, pad: ui.Insets { left: HINT_PAD, right: HINT_PAD } }) { v => v.text("text", h.keys[hints.typed.len()..], styles.hint) }
+        }
+    }
+}
+
+/// The part of the window beside a box of a page: under it, or over it when it is in the lower half. In points.
+@derive(Copy)
+struct Beside { left: f32, edge: f32, above: bool, room: f32 }
+
+fn Tab.beside(tab: Tab, page: u64, box: [f32; 4]) -> Option<Beside> {
+    let view = tab.session.view
+    let scale = view.page_scale(page) / view.scale
+    let top = (view.top_of(page) / view.scale + box[1].to_f64() * scale).to_f32() - PANEL_GAP
+    let bottom = (view.top_of(page) / view.scale + box[3].to_f64() * scale).to_f32() + PANEL_GAP
+    let height = (view.height / view.scale).to_f32()
+    if bottom < 0.0 || top > height { return .None }
+    let left = (view.left_of(page) / view.scale + box[0].to_f64() * scale).to_f32()
+    let above = bottom > height * 0.5
+    .Some(Beside { left, above, edge: if above { std.f32.max(top, TOOL_HEIGHT * 2.0) } else { bottom }, room: if above { top } else { height - bottom } })
+}
+
+/// A panel there, inside the window, as wide as `width` says.
+fn draw_panel(tab: Tab, mut v: ui.View<Msg>, key: str, at: Beside, width: f32, style: ui.StyleId, pad: ui.Insets, body: |mut ui.View<Msg>| -> ()) {
+    let window = (tab.session.view.width / tab.session.view.scale).to_f32()
+    let inset = ui.Insets { left: std.f32.clamp(at.left, 0.0, std.f32.max(window - width - PANEL_GAP, 0.0)) }
+    let box = if at.above { ui.Box { w: .Fill, h: .Fixed { pt: at.edge }, justify: .End, pad: inset } } else { ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: at.edge, ..inset } } }
+    v.col(key, box) { v => v.col("panel", ui.Box { style, w: .Fixed { pt: width }, pad }, body) }
+}
+
+/// Whether a point of the window is on something that lies over the pages and has buttons.
+fn is_on_panel(w: ui.Scene<Msg>, x: f32, y: f32) -> bool {
+    for key in [root().child("reading"), root().child("actions"), root().child("choosing"), root().child("keys"), root().child("bar"), root().child("question")] { if w.rect_of(key.child("panel")) is .Some(r) { if contains_point([r.x, r.y, r.x + r.w, r.y + r.h], x, y) { return true } } }
+    false
+}
+
+/// What a reference leads to, at the size that it has on its page, or smaller if there is no room.
+fn draw_preview(a: App, tab: Tab, mut v: ui.View<Msg>, styles: Styles) {
+    let p = tab.session.guide.preview ?? return
+    let figure = tab.figure ?? return
+    let at = tab.beside(p.page, p.beside) ?? return
+    let scale = tab.session.view.scale
+    let (width, height) = ((figure.width.to_f64() / scale).to_f32(), (figure.height.to_f64() / scale).to_f32())
+    let window = (tab.session.view.width / scale).to_f32()
+    let part = std.f32.min(1.0, std.f32.min((at.room - PREVIEW_PAD * 3.0) / height, (window - PREVIEW_PAD * 4.0) / width))
+    if part <= 0.0 { return }
+    let paper = v.style(raised(a.theme_on(figure.ask.look)))
+    draw_panel(tab, mut v, "preview", at, width * part + PREVIEW_PAD * 2.0, paper, ui.Insets.all(PREVIEW_PAD)) { v => v.image("figure", ui.Size { w: width * part, h: height * part }, figure.image) }
+}
+
+/// Highlights, what was found, the selection and the cursor.
+fn draw_marks(tab: Tab, mut v: ui.View<Msg>, styles: Styles, page: u64, look: Look, alpha: f32) {
+    draw_highlights(tab, mut v, page, look, alpha)
+    if !look.boxes {
+        draw_under_pointer(tab, mut v, styles.under_pointer, page)
+        if styles.underline is .Some(style) { draw_underlines(tab, mut v, style, page) }
+    }
+    let scale = (tab.session.view.page_scale(page) / tab.session.view.scale).to_f32()
+    if tab.session.guide.arrived is .Some(to) { if to.page == page { draw_box(mut v, "arrived", styles.arrived, to.head, scale) } }
+    let text = tab.session.texts.get_view(page) ?? return
+    let found = tab.session.matches_on(page)
+    for k in 0..found.len() { draw_box(mut v, "found ${k}", styles.found, text.box_around(found[k]), scale) }
+    let chosen = tab.session.selected_on(page)
+    for k in 0..chosen.len() { draw_box(mut v, "selection ${k}", styles.selection, text.box_around(chosen[k]), scale) }
+    if tab.session.lent { return }
+    let c = tab.session.cursor ?? return
+    if c.page == page { draw_box(mut v, "cursor", styles.cursor, text.letters[c.at].box, scale) }
+}
+
+fn draw_box(mut v: ui.View<Msg>, key: str, style: ui.StyleId, box: [f32; 4], scale: f32) {
+    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.f32.max(box[0] * scale, 0.0), top: std.f32.max(box[1] * scale, 0.0) } }) { v =>
+        v.rect("mark", ui.Box { style, w: .Fixed { pt: std.f32.max(wide(box) * scale, 2.0) }, h: .Fixed { pt: std.f32.max(height(box) * scale, 0.0) } })
+    }
+}
+
+test "view: what is said over the pages leaves the line that a search has found, and a command stays where it is" {
+    let a = with_tabs(["/paper.pdf"])
+    let _ = a.tabs[0].session.view.resize(400.0, 200.0, 1.0, 1.0)
+    a.tabs[0].session.view.go(0, 0.0)
+    a.tabs[0].session.cursor = .Some(Cursor { page: 0, at: 0 })
+    let w = ui.Scene.open<Msg>(64, 400.0, 200.0)
+    let place = root().child("bar").child("panel")
+    // so far down that the first line ends 30 points over the bottom
+    let low = 10.0 * a.tabs[0].session.view.page_scale(0) - 170.0
+    let cases: [(str, f64, bool); 3] = [("/", 0.0, false), ("/", low, true), (":", low, false)]
+    for (said, offset, is_above) in cases {
+        a.tabs[0].session.view.offset = offset
+        a.prompt.start(if said == "/" { .SearchForward } else { .Command }, "")
+        w.invalidate()
+        let _ = w.step_with(a, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+        let r = w.rect_of(place) ?? ui.Rect.zero()
+        assert r.h == FIELD_HEIGHT && r.w == 360.0 && r.y == if is_above { PANEL_MARGIN } else { 200.0 - PANEL_MARGIN - FIELD_HEIGHT }
+    }
+}

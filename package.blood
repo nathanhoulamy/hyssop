@@ -1,0 +1,15 @@
+Package {
+    name: "hyssop"
+    version: "0.1.0"
+    entry: "reader.main"
+    toolchain: "0.0.25"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "fuzzy", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["shell_*"]
+        macos: Link { c_sources: ["app/shell.m", "app/documents.m", "app/menus.m", "app/printing.m", "app/editor.m", "app/settings.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit", "QuartzCore", "Metal", "UniformTypeIdentifiers"] }
+    }
+}

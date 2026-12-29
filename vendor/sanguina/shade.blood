@@ -1,0 +1,890 @@
+/// Paints that are not one plain colour: shadings, images and tiles.
+namespace sg
+
+pub const PT_AXIAL: u8 = 2
+pub const PT_RADIAL: u8 = 3
+pub const PT_FUNC: u8 = 1
+/// A picture already on the grid of the device.
+pub const PT_GRID: u8 = 10
+/// A picture to be sampled through a matrix.
+pub const PT_WARP: u8 = 11
+/// A copy of a group from its picture in 16 bits: see `Gen.group_picture`.
+pub const PT_COPY: u8 = 14
+pub const PT_TILE: u8 = 12
+/// A picture with less detail than the device, straight: `lut` has the samples of each column, see `pair`.
+pub const PT_GROW: u8 = 13
+
+pub struct Paint {
+    pub kind: u8
+    /// From device pixels to the space of the paint.
+    pub inv: Mat = Mat {}
+    pub c: [f64; 6] = [0.0; 6]
+    pub t0: f64 = 0.0
+    pub t1: f64 = 1.0
+    pub e0: bool = false
+    pub e1: bool = false
+    /// Colours along t.
+    pub lut: Vec<u32> = []
+    pub back: u32 = 0
+    pub fun: Vec<u32> = []
+    pub space: u32 = 0
+    pub box: [f64; 4] = [0.0, 1.0, 0.0, 1.0]
+    /// For a function of two numbers, from its space to that of the shading, and from there to the device.
+    /// In a list, because every paint is copied and few have them.
+    via: Vec<Mat> = []
+    /// Pictures: size, place on the grid, pixels.
+    pub image: u32 = 0
+    /// For `PT_GROW`, where the picture begins: the same pixels may be in many places.
+    pub x: i32 = 0
+    pub y: i32 = 0
+    /// For a stencil, what shows through it: a colour, or paint `under - 1`.
+    pub tint: u32 = 0
+    pub under: u32 = 0
+}
+
+/// Premultiplied pixels; or, for a stencil, only alpha, in the low byte.
+pub struct Image {
+    pub w: i32 = 0
+    pub h: i32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub px: Vec<u32> = []
+    /// Instead of `px`, opaque greys for `PT_GRID`.
+    grey: Vec<u8> = []
+    /// Instead of `px`, four numbers of 16 bits for each pixel, as in `Layer.deep`.
+    pub deep: Vec<u16> = []
+    pub stencil: bool = false
+    /// A picture with a soft mask.
+    sheer: bool = false
+    /// Of a picture of the file, how much of it is as in a photograph: see `soft_tones`. Less than nothing for the rest.
+    tones: f32 = -1.0
+}
+
+const LUT: u64 = 1024
+/// In `Scene.ready`: whatever the resources.
+const ANY: u64 = 0xffffffffffffffff
+const SUBX: [f64; 4] = [0.125, 0.625, 0.375, 0.875]
+const SUBY: [f64; 4] = [0.375, 0.125, 0.875, 0.625]
+const HALF: [f64; 2] = [0.25, 0.75]
+const FINE: [f64; 4] = [0.125, 0.375, 0.625, 0.875]
+
+/// The last rows of a picture stretched to the width of the device, for `PT_GROW`.
+struct Stretch { paint: u32 = 0xffffffff, a: Row = Row {}, b: Row = Row {} }
+struct Row { y: u32 = 0xffffffff, px: Vec<u32> = [] }
+priv impl std.Default for Row { fn default() -> Row { Row {} } }
+
+@overflow(wrap)
+fn Stretch.row(mut q: Stretch, p: Paint, id: u32, im: Image, y: i32, x0: u64, x1: u64, mut row: Vec<u32>) {
+    if q.paint != id { q = Stretch { paint: id } }
+    let v = pair(p.inv.f, p.inv.d, (y - p.y).to_u64(), im.h.to_u64())
+    if q.a.y != v >> 8 && q.b.y == v >> 8 { std.mem.swap(mut q.a, mut q.b) }
+    q.a.fill(p, im, v >> 8)
+    let from = (x0.to_i64() - p.x.to_i64()).to_u64()
+    let n = x1 - x0
+    let to = row.slice_mut(x0, x1)
+    let a = q.a.px[from..from + n]
+    let k = v & 255
+    if k == 0 {
+        for i in 0..std.num.min<u64>(to.len(), a.len()) { to[i] = a[i] }
+        return
+    }
+    q.b.fill(p, im, (v >> 8) + 1)
+    let b = q.b.px[from..from + n]
+    for i in 0..std.num.min<u64>(to.len(), std.num.min<u64>(a.len(), b.len())) { to[i] = mul8(a[i], 255 - k) + mul8(b[i], k) }
+}
+
+@overflow(wrap)
+priv fn Row.fill(mut r: Row, p: Paint, im: Image, y: u32) {
+    if r.y == y { return }
+    r.y = y
+    let w = im.w.to_u64()
+    let s = im.px[y.to_u64() * w..(y.to_u64() + 1) * w]
+    if r.px.len() != p.lut.len() { r.px = Vec.filled(p.lut.len(), 0) }
+    for x in 0..std.num.min<u64>(p.lut.len(), r.px.len()) {
+        let c = p.lut[x]
+        let i = (c >> 8).to_u64()
+        let k = c & 255
+        r.px[x] = if k == 0 { s[i] } else { mul8(s[i], 255 - k) + mul8(s[i + 1], k) }
+    }
+}
+
+/// Column or row `i` of a picture of `n`: tiles go round, the rest end.
+@inline(always)
+priv fn texel(i: i64, n: i32, tile: bool) -> u64 {
+    let last = n.to_i64() - 1
+    (if i < 0 { if tile { last } else { 0 } } else if i > last { if tile { 0 } else { last } } else { i }).to_u64()
+}
+
+@overflow(wrap)
+priv fn greys(from: [u8], mut to: [u32]) { for x in 0..std.num.min<u64>(from.len(), to.len()) { to[x] = (from[x].to_u32() * 0x010101) | 0xff000000 } }
+
+/// Premultiplied row of paint `id` in columns x0..x1.
+pub fn Scene.paint_row(s: Scene, id: u32, y: i32, x0: u64, x1: u64, mut row: Vec<u32>) {
+    let p = s.paints[id.to_u64()]
+    if p.under != 0 { s.paint_row(p.under - 1, y, x0, x1, mut row) }
+    let m = p.inv
+    let py = y.to_f64() + 0.5
+    if p.kind == PT_GRID {
+        let im = s.images[p.image.to_u64()]
+        let iy = y - im.y
+        if iy < 0 || iy >= im.h {
+            fill(mut row.slice_mut(x0, x1), p.back)
+            return
+        }
+        if im.grey.len() > 0 {
+            let w = im.w.to_i64()
+            let a = std.num.clamp<i64>(im.x.to_i64(), x0.to_i64(), x1.to_i64())
+            let b = std.num.clamp<i64>(im.x.to_i64() + w, a, x1.to_i64())
+            fill(mut row.slice_mut(x0, a.to_u64()), 0)
+            fill(mut row.slice_mut(b.to_u64(), x1), 0)
+            if b > a {
+                let at = (iy.to_i64() * w + a - im.x.to_i64()).to_u64()
+                greys(im.grey[at..at + (b - a).to_u64()], mut row.slice_mut(a.to_u64(), b.to_u64()))
+            }
+            return
+        }
+        let at = iy.to_i64() * im.w.to_i64() - im.x.to_i64()
+        for x in x0..x1 {
+            let ix = x.to_i32() - im.x
+            if ix < 0 || ix >= im.w { row[x] = p.back
+                continue }
+            let k = (at + x.to_i64()).to_u64()
+            if im.stencil { row[x] = mul8(if p.under != 0 { row[x] } else { p.tint }, im.px[k]) } else { row[x] = im.px[k] }
+        }
+        return
+    }
+    if p.kind == PT_WARP || p.kind == PT_TILE {
+        let im = s.images[p.image.to_u64()]
+        let w = im.w.to_f64()
+        let h = im.h.to_f64()
+        // a pixel over many of the picture's needs more of them
+        let step = std.f64.max(std.f64.hypot(m.a, m.b), std.f64.hypot(m.c, m.d))
+        let fine = w * h > 1.0 && step > 1.9
+        // up to two of them across, four points that each read four leave none out
+        let side: u64 = if fine && step > 2.1 { 4 } else { 2 }
+        let taps = side * side
+        let n = if fine { taps.to_u32() * 256 } else { 4 }
+        let tile = p.kind == PT_TILE
+        let wide = im.w.to_u64()
+        let half = n / 2
+        for x in x0..x1 {
+            let acc: [u32; 4] = [0; 4]
+            // four samples on a turned grid, or sixteen
+            for k in 0..taps {
+                let px = x.to_f64() + if !fine { SUBX[k] } else if side == 4 { FINE[k & 3] } else { HALF[k & 1] }
+                let qy = y.to_f64() + if !fine { SUBY[k] } else if side == 4 { FINE[k >> 2] } else { HALF[k >> 1] }
+                let u = m.x(px, qy)
+                let v = m.y(px, qy)
+                if tile {
+                    u -= w * std.f64.floor(u / w)
+                    v -= h * std.f64.floor(v / h)
+                }
+                if fine {
+                    // between the four nearest: with the nearest alone, a side would only have four places to be
+                    let fu = std.f64.floor(u - 0.5)
+                    let fv = std.f64.floor(v - 0.5)
+                    let ku = ((u - 0.5 - fu) * 16.0).to_u32()
+                    let kv = ((v - 0.5 - fv) * 16.0).to_u32()
+                    let u0 = texel(fu.to_i64(), im.w, tile)
+                    let u1 = texel((fu + 1.0).to_i64(), im.w, tile)
+                    let v0 = texel(fv.to_i64(), im.h, tile) * wide
+                    let v1 = texel((fv + 1.0).to_i64(), im.h, tile) * wide
+                    let c0 = im.px[v0 + u0]
+                    let c1 = im.px[v0 + u1]
+                    let c2 = im.px[v1 + u0]
+                    let c3 = im.px[v1 + u1]
+                    let g0 = (16 - ku) * (16 - kv)
+                    let g1 = ku * (16 - kv)
+                    let g2 = (16 - ku) * kv
+                    let g3 = ku * kv
+                    // the weights add up to 256, so two channels fit in each number
+                    let a = (c0 & 0xff00ff) * g0 + (c1 & 0xff00ff) * g1 + (c2 & 0xff00ff) * g2 + (c3 & 0xff00ff) * g3
+                    let b = ((c0 >> 8) & 0xff00ff) * g0 + ((c1 >> 8) & 0xff00ff) * g1 + ((c2 >> 8) & 0xff00ff) * g2 + ((c3 >> 8) & 0xff00ff) * g3
+                    acc[if im.stencil { 3 } else { 0 }] += a & 0xffff
+                    acc[1] += b & 0xffff
+                    acc[2] += a >> 16
+                    if !im.stencil { acc[3] += b >> 16 }
+                    continue
+                }
+                let iu = std.num.clamp<i64>(std.f64.floor(u).to_i64(), 0, im.w.to_i64() - 1)
+                let iv = std.num.clamp<i64>(std.f64.floor(v).to_i64(), 0, im.h.to_i64() - 1)
+                let at = (iv * im.w.to_i64() + iu).to_u64()
+                if im.stencil { acc[3] += im.px[at] } else {
+                    let c = im.px[at]
+                    acc[0] += c & 255
+                    acc[1] += (c >> 8) & 255
+                    acc[2] += (c >> 16) & 255
+                    acc[3] += c >> 24
+                }
+            }
+            if im.stencil { row[x] = mul8(if p.under != 0 { row[x] } else { p.tint }, (acc[3] + half) / n) } else {
+                row[x] = ((acc[0] + half) / n) | (((acc[1] + half) / n) << 8) | (((acc[2] + half) / n) << 16) | (((acc[3] + half) / n) << 24)
+            }
+        }
+        return
+    }
+    if p.kind == PT_FUNC {
+        s.func_row(p, y, x0, x1, mut row)
+        return
+    }
+    if p.kind == PT_COPY {
+        let n = m.points(1.0)
+        for x in x0..x1 {
+            let c = s.images[p.image.to_u64()].copied(m, x.to_f64(), y.to_f64(), 1.0, n)
+            row[x] = 0
+            for j in 0u32..4 { row[x] |= (c[j.to_u64()] / 256.0 + 0.5).to_u32() << (j * 8) }
+        }
+        return
+    }
+    let top = (LUT - 1).to_f64()
+    if p.kind == PT_AXIAL {
+        let dx = p.c[2] - p.c[0]
+        let dy = p.c[3] - p.c[1]
+        let d2 = dx * dx + dy * dy
+        if d2 <= 0.0 {
+            fill(mut row.slice_mut(x0, x1), p.back)
+            return
+        }
+        // t is linear along the row
+        let gx = (m.a * dx + m.b * dy) / d2
+        let g0 = ((m.c * py + m.e - p.c[0]) * dx + (m.d * py + m.f - p.c[1]) * dy) / d2
+        for x in x0..x1 {
+            let t = g0 + gx * (x.to_f64() + 0.5)
+            row[x] = if t < 0.0 { if p.e0 { p.lut[0] } else { p.back } } else if t > 1.0 { if p.e1 { p.lut[LUT - 1] } else { p.back } } else { p.lut[(t * top + 0.5).to_u64()] }
+        }
+        return
+    }
+    // radial: the largest circle parameter that covers the point and has a radius
+    let cx = p.c[3] - p.c[0]
+    let cy = p.c[4] - p.c[1]
+    let r0 = p.c[2]
+    let dr = p.c[5] - r0
+    let a = cx * cx + cy * cy - dr * dr
+    for x in x0..x1 {
+        let qx = m.x(x.to_f64() + 0.5, py) - p.c[0]
+        let qy = m.y(x.to_f64() + 0.5, py) - p.c[1]
+        let b = qx * cx + qy * cy + r0 * dr
+        let c = qx * qx + qy * qy - r0 * r0
+        let s0: f64 = 0.0
+        let s1: f64 = 0.0
+        let n: u32 = 0
+        if std.f64.abs(a) < 1e-9 {
+            if b != 0.0 {
+                s0 = c / (2.0 * b)
+                n = 1
+            }
+        } else {
+            let disc = b * b - a * c
+            if disc >= 0.0 {
+                let q = disc.sqrt()
+                s0 = (b + q) / a
+                s1 = (b - q) / a
+                if s1 > s0 {
+                    let t = s0
+                    s0 = s1
+                    s1 = t
+                }
+                n = 2
+            }
+        }
+        let v = p.back
+        for k in 0..n {
+            let t = if k == 0 { s0 } else { s1 }
+            if r0 + t * dr < 0.0 { continue }
+            if t < 0.0 { if !p.e0 { continue }
+                v = p.lut[0] } else if t > 1.0 { if !p.e1 { continue }
+                v = p.lut[LUT - 1] } else { v = p.lut[(t * top + 0.5).to_u64()] }
+            break
+        }
+        row[x] = v
+    }
+}
+
+/// How many points across a square of side `step` see all that a picture has there: each sees two of its pixels, across and down.
+fn Mat.points(m: Mat, step: f64) -> u64 {
+    let across = std.f64.max(std.f64.hypot(m.a, m.b), std.f64.hypot(m.c, m.d)) * step
+    if across < 2.01 { 1 } else if across < 4.02 { 2 } else { 4 }
+}
+
+/// What a copy of a group has in a square of the device, from its corner: the mean of `n` by `n` points.
+@inline(always)
+fn Image.copied(im: Image, inv: Mat, x: f64, y: f64, step: f64, n: u64) -> [f32; 4] {
+    if n == 1 { return im.between(inv, x + 0.5 * step, y + 0.5 * step) }
+    let c: [f32; 4] = [0.0; 4]
+    let d = step / n.to_f64()
+    for v in 0..n { for u in 0..n {
+        let q = im.between(inv, x + (u.to_f64() + 0.5) * d, y + (v.to_f64() + 0.5) * d)
+        for j in 0..4 { c[j] += q[j] }
+    } }
+    for j in 0..4 { c[j] /= (n * n).to_f32() }
+    c
+}
+
+/// What it has at a point, in the numbers of its picture: between the four nearest. The picture has an empty pixel all around, so
+/// outside there is nothing.
+@inline(always)
+fn Image.between(im: Image, inv: Mat, x: f64, y: f64) -> [f32; 4] {
+    let c: [f32; 4] = [0.0; 4]
+    let u = inv.x(x, y) - 0.5
+    let v = inv.y(x, y) - 0.5
+    if !(u >= 0.0 && v >= 0.0 && u < (im.w - 1).to_f64() && v < (im.h - 1).to_f64()) { return c }
+    let col = u.to_i32()
+    let row = v.to_i32()
+    let fu = (u - col.to_f64()).to_f32()
+    let fv = (v - row.to_f64()).to_f32()
+    let at = (row.to_u64() * im.w.to_u64() + col.to_u64()) * 4
+    let a = im.deep[at..at + 8]
+    let b = im.deep[at + im.w.to_u64() * 4..at + im.w.to_u64() * 4 + 8]
+    if (a[3] | a[7] | b[3] | b[7]) == 0 { return c }
+    for j in 0u64..4 { c[j] = (a[j].to_f32() * (1.0 - fu) + a[j + 4].to_f32() * fu) * (1.0 - fv) + (b[j].to_f32() * (1.0 - fu) + b[j + 4].to_f32() * fu) * fv }
+    c
+}
+
+/// The colours of a shading along its parameter.
+priv fn Scene.ramp(s: Scene, p: Paint) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(LUT, 0)
+    out[0] = s.along(p, 0)
+    let smooth = even(s.spaces, s.fns, p.space)
+    let a: u64 = 0
+    while a + 1 < LUT {
+        let b = std.num.min<u64>(a + 16, LUT - 1)
+        out[b] = s.along(p, b)
+        s.between_ends(p, smooth, a, b, mut out)
+        a = b
+    }
+    out
+}
+
+/// Where the parameter is at entry `i` of the ramp, and its colour.
+priv fn Paint.at(p: Paint, i: u64) -> f64 { p.t0 + (p.t1 - p.t0) / (LUT - 1).to_f64() * i.to_f64() }
+priv fn Scene.along(s: Scene, p: Paint, i: u64) -> u32 { s.shade_color(p.fun, p.space, [p.at(i)]) }
+
+/// The entries between `a` and `b`, which are done: by a line where that is certain, and by halves where it is not.
+fn Scene.between_ends(s: Scene, p: Paint, smooth: bool, a: u64, b: u64, mut out: Vec<u32>) {
+    if b - a < 2 { return }
+    let mid = (a + b) / 2
+    let real = s.along(p, mid)
+    // a smooth piece with its middle on the line between its ends is a line; near ends leave no room for cuts at both
+    let line = smooth && b - a > 2 && close(out[a], out[b], 64) && close(real, between(out[a], out[b], mid - a, b - a), 1)
+    if line {
+        let x = p.at(a)
+        let y = p.at(b)
+        for f in p.fun { line = line && one_piece(s.fns, f, std.f64.min(x, y), std.f64.max(x, y)) }
+    }
+    if line {
+        for i in a + 1..b { out[i] = between(out[a], out[b], i - a, b - a) }
+        return
+    }
+    out[mid] = real
+    s.between_ends(p, smooth, a, mid, mut out)
+    s.between_ends(p, smooth, mid, b, mut out)
+}
+
+priv fn between(a: u32, b: u32, i: u64, n: u64) -> u32 {
+    let out: u32 = 0
+    for c in 0..4 {
+        let x = ((a >> (c * 8).to_u32()) & 255).to_u64()
+        let y = ((b >> (c * 8).to_u32()) & 255).to_u64()
+        out |= ((x * (n - i) + y * i + n / 2) / n).to_u32() << (c * 8).to_u32()
+    }
+    out
+}
+
+priv fn close(a: u32, b: u32, by: u32) -> bool {
+    for c in 0u32..4 {
+        let x = (a >> (c * 8)) & 255
+        let y = (b >> (c * 8)) & 255
+        if x > y + by || y > x + by { return false }
+    }
+    true
+}
+
+/// The colour of shading functions at one input.
+pub fn Scene.shade_color(s: Scene, fun: Vec<u32>, space: u32, input: [f64]) -> u32 {
+    let c: [f64; 32] = [0.0; 32]
+    if fun.len() == 1 { eval(s.fns, fun[0], input, mut c) } else {
+        for i in 0..std.num.min<u64>(32, fun.len()) {
+            let one: [f64; 1] = [0.0]
+            eval(s.fns, fun[i], input, mut one)
+            c[i] = one[0]
+        }
+    }
+    to_rgb(s.spaces, s.fns, space, c).pack()
+}
+
+/// What a function of two numbers is asked at a point of the device. It goes back through each matrix by itself: a function may
+/// be so steep that the last bit is seen. Not inlined: that makes the loops of all the other paints a tenth slower.
+@inline(never)
+priv fn Paint.point(p: Paint, x: f64, y: f64) -> (f64, f64) {
+    let (u, v) = p.via[1].back(x, y)
+    p.via[0].back(u, v)
+}
+
+fn Scene.func_row(s: Scene, p: Paint, y: i32, x0: u64, x1: u64, mut row: Vec<u32>) {
+    let py = y.to_f64() + 0.5
+    let seen: u64 = 0
+    for x in x0..x1 {
+        // a function may have a million steps
+        if s.look(mut seen) {
+            fill(mut row.slice_mut(x, x1), p.back)
+            return
+        }
+        let (u, v) = p.point(x.to_f64() + 0.5, py)
+        row[x] = if u < p.box[0] || u > p.box[1] || v < p.box[2] || v > p.box[3] { p.back } else { s.shade_color(p.fun, p.space, [u, v]) }
+    }
+}
+
+/// A function shading over the pixels of `r`, computed by tiles and all at once.
+priv fn Scene.func_tiles(q: Scene, p: Paint, b: Batch, r: Rect, mut prof: Prof) -> Vec<u32> needs { std.tasks.Tasks } {
+    let w = (r.x1 - r.x0).to_u64()
+    let h = (r.y1 - r.y0).to_u64()
+    let px: Vec<u32> = Vec.filled(w * h, 0)
+    let busy = prof.busy()
+    std.tasks.par_for_chunks_mut(mut px, w * TILE_SIDE) { i, mut part =>
+        let t = busy.begin()
+        let regs = Bank {}
+        let out: Vec<f64> = Vec.filled(TILE * std.num.max<u64>(b.outs.len(), 1), 0.0)
+        let f = q.fns[p.fun[0].to_u64()]
+        let x0: u64 = 0
+        while x0 < w {
+            if q.deadline != 0 && std.perf.now_ns() > q.deadline { break }
+            let xs: [f64; 256] = [0.0; 256]
+            let ys: [f64; 256] = [0.0; 256]
+            for k in 0..TILE {
+                let dx = r.x0.to_f64() + (x0 + (k % TILE_SIDE)).to_f64() + 0.5
+                let dy = r.y0.to_f64() + (i * TILE_SIDE + (k / TILE_SIDE)).to_f64() + 0.5
+                let (u, v) = p.point(dx, dy)
+                xs[k] = u
+                ys[k] = v
+            }
+            b.eval(f, mut regs, xs, ys, mut out)
+            for k in 0..TILE {
+                let at = (k / TILE_SIDE) * w + x0 + (k % TILE_SIDE)
+                if x0 + (k % TILE_SIDE) >= w || at >= part.len() { continue }
+                if xs[k] < p.box[0] || xs[k] > p.box[1] || ys[k] < p.box[2] || ys[k] > p.box[3] { part[at] = p.back
+                    continue }
+                let c: [f64; 32] = [0.0; 32]
+                for z in 0..std.num.min<u64>(32, b.outs.len()) { c[z] = out[z * TILE + k] }
+                part[at] = to_rgb(q.spaces, q.fns, p.space, c).pack()
+            }
+            x0 += TILE_SIDE
+        }
+        busy.end(t)
+    }
+    prof.shared(busy)
+    px
+}
+
+/// Loads a shading as a paint. `m` goes from its space to the device; `r` is what can be seen.
+pub fn Doc.shading(mut d: Doc, mut s: Scene, sh: Obj, res: Obj, m: Mat, r: Rect, pattern: bool) -> Option<u32> needs { std.tasks.Tasks } {
+    if sh.k != DICT && sh.k != STREAM { return .None }
+    let id = sh.b * 2 + if pattern { 1 } else { 0 }
+    if sh.k == DICT && s.ready.get_cloned(id) is .Some(k) {
+        if k.0 == ANY || k.0 == res.b {
+            let p = s.paints[k.1.to_u64()].clone()
+            p.inv = m.inverse() ?? return .None
+            s.paints.push(p)
+            return .Some((s.paints.len() - 1).to_u32())
+        }
+    }
+    let kind = d.get(sh, "ShadingType").int()
+    let cs = d.get2(sh, "ColorSpace", "CS")
+    // most name their colours without the resources, and then they are the same gradient wherever they are used
+    let plain = true
+    for i in 0u32..3 { if d.default_space(i, res).k == ARR { plain = false } }
+    let space = if plain { d.space_in(cs, Obj {}, mut s) } else { NONE }
+    let alone = space != NONE
+    if !alone { space = d.space_in(cs, res, mut s) }
+    if space == NONE { return .None }
+    let sk = s.spaces[space.to_u64()].kind
+    if sk == CS_PATTERN { return .None }
+    let inv = m.inverse() ?? return .None
+    let p = Paint { kind: kind.to_u8(), inv, space }
+    if pattern {
+        let bg = d.get(sh, "Background")
+        if bg.k == ARR {
+            let c: [f64; 32] = [0.0; 32]
+            let v = d.nums(bg)
+            for i in 0..std.num.min<u64>(32, v.len()) { c[i] = v[i] }
+            p.back = to_rgb(s.spaces, s.fns, space, c).pack()
+        }
+    }
+    let fo = d.get(sh, "Function")
+    if fo.k == ARR {
+        for i in 0..std.num.min<u64>(32, fo.a.to_u64()) {
+            let g = d.at(fo, i)
+            p.fun.push(d.func(g, mut s.fns, 0) ?? return .None)
+        }
+    } else if fo.k != NULL { p.fun.push(d.func(fo, mut s.fns, 0) ?? return .None) }
+    // a colour depends on a point in kind 1 and on one number in the others
+    for f in p.fun { if s.fns[f.to_u64()].nin != (if kind == 1 { 2 } else { 1 }) { return .None } }
+    let dom = d.get(sh, "Domain")
+    let dv = d.nums(dom)
+    if kind == 1 {
+        if p.fun.len() == 0 { return .None }
+        if dv.len() == 4 { for i in 0..4 { p.box[i] = dv[i] } }
+        let mo = d.get(sh, "Matrix")
+        let first = d.matrix(mo) ?? Mat {}
+        p.inv = first.then(m).inverse() ?? return .None
+        p.via = [first, m]
+        if p.fun.len() == 1 && !r.empty() {
+            if batch(s.fns[p.fun[0].to_u64()]) is .Some(b) {
+                // only where it is defined
+                let z = (p.inv.inverse() ?? return .None).box(Box4 { x0: p.box[0], y0: p.box[2], x1: p.box[1], y1: p.box[3] })
+                let r = if z.x0 > -1e9 && z.y0 > -1e9 && z.x1 < 1e9 && z.y1 < 1e9 { Box4 { x0: z.x0 - 1.0, y0: z.y0 - 1.0, x1: z.x1 + 1.0, y1: z.y1 + 1.0 }.out().meet(r) } else { r }
+                if r.empty() { r = Rect {} }
+                let px = if r.empty() { [] } else { s.func_tiles(p, b, r, mut d.prof) }
+                if s.deadline != 0 && std.perf.now_ns() > s.deadline { s.late = true }
+                let image = s.store(Image { w: r.x1 - r.x0, h: r.y1 - r.y0, x: r.x0, y: r.y0, px })
+                s.paints.push(Paint { kind: PT_GRID, image, back: p.back })
+                return .Some((s.paints.len() - 1).to_u32())
+            }
+        }
+        s.paints.push(p)
+        return .Some((s.paints.len() - 1).to_u32())
+    }
+    if dv.len() == 2 {
+        p.t0 = dv[0]
+        p.t1 = dv[1]
+    }
+    if kind == 2 || kind == 3 {
+        if p.fun.len() == 0 { return .None }
+        let co = d.get(sh, "Coords")
+        let c = d.nums(co)
+        if c.len() < (if kind == 2 { 4 } else { 6 }) { return .None }
+        for i in 0..std.num.min<u64>(6, c.len()) { p.c[i] = c[i] }
+        if kind == 3 {
+            if p.c[2] < 0.0 || p.c[5] < 0.0 { return .None }
+        }
+        let e = d.get(sh, "Extend")
+        if e.k == ARR {
+            p.e0 = d.at(e, 0).truth()
+            p.e1 = d.at(e, 1).truth()
+        }
+        p.lut = s.ramp(p)
+        s.paints.push(p)
+        if sh.k == DICT { s.ready.insert(id, (if alone { ANY } else { res.b }, (s.paints.len() - 1).to_u32())) }
+        return .Some((s.paints.len() - 1).to_u32())
+    }
+    if kind >= 4 && kind <= 7 && sh.k == STREAM { return d.mesh(mut s, sh, move p, kind, m, r) }
+    .None
+}
+
+pub fn Doc.matrix(mut d: Doc, o: Obj) -> Option<Mat> {
+    let v = d.nums(o)
+    if v.len() < 6 { return .None }
+    for i in 0..6 { if !std.f64.is_finite(v[i]) { return .None } }
+    .Some(Mat { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] })
+}
+
+// ---------------------------------------------------------------- meshes
+
+/// A vertex on the device: with functions, only the first component is used, and it is t.
+@derive(Copy)
+struct Vert { x: f64 = 0.0, y: f64 = 0.0, c: [f32; 4] = [0.0; 4] }
+
+struct Canvas {
+    r: Rect
+    px: Vec<u32>
+    lut: Vec<u32>
+    /// What has been painted.
+    used: Rect = Rect {}
+    /// Triangles left before giving up.
+    fuel: u64 = 60000000
+}
+
+priv fn Canvas.color(q: Canvas, c: [f32; 4]) -> u32 {
+    if q.lut.len() > 0 { return q.lut[(std.f32.clamp(c[0], 0.0, 1.0) * (LUT - 1).to_f32() + 0.5).to_u64()] }
+    Rgb { r: c[0], g: c[1], b: c[2] }.pack()
+}
+
+/// Gouraud triangle, at pixel centres.
+priv fn Canvas.tri(mut q: Canvas, a: Vert, b: Vert, c: Vert) {
+    let ylo = std.f64.min(a.y, std.f64.min(b.y, c.y))
+    let yhi = std.f64.max(a.y, std.f64.max(b.y, c.y))
+    if !(yhi >= q.r.y0.to_f64() && ylo <= q.r.y1.to_f64()) { return }
+    let y0 = std.f64.max(std.f64.ceil(ylo - 0.5), q.r.y0.to_f64()).to_i32()
+    let y1 = std.f64.min(std.f64.floor(yhi - 0.5), q.r.y1.to_f64() - 1.0).to_i32()
+    let det = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+    if std.f64.abs(det) < 1e-12 { return }
+    let w = (q.r.x1 - q.r.x0).to_u64()
+    for y in y0..y1 + 1 {
+        let py = y.to_f64() + 0.5
+        let lo = 1e30
+        let hi = -1e30
+        for k in 0..3 {
+            let p = if k == 0 { a } else if k == 1 { b } else { c }
+            let s = if k == 0 { b } else if k == 1 { c } else { a }
+            if (p.y <= py && s.y >= py) || (s.y <= py && p.y >= py) {
+                if p.y == s.y {
+                    lo = std.f64.min(lo, std.f64.min(p.x, s.x))
+                    hi = std.f64.max(hi, std.f64.max(p.x, s.x))
+                } else {
+                    let x = p.x + (py - p.y) * (s.x - p.x) / (s.y - p.y)
+                    lo = std.f64.min(lo, x)
+                    hi = std.f64.max(hi, x)
+                }
+            }
+        }
+        let x0 = std.f64.max(std.f64.ceil(lo - 0.5), q.r.x0.to_f64())
+        let x1 = std.f64.min(std.f64.floor(hi - 0.5), q.r.x1.to_f64() - 1.0)
+        if !(x1 >= x0) { continue }
+        let x = x0.to_i32()
+        let line = Rect { x0: x, y0: y, x1: x1.to_i32() + 1, y1: y + 1 }
+        q.used = if q.used.empty() { line } else { Rect { x0: std.num.min<i32>(q.used.x0, line.x0), y0: std.num.min<i32>(q.used.y0, y), x1: std.num.max<i32>(q.used.x1, line.x1), y1: std.num.max<i32>(q.used.y1, y + 1) } }
+        let at = (y - q.r.y0).to_u64() * w + (x - q.r.x0).to_u64()
+        for _i in 0..(x1 - x0).to_u64() + 1 {
+            let px = x.to_f64() + 0.5
+            let u = ((px - a.x) * (c.y - a.y) - (c.x - a.x) * (py - a.y)) / det
+            let v = ((b.x - a.x) * (py - a.y) - (px - a.x) * (b.y - a.y)) / det
+            let m: [f32; 4] = [0.0; 4]
+            for k in 0..3 { m[k] = a.c[k] + u.to_f32() * (b.c[k] - a.c[k]) + v.to_f32() * (c.c[k] - a.c[k]) }
+            q.px[at] = q.color(m)
+            at += 1
+            x += 1
+        }
+    }
+}
+
+/// The part that has something: a page may have hundreds of small ones.
+priv fn Canvas.cut(move q: Canvas) -> Image {
+    let u = q.used
+    let out = Image { w: u.x1 - u.x0, h: u.y1 - u.y0, x: u.x0, y: u.y0 }
+    let all = (q.r.x1 - q.r.x0).to_u64()
+    for y in u.y0..u.y1 {
+        let at = (y - q.r.y0).to_u64() * all + (u.x0 - q.r.x0).to_u64()
+        for c in q.px[at..at + (u.x1 - u.x0).to_u64()] { out.px.push(c) }
+    }
+    out
+}
+
+priv fn mixv(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let o: [f32; 4] = [0.0; 4]
+    for i in 0..4 { o[i] = a[i] + (b[i] - a[i]) * t }
+    o
+}
+
+/// A tensor patch of 16 points, row by row, and its corner colours: at (0,0), (0,1), (1,1) and (1,0) of (row, column).
+priv fn Canvas.patch(mut q: Canvas, p: [Vert; 16], c: [[f32; 4]; 4]) {
+    let b = Bounds {}
+    for v in p { b.add(v.x.to_f32(), v.y.to_f32()) }
+    if b.x1 < q.r.x0.to_f32() || b.y1 < q.r.y0.to_f32() || b.x0 > q.r.x1.to_f32() || b.y0 > q.r.y1.to_f32() { return }
+    // the grid follows the length of the control polygon
+    let len: f64 = 0.0
+    for i in 0..4 {
+        let l: f64 = 0.0
+        let k: f64 = 0.0
+        for j in 0..3 {
+            l += std.f64.hypot(p[i * 4 + j + 1].x - p[i * 4 + j].x, p[i * 4 + j + 1].y - p[i * 4 + j].y)
+            k += std.f64.hypot(p[j * 4 + 4 + i].x - p[j * 4 + i].x, p[j * 4 + 4 + i].y - p[j * 4 + i].y)
+        }
+        len = std.f64.max(len, std.f64.max(l, k))
+    }
+    let n = std.f64.clamp(std.f64.ceil(len / 5.0), 1.0, 128.0).to_u64()
+    if q.fuel < n * n { return }
+    q.fuel -= n * n
+    let prev: Vec<Vert> = []
+    for i in 0..n + 1 {
+        let u = i.to_f64() / n.to_f64()
+        let bu = bern(u)
+        let col: [Vert; 4] = [Vert {}; 4]
+        for j in 0..4 { for k in 0..4 {
+            col[j].x += bu[k] * p[k * 4 + j].x
+            col[j].y += bu[k] * p[k * 4 + j].y
+        } }
+        let line: Vec<Vert> = []
+        let ca = mixv(c[0], c[3], u.to_f32())
+        let cb = mixv(c[1], c[2], u.to_f32())
+        for j in 0..n + 1 {
+            let v = j.to_f64() / n.to_f64()
+            let bv = bern(v)
+            let z = Vert { c: mixv(ca, cb, v.to_f32()) }
+            for k in 0..4 {
+                z.x += bv[k] * col[k].x
+                z.y += bv[k] * col[k].y
+            }
+            line.push(z)
+        }
+        if i > 0 {
+            for j in 0..n {
+                q.tri(prev[j], prev[j + 1], line[j])
+                q.tri(prev[j + 1], line[j + 1], line[j])
+            }
+        }
+        prev = line
+    }
+}
+
+priv fn bern(t: f64) -> [f64; 4] {
+    let u = 1.0 - t
+    [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t]
+}
+
+/// Where each point of the stream goes in the 4x4 grid (row * 4 + column).
+const ORDER: [u8; 16] = [0, 1, 2, 3, 7, 11, 15, 14, 13, 12, 8, 4, 5, 6, 10, 9]
+
+/// How the numbers of a mesh are packed.
+struct Mesh { m: Mat, bc: u64, bp: u64, n: u64, dv: Vec<f64>, func: bool, t0: f64, span: f64, space: u32 }
+
+priv fn Mesh.point(f: Mesh, mut b: Bits) -> Vert {
+    let top = ((1u64 << f.bc.to_u32()) - 1).to_f64()
+    let x = f.dv[0] + b.get(f.bc).to_f64() / top * (f.dv[1] - f.dv[0])
+    let y = f.dv[2] + b.get(f.bc).to_f64() / top * (f.dv[3] - f.dv[2])
+    Vert { x: std.f64.clamp(f.m.x(x, y), -1e7, 1e7), y: std.f64.clamp(f.m.y(x, y), -1e7, 1e7) }
+}
+
+priv fn Mesh.color(f: Mesh, s: Scene, mut b: Bits) -> [f32; 4] {
+    let top = ((1u64 << f.bp.to_u32()) - 1).to_f64()
+    let c: [f64; 32] = [0.0; 32]
+    for i in 0..f.n { c[i] = f.dv[4 + i * 2] + b.get(f.bp).to_f64() / top * (f.dv[5 + i * 2] - f.dv[4 + i * 2]) }
+    if f.func { return [((c[0] - f.t0) / f.span).to_f32(), 0.0, 0.0, 0.0] }
+    let v = to_rgb(s.spaces, s.fns, f.space, c)
+    [v.r, v.g, v.b, 0.0]
+}
+
+fn Doc.mesh(mut d: Doc, mut s: Scene, sh: Obj, move p: Paint, kind: i64, m: Mat, r: Rect) -> Option<u32> {
+    let bc = d.get(sh, "BitsPerCoordinate").int()
+    let bp = d.get(sh, "BitsPerComponent").int()
+    let bf = d.get(sh, "BitsPerFlag").int()
+    let dec = d.get(sh, "Decode")
+    let dv = d.nums(dec)
+    let n: u64 = if p.fun.len() > 0 { 1 } else { s.spaces[p.space.to_u64()].n }
+    if bc < 1 || bc > 32 || bp < 1 || bp > 16 || dv.len() < 4 + n * 2 || n > 32 { return .None }
+    if kind != 5 && (bf < 1 || bf > 8) { return .None }
+    let data = d.decode(sh).data
+    let q = Canvas { r, px: Vec.filled((r.x1 - r.x0).to_u64() * (r.y1 - r.y0).to_u64(), p.back), lut: [] }
+    if p.fun.len() > 0 { q.lut = s.ramp(p) }
+    let b = Bits { s: data.view_of() }
+    let f = Mesh { m, bc: bc.to_u64(), bp: bp.to_u64(), n, dv, func: p.fun.len() > 0, t0: p.t0, span: if p.t1 != p.t0 { p.t1 - p.t0 } else { 1.0 }, space: p.space }
+    // looked at for each triangle, as large as the page, and for each colour, that a function may have to say
+    let seen: u64 = 0
+    if kind == 4 {
+        let va = Vert {}
+        let vb = Vert {}
+        let vc = Vert {}
+        while b.at < data.len() {
+            let flag = b.get(bf.to_u64()) & 3
+            let v = f.point(mut b)
+            v.c = f.color(s, mut b)
+            b.align()
+            if flag == 0 {
+                va = v
+                let _f = b.get(bf.to_u64())
+                vb = f.point(mut b)
+                vb.c = f.color(s, mut b)
+                b.align()
+                let _g = b.get(bf.to_u64())
+                vc = f.point(mut b)
+                vc.c = f.color(s, mut b)
+                b.align()
+            } else {
+                if flag == 1 { va = vb }
+                vb = vc
+                vc = v
+            }
+            if b.over() || s.look(mut seen) { break }
+            q.tri(va, vb, vc)
+        }
+    } else if kind == 5 {
+        let per = d.get(sh, "VerticesPerRow").int()
+        if per < 2 || per > 1000000 { return .None }
+        let prev: Vec<Vert> = []
+        while b.at < data.len() {
+            let line: Vec<Vert> = []
+            for _i in 0..per {
+                if b.at >= data.len() || s.look(mut seen) { break }
+                let v = f.point(mut b)
+                v.c = f.color(s, mut b)
+                b.align()
+                line.push(v)
+            }
+            if line.len() < per.to_u64() { break }
+            if prev.len() > 0 {
+                for i in 0..per.to_u64() - 1 {
+                    if s.look(mut seen) { break }
+                    q.tri(prev[i], prev[i + 1], line[i])
+                    q.tri(prev[i + 1], line[i + 1], line[i])
+                }
+            }
+            prev = line
+        }
+    } else {
+        let g: [Vert; 16] = [Vert {}; 16]
+        let c: [[f32; 4]; 4] = [[0.0; 4]; 4]
+        let total: u64 = if kind == 6 { 12 } else { 16 }
+        while b.at < data.len() {
+            let flag = b.get(bf.to_u64()) & 3
+            let from: u64 = 0
+            let cf: u64 = 0
+            if flag != 0 {
+                // the side it shares with the one before
+                let o = g
+                let oc = c
+                let i = flag.to_u64() * 3
+                for k in 0..4 { g[ORDER[k].to_u64()] = o[ORDER[(i + k) % 12].to_u64()] }
+                c[0] = oc[flag.to_u64()]
+                c[1] = oc[(flag.to_u64() + 1) % 4]
+                from = 4
+                cf = 2
+            }
+            for k in from..total { g[ORDER[k].to_u64()] = f.point(mut b) }
+            for k in cf..4 { c[k] = f.color(s, mut b) }
+            b.align()
+            if b.over() || s.look(mut seen) { break }
+            if kind == 6 { coons(mut g) }
+            q.patch(g, c)
+        }
+    }
+    if s.tired() { s.late = true }
+    let back = p.back
+    let image = s.store(q.cut())
+    s.paints.push(Paint { kind: PT_GRID, image, back })
+    .Some((s.paints.len() - 1).to_u32())
+}
+
+priv fn inner(a: f64, b: f64, c: f64, d: f64, e: f64, h: f64, i: f64, j: f64) -> f64 { (-4.0 * a + 6.0 * (b + c) - 2.0 * (d + e) + 3.0 * (h + i) - j) / 9.0 }
+
+/// The four inner points that make a tensor patch the same as a Coons one.
+priv fn coons(mut g: [Vert; 16]) {
+    let o = g
+    let at: [[u64; 9]; 4] = [[5, 0, 1, 4, 3, 12, 13, 7, 15], [6, 3, 2, 7, 0, 15, 14, 4, 12], [9, 12, 13, 8, 15, 0, 1, 11, 3], [10, 15, 14, 11, 12, 3, 2, 8, 0]]
+    for q in at {
+        g[q[0]].x = inner(o[q[1]].x, o[q[2]].x, o[q[3]].x, o[q[4]].x, o[q[5]].x, o[q[6]].x, o[q[7]].x, o[q[8]].x)
+        g[q[0]].y = inner(o[q[1]].y, o[q[2]].y, o[q[3]].y, o[q[4]].y, o[q[5]].y, o[q[6]].y, o[q[7]].y, o[q[8]].y)
+    }
+}
+
+test "greys as bytes are painted as whole pixels, also out of the page" {
+    for at in [(-3i32, -2i32), (0, 0), (4, 1), (9, 3), (12, 0), (-8, 0)] {
+        let s = Scene.new(10, 6)
+        let im = Image { w: 5, h: 4, x: at.0, y: at.1 }
+        for i in 0u8..20 { im.grey.push(i * 13) }
+        let whole = Image { w: 5, h: 4, x: at.0, y: at.1 }
+        for c in im.grey { whole.px.push((c.to_u32() * 0x010101) | 0xff000000) }
+        s.images.push(im)
+        s.images.push(whole)
+        s.paints.push(Paint { kind: PT_GRID, image: 0 })
+        s.paints.push(Paint { kind: PT_GRID, image: 1 })
+        for y in 0i32..6 { for x0 in 0u64..10 { for x1 in x0..11 {
+            let a: Vec<u32> = Vec.filled(10, 7)
+            let b: Vec<u32> = Vec.filled(10, 7)
+            s.paint_row(0, y, x0, x1, mut a)
+            s.paint_row(1, y, x0, x1, mut b)
+            assert a == b
+        } } }
+    }
+}
+
+test "a function that is asked for each pixel looks at the clock" {
+    let s = Scene.new(1000, 1)
+    s.fns.push(Func { kind: 4, nin: 2, nout: 1, domain: [0.0, 1000.0, 0.0, 1000.0], range: [0.0, 1.0] })
+    assert compile_ps("{ add 2000 div }", mut s.fns[0].code)
+    base_spaces(mut s.spaces)
+    let p = Paint { kind: PT_FUNC, fun: [0], box: [0.0, 1000.0, 0.0, 1000.0], via: [Mat {}, Mat {}], back: 7 }
+    for until in [0u64, 1] {
+        s.until = until
+        let row: Vec<u32> = Vec.filled(1000, 0)
+        s.func_row(p, 0, 0, 1000, mut row)
+        assert row[10] != 7 && (row[999] == 7) == (until != 0)
+    }
+}

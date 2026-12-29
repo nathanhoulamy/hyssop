@@ -1,0 +1,321 @@
+/// Following what the text refers to, inside a session: from the cursor, a click or a hint, to the place itself or to a
+/// preview of it. What refers to what is found in `mention`, `target` and `reference`.
+namespace reader
+
+/// Something that can be followed.
+enum Lead {
+    /// With the place where the file's own link goes, if it has one there.
+    Named { mention: Mention, link: Option<LinkPlace> }
+    Place { at: LinkPlace }
+    Web { address: str }
+    Refused
+}
+
+/// A lead, and where it is: one box for each of its lines.
+struct Sign { page: u64, boxes: Vec<[f32; 4]>, lead: Lead }
+
+/// Where a lead goes: the line to be at, and all that a preview shows.
+@derive(Copy, Eq)
+struct Landing { page: u64, head: [f32; 4], box: [f32; 4] }
+
+/// What is shown beside the box of a page that refers to it.
+@derive(Copy)
+struct Preview { page: u64, beside: [f32; 4], shows: Landing }
+
+struct Hint { keys: str, sign: Sign }
+
+/// The hints on the pages, and what has been typed of one.
+struct Hints { all: Vec<Hint> = [], typed: str = "", preview: bool = false }
+
+struct Guide {
+    index: References = References.of(0)
+    /// All pages before this one are in the index.
+    unread: u64 = 0
+    links: Map<u64, Vec<PageLink>> = Map.new()
+    hints: Option<Hints> = .None
+    /// What is being followed, while pages are looked at for it.
+    sought: Option<Sign> = .None
+    preview: Option<Preview> = .None
+    /// Marks where the last lead arrived, until the next command.
+    arrived: Option<Landing> = .None
+    /// To be opened by the window.
+    address: Option<str> = .None
+}
+
+/// The easiest keys first.
+const HINT_KEYS: str = "fjdkslaghrueiwotyvnbcmpqxz"
+/// Points that a preview shows of a place where nothing was recognised.
+const UNKNOWN_HEIGHT: f32 = 170.0
+/// Lines of a page that are looked at for references. The time grows with the square of it, and a page of a book has a hundred.
+const MOST_LINES: u64 = 3000
+
+/// Takes the text of a page into the index, whatever it came for.
+fn Guide.read(mut g: Guide, page: u64, text: Text) {
+    if text.lines.len() > MOST_LINES {
+        g.index.take(page, [], [])
+        return
+    }
+    if g.has_read(page) { return }
+    let targets = text.targets()
+    let mentions = text.mentions(labels_of_targets(targets))
+    g.index.take(page, move targets, mentions)
+}
+
+fn Guide.has_read(g: Guide, page: u64) -> bool { page >= g.index.read.len() || g.index.read[page] }
+
+/// Pages to read ahead, so that nothing has to be waited for later.
+fn Guide.unread_beside(mut g: Guide, asked: Vec<u64>, most: u64) -> Vec<u64> {
+    while g.unread < g.index.read.len() && g.index.read[g.unread] { g.unread += 1 }
+    let out: Vec<u64> = []
+    let page = g.unread
+    while page < g.index.read.len() && out.len() < most {
+        if !g.index.read[page] && !asked.contains(page) { out.push(page) }
+        page += 1
+    }
+    out
+}
+
+/// Ends what was shown for the last command. True if there was a preview.
+fn Guide.close(mut g: Guide) -> bool {
+    let shown = g.preview is .Some(_)
+    g.preview = .None
+    g.arrived = .None
+    shown
+}
+
+/// Everything on a page that can be followed: what the text mentions, and the links that are elsewhere.
+fn Session.signs_on(s: Session, page: u64) -> Vec<Sign> {
+    let text = s.texts.get_view(page) ?? return []
+    let links = s.guide.links.get_view(page) ?? return []
+    let out = s.guide.mentioned_on(page, text, links)
+    let mentioned: Vec<[f32; 4]> = []
+    for sign in out { for box in sign.boxes { mentioned.push(box) } }
+    for i in 0..links.len() {
+        let box = links[i].box
+        if (mentioned.any { (m: [f32; 4]) -> bool => meets(m, box) }) { continue }
+        // one link has a box for each of its lines
+        if i > 0 && out.len() > 0 && links[i].to.is_same(links[i - 1].to) { out[out.len() - 1].boxes.push(box) } else { out.push(Sign { page, boxes: [box], lead: Lead.of(links[i].to) }) }
+    }
+    out
+}
+
+fn Guide.mentioned_on(g: Guide, page: u64, text: Text, links: Vec<PageLink>) -> Vec<Sign> {
+    let out: Vec<Sign> = []
+    if text.lines.len() > MOST_LINES { return out }
+    for m in text.mentions(labels_of_targets(text.targets())) {
+        let link = text.link_under(m, links)
+        let boxes = [text.box_around(part) for part in text.select_range(m.a, m.b - 1, false)]
+        if boxes.len() > 0 && (link is .Some(_) || g.may_find(m, page)) { out.push(Sign { page, boxes: move boxes, lead: Lead.Named { mention: m.clone(), link } }) }
+    }
+    out
+}
+
+fn Lead.of(to: LinkGoal) -> Lead {
+    match to {
+        .Place { at } => Lead.Place { at }
+        .Web { address } => Lead.Web { address: address.clone() }
+        .Refused => .Refused
+    }
+}
+
+fn LinkGoal.is_same(a: LinkGoal, b: LinkGoal) -> bool {
+    if a is .Place { at } { return b is .Place { at: other } && at == other }
+    if a is .Web { address } { return b is .Web { address: other } && address == other }
+    false
+}
+
+fn meets(a: [f32; 4], b: [f32; 4]) -> bool { a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3] }
+fn contains_point(box: [f32; 4], x: f32, y: f32) -> bool { x >= box[0] && x <= box[2] && y >= box[1] && y <= box[3] }
+
+/// Whether something is known to be meant, or may still be found. A small number above the line is often only a note.
+fn Guide.may_find(g: Guide, m: Mention, page: u64) -> bool { g.index.resolve(m, page, .None) is .Some(_) || !m.raised && g.index.next_page(m, page, .None) is .Some(_) }
+
+/// So many different rows of keys, none of which begins another: single keys as far as they go, and then two.
+fn hint_keys(count: u64) -> Vec<str> {
+    let keys = HINT_KEYS.len()
+    let pairs = if count > keys { std.num.min((count - keys + keys - 2) / (keys - 1), keys) } else { 0 }
+    let out: Vec<str> = [HINT_KEYS[i..i + 1].clone() for i in 0..keys - pairs]
+    for i in keys - pairs..keys { for j in 0..keys { out.push("${HINT_KEYS[i..i + 1]}${HINT_KEYS[j..j + 1]}") } }
+    out.truncate(std.num.min(count, out.len()))
+    out
+}
+
+/// Puts a hint on everything in the window that can be followed.
+fn Session.show_hints(mut s: Session, preview: bool) {
+    let (first, end) = s.view.visible()
+    for page in first..end { for need in [Need.Text { page }, Need.Links { page }] { if !s.has_or_waits(need, Pending.Hints { preview }) { return } } }
+    let signs: Vec<Sign> = []
+    for page in first..end { for sign in s.signs_on(page) { if s.is_seen(page, sign.boxes[0]) && !(sign.lead is .Refused) { signs.push(sign.clone()) } } }
+    if signs.len() == 0 {
+        s.message = .Some("No links or references here")
+        return
+    }
+    let keys = hint_keys(signs.len())
+    s.guide.hints = .Some(Hints { all: [Hint { keys: keys[i].clone(), sign: signs[i].clone() } for i in 0..keys.len()], preview })
+}
+
+/// Whether the top of a box is in the window.
+fn Session.is_seen(s: Session, page: u64, box: [f32; 4]) -> bool {
+    let y = s.view.top_of(page) + box[1].to_f64() * s.view.page_scale(page)
+    y >= 0.0 && y < s.view.height
+}
+
+/// Takes a key while there are hints. One that begins none of them puts them away.
+fn Session.type_hint(mut s: Session, key: u32) {
+    let hints = s.guide.hints.clone() ?? return
+    s.guide.hints = .None
+    hints.typed.push(string_of([key]))
+    let left: Vec<Hint> = [h.clone() for h in hints.all if h.keys.starts_with(hints.typed)]
+    if left.len() == 0 { return }
+    if left[0].keys == hints.typed { s.follow(left[0].sign.clone(), hints.preview) } else {
+        hints.all = move left
+        s.guide.hints = .Some(move hints)
+    }
+}
+
+/// What is under the cursor, if it can be followed.
+fn Session.sign_here(s: Session) -> Option<Sign> {
+    let c = s.cursor ?? return .None
+    let box = s.box_of(c) ?? return .None
+    s.sign_at(c.page, center(box), center_y(box))
+}
+
+fn Sign.holds(s: Sign, x: f32, y: f32) -> bool { s.boxes.any { (b: [f32; 4]) -> bool => contains_point(b, x, y) } }
+
+fn Session.sign_at(s: Session, page: u64, x: f32, y: f32) -> Option<Sign> {
+    for sign in s.signs_on(page) { if sign.holds(x, y) { return .Some(sign.clone()) } }
+    .None
+}
+
+/// Follows what is shown in the preview, or else what is under the cursor. Without either, hints say what there is.
+fn Session.follow_here(mut s: Session, preview: bool) {
+    let shown = s.guide.preview
+    let _ = s.guide.close()
+    if !preview { if shown is .Some(p) {
+        s.arrive(p.shows)
+        return
+    } }
+    let c = s.cursor ?? {
+        s.show_hints(preview)
+        return
+    }
+    if !s.has_or_waits(Need.Links { page: c.page }, Pending.FollowHere { preview }) { return }
+    if s.sign_here() is .Some(sign) { s.follow(sign, preview) } else { s.message = .Some("No link or reference at the cursor") }
+}
+
+fn Session.follow(mut s: Session, move sign: Sign, preview: bool) {
+    s.guide.sought = .Some(move sign)
+    s.pursue(preview)
+}
+
+/// Goes on with what is sought, for as long as the pages that it needs are here.
+fn Session.pursue(mut s: Session, preview: bool) {
+    let sign = s.guide.sought.clone() ?? return
+    let landing: Option<Landing> = .None
+    match sign.lead {
+        .Refused => {
+            s.message = .Some("Hyssop can't open this type of link")
+            return
+        }
+        .Web { address } => {
+            s.message = .Some(address.clone())
+            if !preview { s.guide.address = .Some(address.clone()) }
+            return
+        }
+        .Place { at } => {
+            if !s.has_or_waits(Need.Read { page: at.page }, Pending.Pursue { preview }) { return }
+            landing = .Some(s.landing_at(at))
+        }
+        .Named { mention, link } => {
+            if s.guide.index.next_page(mention, sign.page, link) is .Some(page) { if !s.has_or_waits(Need.Read { page }, Pending.Pursue { preview }) { return } }
+            if s.guide.index.resolve(mention, sign.page, link) is .Some(to) { landing = .Some(if to.b > 0 { Landing { page: to.page, head: to.head, box: to.box } } else { s.landing_at(LinkPlace { page: to.page, x: to.head[0], y: to.head[1] }) }) }
+        }
+    }
+    if landing is .Some(to) {
+        if preview { s.guide.preview = .Some(Preview { page: sign.page, beside: sign.boxes[0], shows: to }) } else { s.arrive(to) }
+    } else { s.message = .Some("Reference not found in this document") }
+}
+
+/// What is at a place where a link goes: the nearest thing that was recognised, or else the part of the page under it.
+fn Session.landing_at(s: Session, at: LinkPlace) -> Landing {
+    let best: Option<Landing> = .None
+    let far = NEAR_LINK
+    for g in s.guide.index.targets {
+        let d = std.f32.abs(g.head[1] - at.y)
+        if g.page != at.page || d >= far || at.x >= g.box[2] { continue }
+        best = .Some(Landing { page: g.page, head: g.head, box: g.box })
+        far = d
+    }
+    let (width, height) = s.view.pages[at.page]
+    let y = std.f32.clamp(at.y, 0.0, height.to_f32())
+    best ?? Landing { page: at.page, head: [0.0, y, width.to_f32(), y], box: [0.0, y, width.to_f32(), std.f32.min(y + UNKNOWN_HEIGHT, height.to_f32())] }
+}
+
+/// Goes where a lead leads. The cursor comes along if there is one.
+fn Session.arrive(mut s: Session, to: Landing) {
+    s.leave()
+    s.view.go(to.page, to.box[1].to_f64() - s.view.height * MARGIN / s.view.page_scale(to.page))
+    s.view.reveal_across(to.page, to.box, to.head)
+    s.guide.arrived = .Some(to)
+    if s.cursor is .Some(_) { s.land(to.page, Spot.Near { x: to.head[0], y: center_y(to.head) }) }
+}
+
+/// A page that mentions a figure of the page after it, and has a link to a place there.
+priv fn citing() -> Session {
+    let s = Session { view: Viewport { pages: [(300.0, 200.0), (300.0, 200.0)], width: 300.0, height: 100.0, scale: 1.0 } }
+    s.open(s.view.pages.clone())
+    let first = said([("Plants are shown in Figure 1 here.", 30.0, 20.0), ("More of it is elsewhere.", 30.0, 32.0)])
+    s.guide.read(0, first)
+    s.take_text(0, first)
+    s.guide.links.insert(0, [PageLink { box: [30.0, 32.0, 60.0, 42.0], to: LinkGoal.Place { at: LinkPlace { page: 1, x: 0.0, y: 150.0 } } }])
+    s
+}
+
+priv fn Session.read_second(mut s: Session) {
+    let second = said([("Some words that say little.", 30.0, 20.0), ("Figure 1: A small plant.", 30.0, 120.0)])
+    s.guide.read(1, second)
+    s.take_text(1, second)
+    s.resume()
+}
+
+test "guide: from the cursor to a figure without a link, waiting for its page, and back" {
+    let s = citing()
+    let _ = s.type_keys("w4wgd")
+    assert s.pending is .Some(_) && s.wanted == Need.Read { page: 1 }
+    s.read_second()
+    assert s.view.page == 1 && s.cursor is .Some(c) && c.page == 1 && s.guide.arrived is .Some(_)
+    let _ = s.type_keys("\u{f}")
+    assert s.view.page == 0 && s.guide.arrived is .None
+}
+
+test "guide: a preview stays here, goes away with the next command, and can be followed" {
+    let s = citing()
+    s.read_second()
+    let _ = s.type_keys("w4wK")
+    assert s.view.page == 0 && s.guide.preview is .Some(p) && p.page == 0 && p.shows.page == 1
+    let _ = s.type_keys("\u{1b}")
+    assert s.guide.preview is .None && s.cursor is .Some(_)
+    let _ = s.type_keys("Kgd")
+    assert s.view.page == 1 && s.guide.preview is .None
+}
+
+test "guide: hints for what is mentioned and for links, by their keys" {
+    let s = citing()
+    s.read_second()
+    let _ = s.type_keys("f")
+    let hints = s.guide.hints.clone() ?? Hints {}
+    assert [h.keys.clone() for h in hints.all] == ["f", "j"]
+    s.type_hint('j')
+    assert s.guide.hints is .None && s.view.page == 1 && s.cursor is .None
+    let _ = s.type_keys("\u{f}f")
+    s.type_hint('q')
+    assert s.guide.hints is .None && s.view.page == 0
+}
+
+test "guide: no hint begins another" {
+    for count in [1u64, 25, 26, 27, 60, 400, 676, 900] {
+        let all = hint_keys(count)
+        assert all.len() == std.num.min(count, 676)
+        for i in 0..all.len() { for j in 0..all.len() { assert i == j || !all[i].starts_with(all[j]) } }
+    }
+}

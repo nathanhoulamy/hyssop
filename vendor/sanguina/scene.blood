@@ -1,0 +1,1680 @@
+/// The display list, and how a band of the page is painted from it.
+namespace sg
+
+pub const O_FILL: u8 = 0
+pub const O_RECT: u8 = 1
+pub const O_BEGIN: u8 = 2
+pub const O_END: u8 = 3
+/// Everything inside the clip: shadings by `sh`, images.
+pub const O_ALL: u8 = 4
+/// Specks that the thread that read them has drawn already: `dots[a]`.
+pub const O_DOTS: u8 = 5
+/// A stroke whose signed areas are added up already: those of `sums[a..b]`.
+pub const O_SUMS: u8 = 6
+
+@derive(Copy)
+pub struct Op {
+    pub kind: u8 = 0
+    pub eo: bool = false
+    /// Its sides are of the outline of a stroke, whose parts all turn the same way.
+    pub stroke: bool = false
+    pub blend: u8 = 0
+    pub knock: bool = false
+    pub isolated: bool = true
+    /// This element replaces what its group had before.
+    pub replace: bool = false
+    /// It lets something through: by its own opacity, a soft mask, or that of its picture. `finish` says it. What a group
+    /// has inside does not count: asking for it made pages of many groups take half as long again.
+    sheer: bool = false
+    pub alpha: f32 = 1.0
+    pub color: u32 = 0
+    /// What the colour has beyond its bytes, for the layers in 16 bits: see `Rgb.rest`.
+    pub rest: u32 = 0
+    /// 0 is the plain colour; otherwise paint number `paint - 1`.
+    pub paint: u32 = 0
+    pub clip: u32 = 0
+    /// Edges of a fill; for a group, the op that closes it.
+    pub a: u32 = 0
+    pub b: u32 = 0
+    pub r: Rect = Rect {}
+    pub box: [f32; 4] = [0.0; 4]
+    /// How many soft masks deep it is: 0 is the page itself.
+    pub level: u32 = 0
+}
+
+@derive(Copy)
+pub struct Clip {
+    pub parent: u32 = 0
+    /// The nearest clip of the chain, this one included, that needs a mask. 0 if they are all rectangles.
+    pub mask: u32 = 0
+    pub eo: bool = false
+    pub a: u32 = 0
+    pub b: u32 = 0
+    /// Soft mask number plus one.
+    pub soft: u32 = 0
+    /// There is a soft mask in the chain.
+    sheer: bool = false
+    /// All the rectangles of the chain, with their fractions, and the whole pixels it can touch.
+    pub box: [f32; 4] = [-1e9, -1e9, 1e9, 1e9]
+    pub r: Rect = Rect {}
+    /// Last op that needs it, itself or through others that hang from it.
+    pub last: u32 = 0
+    /// Last op that uses it directly, and how many other masks start from its own.
+    pub used: u32 = 0
+    pub kids: u32 = 0
+}
+
+/// A soft mask is a run of ops that the page itself skips.
+pub struct Soft {
+    pub a: u32
+    pub b: u32
+    pub luminosity: bool
+    pub backdrop: Rgb = Rgb {}
+    pub transfer: Vec<u8> = []
+    pub r: Rect = Rect {}
+    pub level: u32 = 1
+}
+
+pub struct Scene {
+    pub w: i32
+    pub h: i32
+    pub edges: Vec<Edge> = []
+    pub ops: Vec<Op> = []
+    pub clips: Vec<Clip> = []
+    pub softs: Vec<Soft> = []
+    pub dots: Vec<Dots> = []
+    pub sums: Vec<Sums> = []
+    /// What these two take, in sides.
+    room: u64 = 0
+    /// The parts of a stroke were too many on some pixel for that: the page has to be drawn again without it.
+    pub again: bool = false
+    pub paints: Vec<Paint> = []
+    pub images: Vec<Image> = []
+    /// Pictures at hand to be stretched again, by their stream.
+    whole: Map<u64, Whole> = Map.new()
+    /// Pictures too large for that, as their streams say them: see `Doc.unpacked`.
+    packed: Vec<Loaded> = []
+    /// What `MAX_HELD` limits.
+    held: u64 = 0
+    /// Pixels of `images`, in words. `MAX_STORED` limits them.
+    stored: u64 = 0
+    pub spaces: Vec<Space> = []
+    /// Where the ones made from an array are, by its place and that of the spaces it was read with: see `Doc.space_in`.
+    space_ids: Map<(u64, u64), u32> = Map.new()
+    pub fns: Vec<Func> = []
+    /// Gradients already prepared: which one, the resources it was used with, and its paint.
+    pub ready: Map<u64, (u64, u32)> = Map.new()
+    parts: Vec<Part> = []
+    /// How many translucent elements touch each square of `PILE` pixels, until some has `DRIFT` of them: then `piled` for good.
+    piles: Vec<u8> = []
+    piled: bool = false
+    /// The picture of a group: it is painted on a layer in 16 bits, and that is what it gives, in `fine_rows`.
+    pub fine: bool = false
+    pub fine_rows: Vec<Vec<u16>> = []
+    /// How many times finer than the page the bands with a copy of a group are, or 0 if there is none: see `finish`.
+    copies: i32 = 0
+    /// The first part of a big fill and how many it has.
+    part_of: Map<u64, (u32, u32)> = Map.new()
+    /// What earlier batches painted, with their own alpha; nothing if there were none.
+    below: Vec<Vec<u32>> = []
+    /// The photographs alone, like `below`, if they are asked for with `apart`; nothing if there were none.
+    photos: Vec<Vec<u32>> = []
+    apart: bool = false
+    /// When to stop painting, and whether that happened.
+    pub deadline: u64 = 0
+    pub late: bool = false
+    /// The same for the list being painted, which gets a little time even if reading it took it all.
+    until: u64 = 0
+}
+
+pub fn Scene.new(w: i32, h: i32) -> Scene {
+    let s = Scene { w, h }
+    let r = Rect { x0: 0, y0: 0, x1: w, y1: h }
+    s.clips.push(Clip { r })
+    s
+}
+
+const BAND: u64 = 32
+
+/// From its first translucent element on, its colours are in `deep`, four numbers for each pixel, in 256ths of a level, and `px` is old.
+/// In bytes, a layer of an opacity of 0.01 is rounded to a whole level, all the page alike, and many of them drift.
+struct Layer { px: Vec<u32>, deep: Vec<u16> = [], r: Rect, op: u32 }
+
+/// The pixels of a band, and in the first band of each task the times that it noted.
+struct Strip { deep: Vec<u16> = [], px: Vec<u32> = [], prof: Prof = Prof {} }
+
+struct Mask { node: u32, m: Vec<u8> }
+pub impl std.Default for Band { fn default() -> Band { Band {} } }
+
+/// What one worker needs to paint a band. Rows are counted from `y0`.
+struct Band {
+    y0: i32 = 0
+    y1: i32 = 0
+    w: u64 = 0
+    /// Rows that what is spare has room for.
+    rows: i32 = 0
+    /// How many times finer than the page its grid is: all its rows and columns are of that grid.
+    k: i32 = 1
+    acc: Acc = Acc {}
+    dense: Dense = Dense {}
+    cov: Vec<u8> = []
+    row: Vec<u32> = []
+    /// A row of a paint, whose colours are by pixel of the page, on the finer grid.
+    wide: Vec<u32> = []
+    /// A row of colours blended already with what is below.
+    mixed: Vec<u32> = []
+    stretch: Stretch = Stretch {}
+    /// Work since the last look at the clock, and whether it was too late.
+    work: u64 = 0
+    over: bool = false
+    layers: Vec<Layer> = []
+    masks: Vec<Mask> = []
+    spare: Vec<Vec<u8>> = []
+    spare_px: Vec<Vec<u32>> = []
+    spare_deep: Vec<Vec<u16>> = []
+    /// The deep layer of the last part, for the picture of a group.
+    last: Vec<u16> = []
+    /// On the finer grid, the corners of the small shapes of the band: a hash of the place, and the shape or `MANY`.
+    corners: Vec<u64> = []
+    /// In each of those places, of which sides of rectangles it is an end: left, right, top and bottom, a bit for each.
+    ends: Vec<u8> = []
+    specks: Specks = Specks {}
+    prof: Prof = Prof {}
+}
+
+/// Edges of a big fill, up to `SPLIT` of them, sorted by the bands they touch: band `i` has `edges[from[i]..from[i + 1]]`.
+struct Part { from: Vec<u32>, edges: Vec<Edge> }
+
+const BIG: u64 = 16384
+const SPLIT: u64 = 500000
+const MAX_SPLIT: u64 = 100000000
+
+/// The bands that a side touches, from the first to the one after the last.
+@inline
+priv fn bands_of(e: Edge, r: Rect) -> (u64, u64) {
+    // plain comparisons: a side that is not a number is in no band
+    let up = e.y0 < e.y1
+    let y0 = if up { e.y0 } else { e.y1 }
+    let y1 = if up { e.y1 } else { e.y0 }
+    let top = r.y0.to_f32()
+    let end = r.y1.to_f32()
+    if y0 < top { y0 = top }
+    if y1 > end { y1 = end }
+    if !(y1 > y0) { return (0, 0) }
+    (std.num.max<u64>(y0.to_u64() / BAND, r.y0.to_u64() / BAND), std.num.min<u64>(y1.to_u64() / BAND + 1, (r.y1.to_u64() - 1) / BAND + 1))
+}
+
+/// How many edges each band has, two places further on, and how many in all: one that crosses many bands is in all of them.
+priv fn count_bands(edges: [Edge], r: Rect) -> (Vec<u32>, u64) {
+    let from: Vec<u32> = Vec.filled((r.y1.to_u64() - 1) / BAND + 3, 0)
+    let all: u64 = 0
+    for e in edges {
+        let (a, b) = bands_of(e, r)
+        if b > a { all += b - a }
+        for i in a..b { from[i + 2] = from[i + 2].wrapping_add(1) }
+    }
+    (from, all)
+}
+
+/// Sorts them, from what `count_bands` gave.
+priv fn split(edges: [Edge], r: Rect, count: Vec<u32>) -> Part {
+    let from = count.clone()
+    for i in 2..from.len() { from[i] += from[i - 1] }
+    let out: Vec<Edge> = Vec.filled(from[from.len() - 1].to_u64(), Edge { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 })
+    for e in edges {
+        let (a, b) = bands_of(e, r)
+        for i in a..b {
+            out[from[i + 1].to_u64()] = e
+            from[i + 1] += 1
+        }
+    }
+    Part { from, edges: out }
+}
+
+/// Notes until when each clip is needed and sorts the big fills. Goes before `render`.
+pub fn Scene.finish(mut s: Scene) needs { std.tasks.Tasks } {
+    // the op, and where its edges begin and end
+    let big: Vec<(u64, u64, u64)> = []
+    for i in 0..s.ops.len() {
+        let o = s.ops[i]
+        if o.kind != O_FILL { continue }
+        if o.r.empty() || (o.b - o.a).to_u64() < BIG || (o.r.y1 - o.r.y0).to_u64() <= BAND { continue }
+        let a = o.a.to_u64()
+        while a < o.b.to_u64() {
+            let b = std.num.min<u64>(a + SPLIT, o.b.to_u64())
+            big.push((i, a, b))
+            a = b
+        }
+    }
+    let edges = s.edges.view_of()
+    let ops = s.ops.view_of()
+    let counts = std.tasks.par_map_dynamic(big, 1) { t => count_bands(edges[t.1..t.2], ops[t.0].r) }
+    // the fills that fit
+    let sum: u64 = 0
+    let some: Vec<u64> = []
+    let k: u64 = 0
+    while k < big.len() {
+        let end = k
+        let all: u64 = 0
+        while end < big.len() && big[end].0 == big[k].0 {
+            all += counts[end].1
+            end += 1
+        }
+        if all <= MAX_SPLIT - sum {
+            sum += all
+            s.part_of.insert(big[k].0, (some.len().to_u32(), (end - k).to_u32()))
+            for i in k..end { some.push(i) }
+        }
+        k = end
+    }
+    let parts = std.tasks.par_map_dynamic(some, 1) { i => split(edges[big[i].1..big[i].2], ops[big[i].0].r, counts[i].0) }
+    s.parts = parts
+    let copies = false
+    let work: u64 = 0
+    for i in 1..s.clips.len() { s.clips[i].sheer = s.clips[i].soft != 0 || s.clips[s.clips[i].parent.to_u64()].sheer }
+    for i in 0..s.ops.len() {
+        let o = s.ops[i]
+        // an empty one may be a picture that could not be read
+        if !o.r.empty() && o.alpha > 0.0 && (o.alpha < 1.0 || s.clips[o.clip.to_u64()].sheer || (o.paint != 0 && s.sheer_paint(o.paint - 1))) {
+            s.ops[i].sheer = true
+            if !s.piled { s.pile(o.r) }
+        }
+        if s.is_group(o) { copies = true }
+        if !o.r.empty() { work += around(o.r).0 * (if o.paint != 0 || o.blend != 0 { 4 } else { 1 }) }
+        let c = s.ops[i].clip.to_u64()
+        s.clips[c].last = std.num.max<u32>(s.clips[c].last, i.to_u32())
+        let m = s.clips[c].mask.to_u64()
+        s.clips[m].used = std.num.max<u32>(s.clips[m].used, i.to_u32())
+    }
+    if copies || s.fine { s.piled = true }
+    if copies { s.copies = if s.fine { 1 } else if work <= COPY_WORK { 4 } else if work <= COPY_WORK * 4 { 2 } else { 1 } }
+    let i = s.clips.len()
+    while i > 1 {
+        i -= 1
+        let c = s.clips[i]
+        let p = c.parent.to_u64()
+        if c.mask.to_u64() == i {
+            let up = s.clips[p].mask.to_u64()
+            s.clips[up].kids += 1
+        }
+        s.clips[p].last = std.num.max<u32>(s.clips[p].last, c.last)
+        if c.mask != 0 && c.mask.to_u64() != i {
+            let m = c.mask.to_u64()
+            s.clips[m].last = std.num.max<u32>(s.clips[m].last, c.last)
+        }
+    }
+}
+
+/// Pixels of a page with copies of groups, those with a paint four times, up to which all of them are blended on a grid four times finer.
+const COPY_WORK: u64 = 20000000
+
+@inline
+fn Scene.is_group(s: Scene, o: Op) -> bool { o.paint != 0 && s.paints[(o.paint - 1).to_u64()].kind == PT_COPY }
+
+/// Its picture has a soft mask, or is of a group.
+priv fn Scene.sheer_paint(s: Scene, id: u32) -> bool {
+    let k = s.paints[id.to_u64()].kind
+    if k == PT_COPY { return true }
+    if k == PT_GRID || k == PT_WARP || k == PT_GROW { s.images[s.paints[id.to_u64()].image.to_u64()].sheer } else { false }
+}
+
+/// Paints what there is and forgets it, so that a page of millions of elements does not hold them all at once.
+/// Only between elements: with a group open or a soft mask made, their numbers are still in use.
+pub fn Scene.batch(mut s: Scene, mut prof: Prof) needs { std.tasks.Tasks } {
+    s.below = s.paint(false, mut prof)
+    if s.apart { s.keep_photos(mut prof) }
+    s.ops.clear()
+    s.dots.clear()
+    s.sums.clear()
+    s.room = 0
+    s.parts.clear()
+    s.part_of = Map.new()
+    // in their place, if those of each clip go after those of the ones before, as nearly always: there may be a gigabyte of them
+    let n: u64 = 0
+    let apart = true
+    for c in s.clips {
+        if c.a == c.b { continue }
+        if c.a.to_u64() < n { apart = false }
+        n += (c.b - c.a).to_u64()
+    }
+    if !apart {
+        s.edges = sides_of(mut s.clips, s.edges)
+        return
+    }
+    n = 0
+    for i in 0..s.clips.len() {
+        let c = s.clips[i]
+        for k in c.a.to_u64()..c.b.to_u64() { s.edges[n + k - c.a.to_u64()] = s.edges[k] }
+        s.clips[i].unused(n)
+        n = s.clips[i].b.to_u64()
+    }
+    s.edges.truncate(n)
+}
+
+/// As if no list had used it yet, with its sides from `a` on.
+@inline
+priv fn Clip.unused(mut c: Clip, a: u64) {
+    c.b = a.to_u32() + c.b - c.a
+    c.a = a.to_u32()
+    c.last = 0
+    c.used = 0
+    c.kids = 0
+}
+
+/// Only the sides of the clips, which are left as if they had not been used yet.
+fn sides_of(mut clips: Vec<Clip>, edges: [Edge]) -> Vec<Edge> {
+    let kept: Vec<Edge> = []
+    for i in 0..clips.len() {
+        let c = clips[i]
+        clips[i].unused(kept.len())
+        for e in c.a..c.b { kept.push(edges[e.to_u64()]) }
+    }
+    kept
+}
+
+/// Time to paint a list, at least.
+const GRACE_NS: u64 = 3000000000
+
+/// Work between two looks at the clock, and at whether the drawing is still wanted.
+const LOOK: u64 = 65536
+
+/// Whether the time is over, for what may take long by itself.
+fn Scene.tired(s: Scene) -> bool {
+    let t = std.num.max<u64>(s.until, s.deadline)
+    t != 0 && late(t)
+}
+
+/// The same, but it only looks one time of each 64.
+@inline
+fn Scene.look(s: Scene, mut n: u64) -> bool {
+    n += 1
+    n & 63 == 0 && s.tired()
+}
+
+/// Sorts and paints the list. It says in `late` if there was no time for all.
+pub fn Scene.paint(mut s: Scene, white: bool, mut prof: Prof) -> Vec<Vec<u32>> needs { std.tasks.Tasks } {
+    prof.enter(P_PAINT)
+    s.until = if s.deadline == 0 { 0 } else { std.num.max<u64>(s.deadline, std.perf.now_ns() + GRACE_NS) }
+    s.finish()
+    let deep: Vec<Vec<u16>> = []
+    let px = s.render(white, mut deep, mut prof)
+    s.fine_rows = deep
+    prof.leave()
+    if s.until != 0 && (std.perf.now_ns() > s.until || std.tasks.scope_cancelled()) { s.late = true }
+    // a colour asked for while the page was read may have been cut too
+    if any_cut(s.fns) { s.late = true }
+    px
+}
+
+/// All the pixels, as 0xAABBGGRR, in strips of `BAND` rows: over white, or premultiplied with their own alpha. Those of the picture
+/// of a group go to `deep`.
+fn Scene.render(s: Scene, white: bool, mut deep: Vec<Vec<u16>>, mut prof: Prof) -> Vec<Vec<u32>> needs { std.tasks.Tasks } {
+    let w = s.w.to_u64()
+    let h = s.h.to_u64()
+    let bands = (h + BAND - 1) / BAND
+    let lists: Vec<Vec<u32>> = []
+    for _i in 0..bands { lists.push([]) }
+    // blending has to see that there is nothing below yet; the rest can start from the paper
+    let bare = !white || s.below.len() > 0
+    for i in 0..s.ops.len() {
+        let o = s.ops[i]
+        if o.r.empty() || o.level != 0 { continue }
+        if o.blend != 0 || o.replace { bare = true }
+        for b in (o.r.y0.to_u64() / BAND)..((o.r.y1.to_u64() - 1) / BAND + 1) { lists[b].push(i.to_u32()) }
+    }
+    let strips: Vec<Strip> = []
+    for _i in 0..bands { strips.push(Strip {}) }
+    // a worker keeps its buffers for a few bands
+    let run = bands / 48 + 1
+    let from = prof.clock()
+    let one = prof.twin()
+    std.tasks.par_for_chunks_mut(mut strips, run) { i, mut out =>
+        let b = Band { y0: 0, y1: 0, w, prof: one.twin() }
+        b.prof.turn(T_PAPER)
+        b.cov = Vec.filled(w + 64, 0)
+        b.row = Vec.filled(w + 64, 0)
+        for j in 0..out.len() {
+            let y0 = ((i * run + j) * BAND).to_i32()
+            let r = Rect { x0: 0, y0, x1: s.w, y1: std.num.min<i32>(y0 + BAND.to_i32(), s.h) }
+            let list = lists[i * run + j].view_of()
+            let (k, n) = s.detail(list, r)
+            if k > 1 && !s.fine && s.w <= WIDEST_NEST && s.nested(list) {
+                b.prof.turn(T_CLIP)
+                let paper: Vec<u32> = if s.below.len() > 0 { s.below[i * run + j].clone() } else { Vec.filled(w * (r.y1 - r.y0).to_u64(), if bare { 0 } else { 0xffffffff }) }
+                let (px, done) = s.nest(list, r, paper)
+                if done < list.len() {
+                    let rest = list[done..list.len()]
+                    let part = b.part(s, px, rest, s.detail(rest, r).0, r, i * run + j, bare, false)
+                    b.prof.turn(T_PAPER)
+                    px = coarser(part, b.w, b.k.to_u64())
+                }
+                b.prof.turn(T_PAPER)
+                if white && bare { for k in 0..px.len() { px[k] = over(px[k], 0xffffffff) } }
+                out[j].px = px
+                continue
+            }
+            // the specks and what goes before them, and then the rest over it. If they do not lie apart, all of it again
+            let step = if !s.fine && n == 0 && s.below.len() == 0 { s.slices(list, r, k) } else { 0 }
+            if step > 0 {
+                let y = r.y0
+                while y < r.y1 {
+                    let some = Rect { x0: 0, y0: y, x1: s.w, y1: std.num.min<i32>(y + step, r.y1) }
+                    let px = b.part(s, [], list, k, some, i * run + j, bare, false)
+                    b.prof.turn(T_PAPER)
+                    out[j].px.append_copy(coarser(px, b.w, b.k.to_u64()))
+                    y += step
+                }
+                if white && bare { for k in 0..out[j].px.len() { out[j].px[k] = over(out[j].px[k], 0xffffffff) } }
+                continue
+            }
+            let first = if n > 0 { b.part(s, [], list[0..n], 1, r, i * run + j, bare, true) } else { [] }
+            let px = if first.len() == 0 { b.part(s, [], list, k, r, i * run + j, bare, false) } else if n < list.len() { b.part(s, first, list[n..list.len()], k, r, i * run + j, bare, false) } else { first }
+            b.prof.turn(T_PAPER)
+            if s.fine {
+                out[j].deep = b.taken(px)
+                continue
+            }
+            out[j].px = coarser(px, b.w, b.k.to_u64())
+            if white && bare { for k in 0..out[j].px.len() { out[j].px[k] = over(out[j].px[k], 0xffffffff) } }
+        }
+        b.prof.turn(PARTS)
+        out[0].prof = b.prof
+    }
+    let all = prof.twin()
+    let px: Vec<Vec<u32>> = []
+    for i in 0..bands {
+        all.add(strips[i].prof)
+        px.push(std.mem.take(mut strips[i].px))
+        if s.fine { deep.push(std.mem.take(mut strips[i].deep)) }
+    }
+    prof.join(all, from)
+    px
+}
+
+/// Paints some elements of band `i` on a grid `k` times finer, over `px`, of the size of the page, or if there is nothing over
+/// what the earlier batches left. Nothing comes back if there are specks and they do not lie apart.
+fn Band.part(mut b: Band, s: Scene, px: Vec<u32>, list: [u32], k: i32, r: Rect, i: u64, bare: bool, specks: bool) -> Vec<u32> {
+    b.prof.turn(T_PAPER)
+    b.grid(k, r)
+    let n = k.to_u64()
+    let w = s.w.to_u64()
+    b.layers.clear()
+    b.layers.push(Layer { px: if px.len() > 0 { finer(px, w, n) } else if s.below.len() > 0 { finer(s.below[i], w, n) } else { Vec.filled(b.w * (b.y1 - b.y0).to_u64(), if bare { 0 } else { 0xffffffff }) }, r: r.times(k), op: NONE })
+    b.meet_corners(s, list)
+    b.work = LOOK
+    if specks { b.specks.begin(b.w * BAND) }
+    let ok = b.run(s, list)
+    b.settle_all()
+    b.specks.on = false
+    // what goes over the specks begins from these pixels
+    if !s.fine || b.k > 1 || specks { b.flatten(0) }
+    while b.masks.try_pop() is .Some(m) { b.spare.push(m.m) }
+    let l = b.layers.try_pop() ?? Layer { px: [], r: Rect {}, op: NONE }
+    b.last = l.deep
+    if ok { l.px } else { [] }
+}
+
+/// The band just painted in 16 bits, from its deep layer if that is what there is.
+fn Band.taken(mut b: Band, move px: Vec<u32>) -> Vec<u16> {
+    let deep = std.mem.take(mut b.last)
+    if deep.len() > 0 {
+        deep.truncate(px.len() * 4)
+        return deep
+    }
+    for c in coarser(px, b.w, b.k.to_u64()) { for i in 0u32..4 { deep.push((((c >> (i * 8)) & 255) << 8).to_u16()) } }
+    deep
+}
+
+/// Sides per pixel from which a band is painted on a finer grid.
+const CROWD: u64 = 2
+/// Pixels that the elements of a band may cover on the finer grid.
+const FINE_WORK: u64 = 2000000000
+/// And the pixels of all its open groups, which are in memory at once in each thread.
+const FINE_ROOM: u64 = 8000000
+/// Pixels of a picture from which the grid is only twice as fine: enlarged, there is less in each, and it takes longer.
+const FINE_PAGE: i64 = 2000000
+
+/// How many times finer than the page the grid of a band has to be. The coverage of each element is exact, but where
+/// the sides of several meet in a pixel nobody knows which part of it each one covers, and multiplying coverages is
+/// only right on average. That does not show where sides are few. Where more of them pass than there are pixels, it does.
+/// Specks know how to lie side by side, so if it is only for a row of them, they do without: it says up to where in the list.
+priv fn Scene.detail(s: Scene, list: [u32], band: Rect) -> (i32, u64) {
+    let area = ((band.x1 - band.x0).to_i64() * (band.y1 - band.y0).to_i64()).to_u64()
+    let sides: u64 = 0
+    let work: u64 = 0
+    let clip: u32 = 0
+    let open: u64 = 1
+    let most: u64 = 1
+    // sides of the specks in a row, and of the longest such row
+    let row: u64 = 0
+    let long: u64 = 0
+    let end: u64 = 0
+    let plain = true
+    let copy = false
+    for m in s.softs { most = std.num.max<u64>(most, m.level.to_u64() * 2) }
+    for i in 0..list.len() {
+        let o = s.ops[list[i].to_u64()]
+        if o.kind == O_BEGIN {
+            open += 1
+            plain = false
+            most = std.num.max<u64>(most, open)
+        }
+        if o.kind == O_END && open > 1 { open -= 1 }
+        if s.copies > 1 && s.is_group(o) { copy = true }
+        let (a, n) = around(o.r.meet(band))
+        work += if o.paint != 0 || o.blend != 0 { a * 16 } else { a }
+        if o.kind == O_DOTS { n = s.dots[o.a.to_u64()].sides[band.y0.to_u64() / BAND].to_u64() }
+        if o.kind == O_FILL || o.kind == O_RECT || o.kind >= O_DOTS { sides += n }
+        if o.kind == O_DOTS || s.speck(o) { row += n } else { row = 0 }
+        if row > long {
+            long = row
+            end = i + 1
+        }
+        let m = s.clips[o.clip.to_u64()].mask
+        if m != clip && m != 0 { sides += around(s.clips[m.to_u64()].r.meet(band)).1 }
+        clip = m
+    }
+    // blends of copies that lie on each other are only right point by point
+    if copy { return (s.copies, 0) }
+    if sides < area * CROWD { return (1, 0) }
+    let room = area * most
+    // with those apart, there may be nothing that asks for more
+    let calm = if plain && sides - long < area * CROWD { end } else { 0 }
+    if s.w.to_i64() * s.h.to_i64() <= FINE_PAGE && work * 16 <= FINE_WORK && room * 16 <= FINE_ROOM { (4, calm) } else if work * 4 <= FINE_WORK * 8 && room * 4 <= FINE_ROOM { (2, calm) } else { (1, calm) }
+}
+
+/// Rows of the page to paint at once in a band with a deep layer and much over it: a deep layer has to fit in the cache of a processor, as
+/// they go over it again and again. 0 is all of them.
+priv fn Scene.slices(s: Scene, list: [u32], band: Rect, k: i32) -> i32 {
+    if !s.piled { return 0 }
+    let sum: u64 = 0
+    let deep = false
+    let area = around(band).0
+    for id in list {
+        let o = s.ops[id.to_u64()]
+        if o.kind == O_DOTS || o.kind == O_SUMS { return 0 }
+        if o.sheer { deep = true }
+        if deep { sum += around(o.r.meet(band)).0 }
+    }
+    // small shapes would be begun again in each slice
+    if sum < area * 3 || sum < list.len() * 6000 { return 0 }
+    let fit: i32 = 16384 / std.num.max<i32>(s.w * k * k, 1)
+    std.num.max<i32>(1, fit)
+}
+
+/// The pixels of a rectangle, and about how many a shape of that size has on its sides.
+fn around(r: Rect) -> (u64, u64) {
+    if r.empty() { return (0, 0) }
+    let w = (r.x1 - r.x0).to_u64()
+    let h = (r.y1 - r.y0).to_u64()
+    (w * h, std.num.min<u64>(w * h, 2 * (w + h)))
+}
+
+fn Band.grid(mut b: Band, k: i32, r: Rect) {
+    b.y0 = r.y0 * k
+    b.y1 = r.y1 * k
+    let w = (r.x1 * k).to_u64()
+    if w == b.w && b.y1 - b.y0 <= b.rows { return }
+    b.rows = b.y1 - b.y0
+    b.k = k
+    b.w = w
+    b.spare.clear()
+    b.spare_px.clear()
+    b.spare_deep.clear()
+    b.cov = Vec.filled(w + 64, 0)
+    b.wide = Vec.filled(w + 64, 0)
+}
+
+/// Each pixel, `k` by `k` times.
+priv fn finer(px: Vec<u32>, w: u64, k: u64) -> Vec<u32> {
+    if k == 1 { return px.clone() }
+    let out: Vec<u32> = Vec.with_capacity(px.len() * k * k)
+    for y in 0..px.len() / std.num.max<u64>(w, 1) * k { for x in 0..w * k { out.push(px[y / k * w + x / k]) } }
+    out
+}
+
+/// The mean of each `k` by `k` pixels, in rows of `w` finer ones.
+@overflow(wrap)
+fn coarser(move px: Vec<u32>, w: u64, k: u64) -> Vec<u32> {
+    if k == 1 { return px }
+    let out: Vec<u32> = Vec.with_capacity(px.len() / (k * k))
+    let n = (k * k).to_u32()
+    for y in 0..px.len() / std.num.max<u64>(w, 1) / k {
+        for x in 0..w / k {
+            let a: u32 = 0x80008 * (n / 16) + (n / 4 % 4) * 0x20002
+            let b = a
+            for j in 0..k {
+                for i in 0..k {
+                    let c = px[(y * k + j) * w + x * k + i]
+                    a += c & 0xff00ff
+                    b += (c >> 8) & 0xff00ff
+                }
+            }
+            out.push(((a / n) & 0xff) | (((a >> 16) / n) << 16) | (((b & 0xffff) / n) << 8) | (((b >> 16) / n) << 24))
+        }
+    }
+    out
+}
+
+fn fill<T: Copy>(mut s: [T], v: T) { for i in 0..s.len() { s[i] = v } }
+
+/// Premultiplied source over destination, with alpha in 0..255.
+@inline(always)
+@overflow(wrap)
+fn over(s: u32, d: u32) -> u32 {
+    let k = 255 - (s >> 24)
+    s + mul8(d, k)
+}
+
+/// The four bytes of `c` times k / 255, rounded.
+@inline(always)
+@overflow(wrap)
+fn mul8(c: u32, k: u32) -> u32 {
+    let a = (c & 0xff00ff) * k + 0x800080
+    let b = ((c >> 8) & 0xff00ff) * k + 0x800080
+    (((a + ((a >> 8) & 0xff00ff)) >> 8) & 0xff00ff) | ((b + ((b >> 8) & 0xff00ff)) & 0xff00ff00)
+}
+
+/// Translucent elements from which a layer keeps more than bytes. Fewer do not drift.
+const DRIFT: u64 = 4
+const PILE: i32 = 64
+
+/// Counts a translucent element. No square is counted more than `DRIFT` times, so it ends soon.
+fn Scene.pile(mut s: Scene, all: Rect) {
+    let r = all.meet(Rect { x0: 0, y0: 0, x1: s.w, y1: s.h })
+    let wide = (s.w / PILE + 1).to_u64()
+    if s.piles.len() == 0 { s.piles = Vec.filled(wide * (s.h / PILE + 1).to_u64(), 0) }
+    if r.empty() { return }
+    for y in (r.y0 / PILE).to_u64()..((r.y1 - 1) / PILE).to_u64() + 1 { for x in (r.x0 / PILE).to_u64()..((r.x1 - 1) / PILE).to_u64() + 1 {
+        s.piles[y * wide + x] += 1
+        if s.piles[y * wide + x].to_u64() >= DRIFT {
+            s.piled = true
+            return
+        }
+    } }
+}
+
+/// From here on the top layer keeps more than bytes, if an element lets something through and there is a pile of them. It is asked of
+/// the whole page, or the whole group, and not of the band, so that all of it is rounded alike.
+fn Band.deepen(mut b: Band, s: Scene, sheer: bool) {
+    let top = b.layers.len() - 1
+    if !sheer || b.layers[top].deep.len() > 0 || !s.piled { return }
+    let group = b.layers[top].op
+    if group != NONE && (s.ops[group.to_u64()].b - group).to_u64() <= DRIFT { return }
+    let n = b.layers[top].px.len()
+    let deep = b.spare_deep.try_pop() ?? []
+    if deep.len() < n * 4 { deep = Vec.filled(n * 4, 0) }
+    let r = b.layers[top].r
+    for y in (r.y0 - b.y0).to_u64()..(r.y1 - b.y0).to_u64() {
+        let from = b.layers[top].px.view_of()[y * b.w + r.x0.to_u64()..y * b.w + r.x1.to_u64()]
+        let to = deep.slice_mut((y * b.w + r.x0.to_u64()) * 4, (y * b.w + r.x1.to_u64()) * 4)
+        let x: u64 = 0
+        while x + 4 <= from.len() {
+            let w: [u16; 16] = [0; 16]
+            for i in 0u64..16 { w[i] = (((from[x + i / 4] >> (i % 4 * 8).to_u32()) & 255) << 8).to_u16() }
+            std.simd.u16x16.store_slice(std.simd.u16x16.from_array(w), mut to, x * 4)
+            x += 4
+        }
+        while x < from.len() {
+            for i in 0u64..4 { to[x * 4 + i] = (((from[x] >> (i * 8).to_u32()) & 255) << 8).to_u16() }
+            x += 1
+        }
+    }
+    b.layers[top].deep = deep
+}
+
+/// Layer `i` in bytes again.
+@overflow(wrap)
+fn Band.flatten(mut b: Band, i: u64) {
+    if b.layers[i].deep.len() == 0 { return }
+    let deep = std.mem.take(mut b.layers[i].deep)
+    let r = b.layers[i].r
+    for y in (r.y0 - b.y0).to_u64()..(r.y1 - b.y0).to_u64() {
+        let from = deep.view_of()[(y * b.w + r.x0.to_u64()) * 4..(y * b.w + r.x1.to_u64()) * 4]
+        let to = b.layers[i].px.slice_mut(y * b.w + r.x0.to_u64(), y * b.w + r.x1.to_u64())
+        let x: u64 = 0
+        while x + 4 <= to.len() {
+            let w = ((std.simd.u16x16.load_slice(from, x * 4) + std.simd.u16x16.splat(128)) >> std.simd.u16x16.splat(8)).to_array()
+            for i in 0u64..4 { to[x + i] = w[i * 4].to_u32() | (w[i * 4 + 1].to_u32() << 8) | (w[i * 4 + 2].to_u32() << 16) | (w[i * 4 + 3].to_u32() << 24) }
+            x += 4
+        }
+        while x < to.len() {
+            to[x] = bytes_of(from, x)
+            x += 1
+        }
+    }
+    b.spare_deep.push(deep)
+}
+
+/// The pixel `at` of a deep layer, rounded.
+@inline(always)
+priv fn bytes_of(deep: [u16], at: u64) -> u32 {
+    let q = deep[at * 4..at * 4 + 4]
+    ((q[0].to_u32() + 128) >> 8) | (((q[1].to_u32() + 128) >> 8) << 8) | (((q[2].to_u32() + 128) >> 8) << 16) | (((q[3].to_u32() + 128) >> 8) << 24)
+}
+
+@inline(always)
+fn Layer.get(l: Layer, at: u64) -> u32 { if l.deep.len() == 0 { l.px[at] } else { bytes_of(l.deep, at) } }
+
+@inline(always)
+fn Layer.set(mut l: Layer, at: u64, c: u32) {
+    if l.deep.len() == 0 { l.px[at] = c } else { for i in 0u64..4 { l.deep[at * 4 + i] = (((c >> (i * 8).to_u32()) & 255) << 8).to_u16() } }
+}
+
+fn Band.push_layer(mut b: Band, r: Rect, op: u32) {
+    let n = b.w * (b.y1 - b.y0).to_u64()
+    let px = b.spare_px.try_pop() ?? []
+    if px.len() < n { px = Vec.filled(n, 0) } else {
+        for y in (r.y0 - b.y0).to_u64()..(r.y1 - b.y0).to_u64() { fill(mut px.slice_mut(y * b.w + r.x0.to_u64(), y * b.w + r.x1.to_u64()), 0) }
+    }
+    b.layers.push(Layer { px, r, op })
+}
+
+/// It says no if the specks want a finer grid.
+fn Band.run(mut b: Band, s: Scene, list: [u32]) -> bool {
+    let i: u64 = 0
+    let band = Rect { x0: 0, y0: b.y0, x1: b.w.to_i32(), y1: b.y1 }
+    while i < list.len() {
+        let id = list[i]
+        i += 1
+        let o = s.ops[id.to_u64()]
+        let r = o.r.times(b.k).meet(band)
+        // the end of a group is as much work as a picture of its size
+        let area = if o.kind == O_END { b.layers[b.layers.len() - 1].r } else { r }
+        b.work += 64 + (if o.kind == O_FILL { (o.b - o.a).to_u64() } else { 0 }) + (if area.empty() { 0 } else { (area.x1 - area.x0).to_u64() * (area.y1 - area.y0).to_u64() })
+        if b.work > LOOK && s.until != 0 {
+            b.work = 0
+            b.over = std.perf.now_ns() > s.until || std.tasks.scope_cancelled()
+        }
+        // those of a run may be pending
+        if o.kind != O_DOTS && !b.specks.on && b.specks.touched.len() > 0 {
+            b.prof.turn(T_SMALL)
+            b.settle_all()
+        }
+        if o.kind == O_BEGIN {
+            if r.empty() || b.over || (o.alpha <= 0.0 && o.blend == 0) {
+                // nothing of the group shows here
+                while i < list.len() && list[i] <= o.b { i += 1 }
+                continue
+            }
+            b.prof.turn(T_GROUP)
+            b.push_layer(r, id)
+            continue
+        }
+        if o.kind == O_END {
+            b.close(s, id)
+            continue
+        }
+        if r.empty() || b.over { continue }
+        if o.kind == O_DOTS {
+            b.prof.turn(T_SMALL)
+            if b.dots(s.dots[o.a.to_u64()]) && b.specks.on { return false }
+            continue
+        }
+        if o.kind == O_SUMS {
+            if b.specks.on { b.settle_all() }
+            b.prof.turn(T_EDGES)
+            b.sums(s, id, r)
+            continue
+        }
+        if b.specks.on {
+            if s.speck(o) {
+                b.prof.turn(T_SMALL)
+                if b.speck(s, s.edges.view_of()[o.a.to_u64()..o.b.to_u64()], id, o, r) { return false }
+                continue
+            }
+            b.settle_all()
+        }
+        b.paint(s, id, r)
+    }
+    true
+}
+
+/// Composites the top layer on the one below.
+fn Band.close(mut b: Band, s: Scene, id: u32) {
+    b.flatten(b.layers.len() - 1)
+    let l = b.layers.try_pop() ?? Layer { px: [], r: Rect {}, op: 0 }
+    let o = s.ops[l.op.to_u64()]
+    let m = b.clip_mask(s, o.clip, l.op)
+    b.prof.turn(T_GROUP)
+    b.deepen(s, o.sheer)
+    for y in l.r.y0..l.r.y1 {
+        let x0 = l.r.x0.to_u64()
+        let x1 = l.r.x1.to_u64()
+        fill(mut b.cov.slice_mut(x0, x1), 255)
+        b.clip_row(s, o.clip, m, y, x0, x1)
+        let at = (y - b.y0).to_u64() * b.w
+        // ponytail: a group takes the place of others only where it painted; its shape is not kept apart from its alpha
+        if o.replace { for x in x0..x1 { if l.px[at + x] == 0 { b.cov[x] = 0 } } }
+        b.blend(s, y, x0, x1, l.px[at..at + b.w], o.blend, o.alpha, o.replace)
+    }
+    b.spare_px.push(l.px)
+}
+
+/// The mask of a clip chain for this band, as an index in `masks`, or .None if rectangles are enough.
+fn Band.clip_mask(mut b: Band, s: Scene, clip: u32, op: u32) -> Option<u64> {
+    let node = s.clips[clip.to_u64()].mask
+    if node == 0 { return .None }
+    for i in 0..b.masks.len() { if b.masks[i].node == node { return .Some(i) } }
+    b.prof.turn(T_CLIP)
+    // masks that nobody will ask for again
+    let i: u64 = 0
+    while i < b.masks.len() {
+        if s.clips[b.masks[i].node.to_u64()].last < op {
+            if b.masks.try_remove(i) is .Some(m) { b.spare.push(m.m) }
+        } else { i += 1 }
+    }
+    let todo: Vec<u32> = []
+    let n = node
+    let from: Option<u64> = .None
+    while n != 0 {
+        todo.push(n)
+        n = s.clips[s.clips[n.to_u64()].parent.to_u64()].mask
+        for j in 0..b.masks.len() { if n != 0 && b.masks[j].node == n { from = .Some(j) } }
+        if from is .Some(_) { break }
+    }
+    let size = b.w * (b.y1 - b.y0).to_u64()
+    if from is .Some(j) {
+        let up = s.clips[b.masks[j].node.to_u64()]
+        if todo.len() == 1 && up.kids == 1 && up.used < op {
+            // nobody else wants the mask it starts from
+            let m = std.mem.take(mut b.masks[j].m)
+            b.apply_clip(s, node, mut m)
+            b.masks[j] = Mask { node, m }
+            return .Some(j)
+        }
+    }
+    let m = b.spare_mask(size)
+    if from is .Some(j) { m.copy_from_slice(0, b.masks[j].m, 0, size) } else { fill(mut m.slice_mut(0, size), 255) }
+    let seen: u64 = 0
+    while todo.try_pop() is .Some(k) {
+        if s.look(mut seen) {
+            // a chain may have a hundred thousand clips: nothing shows through one that is not finished
+            fill(mut m.slice_mut(0, size), 0)
+            b.over = true
+            break
+        }
+        b.apply_clip(s, k, mut m)
+        // others hang from this one and will come later
+        if k != node && s.clips[k.to_u64()].last > op && b.masks.len() < 24 {
+            let copy = b.spare_mask(size)
+            copy.copy_from_slice(0, m, 0, size)
+            b.masks.push(Mask { node: k, m: copy })
+        }
+    }
+    b.masks.push(Mask { node, m })
+    .Some(b.masks.len() - 1)
+}
+
+/// Room for a mask. A spare one may come from fewer rows (`Scene.slices`).
+priv fn Band.spare_mask(mut b: Band, size: u64) -> Vec<u8> {
+    let m = b.spare.try_pop() ?? []
+    if m.len() < size { Vec.filled(size, 0) } else { m }
+}
+
+/// Multiplies a mask by one clip.
+fn Band.apply_clip(mut b: Band, s: Scene, node: u32, mut m: Vec<u8>) {
+    let c = s.clips[node.to_u64()]
+    let r = c.r.times(b.k).meet(Rect { x0: 0, y0: b.y0, x1: b.w.to_i32(), y1: b.y1 })
+    if r.empty() { return }
+    if c.soft != 0 {
+        b.soft_mask(s, c.soft - 1, r, mut m)
+        return
+    }
+    b.acc.begin(r)
+    b.acc.add(s.edges.view_of()[c.a.to_u64()..c.b.to_u64()], b.k.to_f32())
+    // a side in several clips of a chain would let through less each time
+    let snap = b.k > 1 && (c.kids > 0 || s.clips[c.parent.to_u64()].mask != 0) && thick(s.edges.view_of()[c.a.to_u64()..c.b.to_u64()], b.k.to_f32())
+    let n = (r.x1 - r.x0).to_u64()
+    for y in 0..(r.y1 - r.y0).to_u64() {
+        let at = (y.to_i32() + r.y0 - b.y0).to_u64() * b.w + r.x0.to_u64()
+        let (lo, hi) = b.acc.row(y, c.eo, mut b.cov)
+        if snap { snap_row(mut b.cov.slice_mut(lo, hi)) }
+        let line = m.slice_mut(at, at + n)
+        for x in 0..lo { line[x] = 0 }
+        if hi > lo { mul_row(mut line[lo..hi], b.cov.view_of()[lo..hi]) }
+        for x in hi..n { line[x] = 0 }
+    }
+}
+
+/// The `bitmask` of 32 that are all true. `all()` says the same, but the compiler may leave it as a call, and in the rows of
+/// a page that is a fifth more time.
+const ONES: u32 = 0xffffffff
+
+/// Multiplies a row of coverages by another.
+@overflow(wrap)
+priv fn mul_row(mut a: [u8], b: [u8]) {
+    let n = std.num.min<u64>(a.len(), b.len())
+    let all = std.simd.u8x32.splat(255)
+    let i: u64 = 0
+    while i < n {
+        let to = std.num.min<u64>(i + 32, n)
+        // by one, or one by something: most of a big shape
+        if to == i + 32 {
+            let v = std.simd.u8x32.load_slice(b, i)
+            if (v == all).bitmask() == ONES {
+                i = to
+                continue
+            }
+            if (std.simd.u8x32.load_slice(a, i) == all).bitmask() == ONES || (v == std.simd.u8x32.splat(0)).bitmask() == ONES {
+                std.simd.u8x32.store_slice(v, mut a, i)
+                i = to
+                continue
+            }
+        }
+        while i < to {
+            a[i] = mul255(a[i], b[i])
+            i += 1
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn mul255(a: u8, b: u8) -> u8 {
+    let t = a.to_u32() * b.to_u32() + 128
+    ((t + (t >> 8)) >> 8).to_u8()
+}
+
+/// Paints the ops of a soft mask apart and turns them into coverage.
+fn Band.soft_mask(mut b: Band, s: Scene, id: u32, r: Rect, mut m: Vec<u8>) {
+    let q = s.softs[id.to_u64()]
+    let sub = Band { y0: b.y0, y1: b.y1, w: b.w, k: b.k }
+    sub.cov = Vec.filled(b.w + 64, 0)
+    sub.row = Vec.filled(b.w + 64, 0)
+    sub.wide = Vec.filled(b.w + 64, 0)
+    sub.push_layer(r, NONE)
+    let list: Vec<u32> = []
+    for i in q.a..q.b {
+        let o = s.ops[i.to_u64()]
+        if o.level == q.level && !o.r.times(b.k).meet(r).empty() { list.push(i) }
+    }
+    sub.prof = std.mem.replace(mut b.prof, Prof {})
+    let _ok = sub.run(s, list)
+    sub.flatten(0)
+    b.prof = std.mem.replace(mut sub.prof, Prof {})
+    b.prof.turn(T_CLIP)
+    let back = q.backdrop.pack()
+    for y in r.y0..r.y1 {
+        let at = (y - b.y0).to_u64() * b.w
+        for x in r.x0.to_u64()..r.x1.to_u64() {
+            let c = sub.layers[0].px[at + x]
+            let v: u8 = if q.luminosity {
+                let p = over(c, back)
+                (((p & 255) * 77 + ((p >> 8) & 255) * 151 + ((p >> 16) & 255) * 28 + 128) >> 8).to_u8()
+            } else { (c >> 24).to_u8() }
+            if q.transfer.len() == 256 { v = q.transfer[v.to_u64()] }
+            m[at + x] = mul255(m[at + x], v)
+        }
+    }
+}
+
+/// Multiplies `cov` by the clip in columns x0..x1 of row `y`.
+fn Band.clip_row(mut b: Band, s: Scene, clip: u32, mask: Option<u64>, y: i32, x0: u64, x1: u64) {
+    let c = s.clips[clip.to_u64()].box
+    let k = b.k.to_f32()
+    for i in 0..4 { c[i] *= k }
+    let top = y.to_f32()
+    let ky = min32(c[3], top + 1.0) - max32(c[1], top)
+    if ky < 1.0 { scale_row(mut b.cov.slice_mut(x0, x1), ky) }
+    let l = x0.to_f32()
+    if c[0] > l && x1 > x0 { scale_row(mut b.cov.slice_mut(x0, x0 + 1), l + 1.0 - c[0]) }
+    let r = x1.to_f32()
+    if c[2] < r && x1 > x0 { scale_row(mut b.cov.slice_mut(x1 - 1, x1), c[2] - r + 1.0) }
+    if mask is .Some(i) {
+        let at = (y - b.y0).to_u64() * b.w
+        let line = b.masks[i].m[at + x0..at + x1]
+        mul_row(mut b.cov.slice_mut(x0, x1), line)
+    }
+}
+
+/// All or nothing.
+priv fn snap_row(mut c: [u8]) { for i in 0..c.len() { c[i] = if c[i] >= 128 { 255 } else { 0 } } }
+
+const MANY: u64 = 0xffffffff
+/// Sides of the largest shape whose corners are looked at, and places for the corners of a band.
+const SMALL_SHAPE: u32 = 8
+const CORNERS: u64 = 262144
+
+/// The corners of a shape, one by one: a hash of the place, to 1/32 of a pixel. Each side gives its two ends.
+@overflow(wrap)
+priv fn Scene.corner(s: Scene, o: Op, i: u32) -> u64 {
+    let (x, y) = if o.kind == O_RECT { (o.box[(i % 2 * 2).to_u64()], o.box[(i / 2 * 2 + 1).to_u64()]) } else {
+        let e = s.edges[(o.a + i / 2).to_u64()]
+        if i % 2 == 0 { (e.x0, e.y0) } else { (e.x1, e.y1) }
+    }
+    let h = ((thirty_seconds(x) * 0x9e3779b97f4a7c15) ^ thirty_seconds(y)) * 0xd6e8feb86659fd93
+    (h >> 32) | 1
+}
+
+@inline
+priv fn thirty_seconds(v: f32) -> u64 { (std.f32.clamp(v, -30000.0, 30000.0) * 32.0 + 1000000.5).to_u64() }
+
+priv fn corners_of(o: Op) -> u32 {
+    if o.kind == O_RECT { 4 } else if o.kind == O_FILL && o.b - o.a <= SMALL_SHAPE { (o.b - o.a) * 2 } else { 0 }
+}
+
+/// Notes which corners of the band belong to more than one shape. Those that find no place count as of one.
+fn Band.meet_corners(mut b: Band, s: Scene, list: [u32]) {
+    b.corners.clear()
+    if b.k == 1 { return }
+    let n: u64 = 0
+    for id in list { n += corners_of(s.ops[id.to_u64()]).to_u64() }
+    let size: u64 = 64
+    while size < n * 2 && size < CORNERS { size *= 2 }
+    b.corners = Vec.filled(size, 0)
+    b.ends = Vec.filled(size, 0)
+    for id in list {
+        let o = s.ops[id.to_u64()]
+        for i in 0..corners_of(o) {
+            let h = s.corner(o, i)
+            for j in 0u64..8 {
+                let at = (h / 2 + j) & (size - 1)
+                let c = b.corners[at]
+                if c == 0 { b.corners[at] = (h << 32) | id.to_u64() }
+                if c == 0 || c >> 32 == h {
+                    if c != 0 && c & MANY != id.to_u64() { b.corners[at] = (h << 32) | MANY }
+                    if o.kind == O_RECT { b.ends[at] |= ((1u32 << (i % 2)) | (4u32 << (i / 2))).to_u8() }
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Whether all the corners of a shape are corners of others: then it lies side by side with them, and does not just cross them.
+fn Band.touches(b: Band, s: Scene, id: u32) -> bool {
+    let o = s.ops[id.to_u64()]
+    let n = corners_of(o)
+    // those of a soft mask have not been noted
+    if n == 0 || b.corners.len() == 0 { return false }
+    for i in 0..n {
+        let h = s.corner(o, i)
+        let shared = false
+        for j in 0u64..8 {
+            let c = b.corners[(h / 2 + j) & (b.corners.len() - 1)]
+            if c >> 32 == h { shared = c & MANY == MANY }
+            if c == 0 || c >> 32 == h { break }
+        }
+        if !shared { return false }
+    }
+    true
+}
+
+/// Puts on a line of the grid the sides that a rectangle shares with others: those where, at an end, another has the opposite side. Both
+/// go to the same line, so nothing is seen between them however thin they are. The other sides stay where they are: a rule drawn twice has
+/// the same sides, not opposite ones. Neither do those too near to tell one end from the other, nor specks so small that all are near.
+fn Band.join_sides(b: Band, s: Scene, id: u32, mut box: [f32; 4]) {
+    if b.corners.len() == 0 { return }
+    let o = s.ops[id.to_u64()]
+    // the places as they are noted, which are the same for both
+    let at: [f32; 4] = [0.0; 4]
+    for i in 0..4 { at[i] = std.f32.floor(o.box[i] * 32.0 + 0.5) }
+    if (o.box[2] - o.box[0]) * 32.0 < 1.0 && (o.box[3] - o.box[1]) * 32.0 < 1.0 { return }
+    let k = b.k.to_f32() / 32.0
+    for i in 0u32..4 {
+        let h = s.corner(o, i)
+        for j in 0u64..8 {
+            let n = (h / 2 + j) & (b.corners.len() - 1)
+            let c = b.corners[n]
+            if c >> 32 == h { for (both, side) in [(3u8, (i % 2 * 2).to_u64()), (12, (i / 2 * 2 + 1).to_u64())] {
+                if b.ends[n] & both == both && at[side] != at[side ^ 2] { box[side] = std.f32.floor(at[side] * k + 0.5) }
+            } }
+            if c == 0 || c >> 32 == h { break }
+        }
+    }
+}
+
+/// Whether a shape is on average at least a point of the grid thick: its area against the length of its sides.
+priv fn thick(edges: [Edge], zoom: f32) -> bool {
+    let area: f32 = 0.0
+    let len: f32 = 0.0
+    if edges.len() == 0 { return false }
+    let ox = edges[0].x0
+    let oy = edges[0].y0
+    for e in edges {
+        area += (e.x0 - ox) * (e.y1 - oy) - (e.x1 - ox) * (e.y0 - oy)
+        len += std.f32.abs(e.x1 - e.x0) + std.f32.abs(e.y1 - e.y0)
+    }
+    std.f32.abs(area) * zoom >= len
+}
+
+priv fn scale_row(mut c: [u8], k: f32) {
+    let q = (std.f32.clamp(k, 0.0, 1.0) * 255.0 + 0.5).to_u32().to_u8()
+    for i in 0..c.len() { c[i] = mul255(c[i], q) }
+}
+
+/// Coverage of [a, b) in the pixel that starts at x.
+@inline
+fn overlap(a: f32, b: f32, x: f32) -> f32 {
+    let v = min32(b, x + 1.0) - max32(a, x)
+    if v > 0.0 { v } else { 0.0 }
+}
+
+fn Band.paint(mut b: Band, s: Scene, id: u32, all: Rect) {
+    let o = s.ops[id.to_u64()]
+    let k = b.k.to_f32()
+    let r = all
+    for i in 0..4 { o.box[i] *= k }
+    if o.kind == O_RECT && b.k > 1 { b.join_sides(s, id, mut o.box) }
+    // its first and last columns are the only ones not whole, and `all` is of pixels of the page
+    if o.kind == O_RECT && b.k > 1 {
+        r.x0 = std.num.clamp<i32>(o.box[0].floor().to_i32(), r.x0, r.x1)
+        r.x1 = std.num.clamp<i32>(o.box[2].ceil().to_i32(), r.x0, r.x1)
+        // both sides of a thin one may be on the same line. What it leaves is nothing, and the rows below want something
+        if r.x0 >= r.x1 { return }
+    }
+    let m = b.clip_mask(s, o.clip, id)
+    let mine: Vec<Edge> = []
+    let edges = s.edges.view_of()[o.a.to_u64()..o.b.to_u64()]
+    if o.kind == O_FILL && o.b - o.a >= BIG.to_u32() {
+        if s.part_of.get_cloned(id.to_u64()) is .Some((first, n)) {
+            let i = (b.y0 / b.k).to_u64() / BAND
+            for k in first.to_u64()..(first + n).to_u64() { for e in s.parts[k].from[i]..s.parts[k].from[i + 1] { mine.push(s.parts[k].edges[e.to_u64()]) } }
+            edges = mine.view_of()
+        }
+    }
+    // the steps of a small shape are shorter than the clock
+    let big = edges.len() >= 256 || (r.x1 - r.x0).to_i64() * (r.y1 - r.y0).to_i64() >= 4096
+    b.prof.turn(if !big { T_SMALL } else if o.kind == O_FILL { T_EDGES } else { T_PLAIN })
+    let deep = o.kind == O_FILL && piled(edges, r, k)
+    if o.kind == O_FILL && (!deep || o.stroke) {
+        b.acc.begin(r)
+        b.acc.add(edges, k)
+        if deep && b.acc.faint() { deep = false }
+    }
+    if deep { b.dense.begin(edges, r, k) }
+    if big { b.prof.turn(if o.blend != 0 { T_BLEND } else if o.paint != 0 { T_IMAGE } else { T_PLAIN }) }
+    let snap = b.k > 1 && !deep && b.touches(s, id) && (if o.kind == O_FILL { thick(edges, k) } else { o.box[2] - o.box[0] >= 1.0 && o.box[3] - o.box[1] >= 1.0 })
+    // what a speck covers may be less than a byte can say: up or down by turns, a crowd of them adds up to what it is
+    let speck = o.kind == O_RECT && b.k > 1 && o.box[2] - o.box[0] < 1.0 && o.box[3] - o.box[1] < 1.0
+    let turn = ((id.to_u64() * 2654435769 & 0xffffffff) >> 8).to_f32() / 16777216.0
+    b.deepen(s, o.sheer)
+    let wide: i32 = -1
+    for y in r.y0..r.y1 {
+        let x0 = r.x0.to_u64()
+        let x1 = r.x1.to_u64()
+        if deep { b.dense.row((y - r.y0).to_u64(), o.eo, mut b.cov.slice_mut(x0, x1)) } else if o.kind == O_FILL {
+            let (lo, hi) = b.acc.row((y - r.y0).to_u64(), o.eo, mut b.cov.slice_mut(x0, x1))
+            if hi <= lo { continue }
+            x1 = x0 + hi
+            x0 += lo
+        } else if speck {
+            let ky = overlap(o.box[1], o.box[3], y.to_f32()) * 255.0
+            for x in x0..x1 { b.cov[x] = min32(overlap(o.box[0], o.box[2], x.to_f32()) * ky + turn, 255.0).to_u32().to_u8() }
+        } else {
+            fill(mut b.cov.slice_mut(x0, x1), 255)
+            if o.kind == O_RECT {
+                let ky = overlap(o.box[1], o.box[3], y.to_f32())
+                if ky < 1.0 { scale_row(mut b.cov.slice_mut(x0, x1), ky) }
+                let kl = overlap(o.box[0], o.box[2], x0.to_f32())
+                scale_row(mut b.cov.slice_mut(x0, x0 + 1), kl)
+                if x1 > x0 + 1 { scale_row(mut b.cov.slice_mut(x1 - 1, x1), overlap(o.box[0], o.box[2], (x1 - 1).to_f32())) }
+            }
+        }
+        if snap { snap_row(mut b.cov.slice_mut(x0, x1)) }
+        b.clip_row(s, o.clip, m, y, x0, x1)
+        if s.is_group(o) && b.lay_copy(s, o, y, x0, x1) { continue }
+        if o.paint == 0 {
+            if o.blend == 0 && !o.replace { b.solid(y, x0, x1, o.color, o.rest, o.alpha)
+                continue }
+            if b.k == 1 { fill(mut b.row.slice_mut(x0, x1), o.color) } else { fill(mut b.wide.slice_mut(x0, x1), o.color) }
+        } else if b.k == 1 { b.colours(s, o.paint, y, x0, x1) } else if wide != y / b.k {
+            wide = y / b.k
+            let n = b.k.to_u64()
+            let from = r.x0.to_u64()
+            let to = r.x1.to_u64()
+            b.colours(s, o.paint, wide, from / n, (to + n - 1) / n)
+            for x in from..to { b.wide[x] = b.row[x / n] }
+        }
+        let row = if b.k == 1 { std.mem.take(mut b.row) } else { std.mem.take(mut b.wide) }
+        b.blend(s, y, x0, x1, row, o.blend, o.alpha, o.replace)
+        if b.k == 1 { b.row = row } else { b.wide = row }
+    }
+}
+
+/// The colours of a paint in a row of the page, into `row`.
+fn Band.colours(mut b: Band, s: Scene, paint: u32, y: i32, x0: u64, x1: u64) {
+    let p = (paint - 1).to_u64()
+    if s.paints[p].kind == PT_GROW { b.stretch.row(s.paints[p], paint, s.images[s.paints[p].image.to_u64()], y, x0, x1, mut b.row) } else { s.paint_row(paint - 1, y, x0, x1, mut b.row) }
+}
+
+@overflow(wrap)
+fn Band.solid(mut b: Band, y: i32, x0: u64, x1: u64, color: u32, rest: u32, alpha: f32) {
+    let top = b.layers.len() - 1
+    let at = (y - b.y0).to_u64() * b.w
+    if b.layers[top].deep.len() > 0 {
+        lay(mut b.layers[top].deep.slice_mut((at + x0) * 4, (at + x1) * 4), b.cov.view_of()[x0..x1], [color], rest, alpha, false)
+        return
+    }
+    let dst = b.layers[top].px.slice_mut(at + x0, at + x1)
+    let cov = b.cov.view_of()[x0..x1]
+    let c = mul8(color, Rgb.byte(alpha))
+    let n = std.num.min<u64>(dst.len(), cov.len())
+    let none = std.simd.u8x32.splat(0)
+    let all = std.simd.u8x32.splat(255)
+    let i: u64 = 0
+    while i < n {
+        let to = std.num.min<u64>(i + 32, n)
+        // most of a big shape is all inside or all outside
+        if to == i + 32 {
+            let v = std.simd.u8x32.load_slice(cov, i)
+            if (v == none).bitmask() == ONES {
+                i = to
+                continue
+            }
+            if c >> 24 == 255 && (v == all).bitmask() == ONES {
+                for k in 0..4 { std.simd.u32x8.store_slice(std.simd.u32x8.splat(c), mut dst, i + k * 8) }
+                i = to
+                continue
+            }
+        }
+        while i < to {
+            // the same for 0 and for 255
+            let q = mul8(c, cov[i].to_u32())
+            dst[i] = q + mul8(dst[i], 255 - (q >> 24))
+            i += 1
+        }
+    }
+}
+
+/// The upper half of each product.
+@inline(always)
+@overflow(wrap)
+priv fn high_half(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    let r: [u16; 16] = [0; 16]
+    for i in 0..16 { r[i] = ((x[i].to_u32() * y[i].to_u32()) >> 16).to_u16() }
+    std.simd.u16x16.from_array(r)
+}
+
+/// 32 pixels under a colour that lets something through. A function of its own: in the loop of `lay` the compiler takes a part of
+/// the products out of it, and they take four times longer.
+@inline(never)
+@overflow(wrap)
+priv fn fade(mut deep: [u16], t: simd<u16, 16>, ink: simd<u16, 16>) {
+    for k in 0u64..8 {
+        let d = std.simd.u16x16.load_slice(deep, k * 16)
+        std.simd.u16x16.store_slice(d - high_half(d, t) + ink, mut deep, k * 16)
+    }
+}
+
+/// A row of premultiplied colours, or one for all, over a row of a deep layer. What each pixel hides is in 65536ths, rounded up,
+/// and both products down: so a colour is never above its own alpha, nor that above 255.
+@overflow(wrap)
+fn lay(mut deep: [u16], cov: [u8], from: [u32], rest: u32, alpha: f32, replace: bool) {
+    let n = cov.len()
+    let one = from.len() == 1
+    let a = std.num.min<u32>((std.f32.clamp(alpha, 0.0, 1.0) * 65536.0 + 0.5).to_u32(), 65535)
+    // of the coverage, and of the colours
+    let t = if replace { 65535 } else { a }
+    let all = std.simd.u8x32.splat(255)
+    let plain = one && !replace && from[0] >> 24 == 255 && n >= 32
+    let c: [u16; 16] = [0; 16]
+    if one { for i in 0u64..16 {
+        let at = (i % 4 * 8).to_u32()
+        c[i] = std.num.clamp<i32>((((from[0] >> at) & 255) * 256).to_i32() + ((rest << (24 - at)).to_i32() >> 24), 0, 65280).to_u16()
+    } }
+    let color = std.simd.u16x16.from_array(c)
+    let every = std.simd.u16x16.splat(t.to_u16())
+    let ink = high_half(color, every)
+    let part = std.simd.u16x16.splat(a.to_u16())
+    let px: [u32; 4] = [from[0]; 4]
+    let i: u64 = 0
+    while i < n {
+        if i + 32 <= n {
+            let v = std.simd.u8x32.load_slice(cov, i)
+            if (v == std.simd.u8x32.splat(0)).bitmask() == ONES {
+                i += 32
+                continue
+            }
+            if plain && (v == all).bitmask() == ONES {
+                if alpha >= 1.0 { for k in 0u64..8 { std.simd.u16x16.store_slice(color, mut deep, (i + k * 4) * 4) } } else { fade(mut deep[i * 4..i * 4 + 128], every, ink) }
+                i += 32
+                continue
+            }
+        }
+        let k4 = std.num.min<u64>(4, n - i)
+        let cs: [u32; 4] = if k4 == 4 { [cov[i].to_u32(), cov[i + 1].to_u32(), cov[i + 2].to_u32(), cov[i + 3].to_u32()] } else { [0; 4] }
+        if k4 < 4 { for k in 0..k4 { cs[k] = cov[i + k].to_u32() } }
+        if (cs[0] | cs[1] | cs[2] | cs[3]) == 0 {
+            i += 4
+            continue
+        }
+        if !one {
+            for k in 0..k4 { px[k] = from[i + k] }
+            if k4 < 4 { for k in k4..4 { px[k] = 0 } }
+            if !replace && (px[0] | px[1] | px[2] | px[3]) == 0 {
+                i += 4
+                continue
+            }
+        }
+        if k4 == 4 { std.simd.u16x16.store_slice(four(std.simd.u16x16.load_slice(deep, i * 4), px, one, color, cs, every, part, replace), mut deep, i * 4) } else {
+            let some: [u16; 16] = [0; 16]
+            for k in 0..k4 * 4 { some[k] = deep[i * 4 + k] }
+            some = four(std.simd.u16x16.from_array(some), px, one, color, cs, every, part, replace).to_array()
+            for k in 0..k4 * 4 { deep[i * 4 + k] = some[k] }
+        }
+        i += 4
+    }
+}
+
+/// Four pixels of `lay`: what is there, less what is hidden, and the colours. A colour that hides nothing takes 1 of 65536.
+@inline(always)
+@overflow(wrap)
+priv fn four(d: simd<u16, 16>, px: [u32; 4], one: bool, color: simd<u16, 16>, cov: [u32; 4], every: simd<u16, 16>, part: simd<u16, 16>, replace: bool) -> simd<u16, 16> {
+    let c: [u16; 16] = [0; 16]
+    let s: [u16; 16] = [0; 16]
+    let a: [u16; 16] = [0; 16]
+    for k in 0u64..4 { for j in 0u64..4 {
+        c[k * 4 + j] = (cov[k] * 257).to_u16()
+        s[k * 4 + j] = (((px[k] >> (j * 8).to_u32()) & 255) << 8).to_u16()
+        a[k * 4 + j] = ((px[k] >> 24) * 257).to_u16()
+    } }
+    let t = high_half(every, std.simd.u16x16.from_array(c))
+    let ink = if one { color } else { std.simd.u16x16.from_array(s) }
+    if replace { return d - high_half(d, t) + high_half(high_half(ink, part), t) }
+    d - high_half(d, high_half(t, std.simd.u16x16.from_array(a)) + std.simd.u16x16.splat(1)) + high_half(ink, t)
+}
+
+/// A row of premultiplied colours over the top layer.
+@overflow(wrap)
+fn Band.blend(mut b: Band, s: Scene, y: i32, x0: u64, x1: u64, src: [u32], mode: u8, opacity: f32, replace: bool) {
+    let top = b.layers.len() - 1
+    let at = (y - b.y0).to_u64() * b.w
+    if b.layers[top].deep.len() > 0 {
+        if mode != 0 {
+            if b.mixed.len() < b.w { b.mixed = Vec.filled(b.w, 0) }
+            for x in x0..x1 {
+                // nothing here, and it does not replace what there is
+                if src[x] >> 24 == 0 { b.cov[x] = 0 }
+                if b.cov[x] != 0 { b.mixed[x] = mix(mode, src[x], b.backdrop(s, top, at + x, replace)) }
+            }
+        }
+        lay(mut b.layers[top].deep.slice_mut((at + x0) * 4, (at + x1) * 4), b.cov.view_of()[x0..x1], if mode != 0 { b.mixed.view_of()[x0..x1] } else { src[x0..x1] }, 0, opacity, replace)
+        return
+    }
+    let alpha = Rgb.byte(opacity)
+    if mode != 0 {
+        for x in x0..x1 {
+            let k = mul255(b.cov[x], alpha.to_u8()).to_u32()
+            if k == 0 || src[x] >> 24 == 0 { continue }
+            let back = b.backdrop(s, top, at + x, replace)
+            let q = mix(mode, src[x], back)
+            let d = b.layers[top].px[at + x]
+            if replace {
+                let c = b.cov[x].to_u32()
+                b.layers[top].px[at + x] = mul8(mul8(q, alpha), c) + mul8(d, 255 - c)
+            } else {
+                let p = mul8(q, k)
+                b.layers[top].px[at + x] = p + mul8(d, 255 - (p >> 24))
+            }
+        }
+        return
+    }
+    let dst = b.layers[top].px.slice_mut(at + x0, at + x1)
+    let cov = b.cov.view_of()[x0..x1]
+    let from = src[x0..x1]
+    let n = std.num.min<u64>(dst.len(), std.num.min<u64>(cov.len(), from.len()))
+    if replace {
+        for x in 0..n {
+            let c = cov[x].to_u32()
+            dst[x] = mul8(mul8(from[x], alpha), c) + mul8(dst[x], 255 - c)
+        }
+        return
+    }
+    for x in 0..n {
+        let p = mul8(from[x], mul255(cov[x], alpha.to_u8()).to_u32())
+        dst[x] = p + mul8(dst[x], 255 - (p >> 24))
+    }
+}
+
+/// A row of a copy of a group over a deep layer, each point of the grid from its place in the picture and with no rounding on the
+/// way. It says no if there is more to it than that.
+fn Band.lay_copy(mut b: Band, s: Scene, o: Op, y: i32, x0: u64, x1: u64) -> bool {
+    let top = b.layers.len() - 1
+    let group = b.layers[top].op
+    if b.layers[top].deep.len() == 0 || o.replace || (o.blend != 0 && group != NONE && !s.ops[group.to_u64()].isolated) { return false }
+    let paint = (o.paint - 1).to_u64()
+    let inv = s.paints[paint].inv
+    let image = s.paints[paint].image.to_u64()
+    let step = 1.0 / b.k.to_f64()
+    let n = inv.points(step)
+    let alpha = std.f32.clamp(o.alpha, 0.0, 1.0) / 255.0
+    let from = (y - b.y0).to_u64() * b.w
+    for x in x0..x1 {
+        if b.cov[x] == 0 { continue }
+        let c = s.images[image].copied(inv, x.to_f64() * step, y.to_f64() * step, step, n)
+        if c[3] <= 0.0 { continue }
+        let to = b.layers[top].deep.slice_mut((from + x) * 4, (from + x) * 4 + 4)
+        let below = to[3].to_f32()
+        if o.blend != 0 && below > 0.0 {
+            let cs: [f32; 3] = [0.0; 3]
+            let cb: [f32; 3] = [0.0; 3]
+            for i in 0..3 {
+                cs[i] = min32(1.0, c[i] / c[3])
+                cb[i] = min32(1.0, to[i].to_f32() / below)
+            }
+            let r = blended(o.blend, cb, cs)
+            for i in 0..3 { c[i] = std.f32.clamp(cs[i] + below / 65280.0 * (r[i] - cs[i]), 0.0, 1.0) * c[3] }
+        }
+        let k = alpha * b.cov[x].to_f32()
+        let rest = max32(0.0, 1.0 - c[3] / 65280.0 * k)
+        for i in 0..4 { to[i] = min32(to[i].to_f32() * rest + c[i] * k + 0.5, 65280.0).to_i32().to_u16() }
+    }
+    true
+}
+
+/// What an element of the top group is blended with: the group so far, and below it whatever non-isolated groups let show.
+/// An element that replaces the others of its group (`fresh`), or that is in a group that does, does not see them.
+fn Band.backdrop(b: Band, s: Scene, top: u64, at: u64, fresh: bool) -> u32 {
+    let c = if fresh { 0 } else { b.layers[top].get(at) }
+    let i = top
+    while i > 0 && c >> 24 != 255 && b.layers[i].op != NONE && !s.ops[b.layers[i].op.to_u64()].isolated {
+        let alone = s.ops[b.layers[i].op.to_u64()].replace
+        i -= 1
+        if !alone { c = over(c, b.layers[i].get(at)) }
+    }
+    c
+}
+
+/// Source colour once blended with the backdrop, still with the alpha of the source, premultiplied.
+priv fn mix(mode: u8, s: u32, d: u32) -> u32 {
+    let sa = (s >> 24).to_f32()
+    let da = (d >> 24).to_f32() / 255.0
+    if da == 0.0 { return s }
+    let cs: [f32; 3] = [0.0; 3]
+    let cb: [f32; 3] = [0.0; 3]
+    for i in 0u32..3 {
+        cs[i.to_u64()] = min32(1.0, ((s >> (i * 8)) & 255).to_f32() / sa)
+        cb[i.to_u64()] = min32(1.0, ((d >> (i * 8)) & 255).to_f32() / 255.0 / da)
+    }
+    let r = blended(mode, cb, cs)
+    let out = s & 0xff000000
+    for i in 0u32..3 {
+        let v = cs[i.to_u64()] + da * (r[i.to_u64()] - cs[i.to_u64()])
+        out |= (std.f32.clamp(v, 0.0, 1.0) * sa + 0.5).to_u32() << (i * 8)
+    }
+    out
+}
+
+/// The colour that a blend gives, where both are whole.
+fn blended(mode: u8, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
+    let r: [f32; 3] = [0.0; 3]
+    if mode < 12 { for i in 0..3 { r[i] = separable(mode, cb[i], cs[i]) } } else if mode == 12 { r = set_lum(set_sat(cs, sat(cb)), lum(cb)) } else if mode == 13 { r = set_lum(set_sat(cb, sat(cs)), lum(cb)) } else if mode == 14 { r = set_lum(cs, lum(cb)) } else { r = set_lum(cb, lum(cs)) }
+    r
+}
+
+pub const BLENDS: str = "Normal Multiply Screen Overlay Darken Lighten ColorDodge ColorBurn HardLight SoftLight Difference Exclusion Hue Saturation Color Luminosity"
+
+priv fn separable(m: u8, b: f32, s: f32) -> f32 {
+    if m == 1 { return b * s }
+    if m == 2 { return b + s - b * s }
+    if m == 3 { return separable(8, s, b) }
+    if m == 4 { return min32(b, s) }
+    if m == 5 { return max32(b, s) }
+    if m == 6 { return if b <= 0.0 { 0.0 } else if s >= 1.0 { 1.0 } else { min32(1.0, b / (1.0 - s)) } }
+    if m == 7 { return if b >= 1.0 { 1.0 } else if s <= 0.0 { 0.0 } else { 1.0 - min32(1.0, (1.0 - b) / s) } }
+    if m == 8 { return if s <= 0.5 { b * 2.0 * s } else { b + (2.0 * s - 1.0) - b * (2.0 * s - 1.0) } }
+    if m == 9 {
+        if s <= 0.5 { return b - (1.0 - 2.0 * s) * b * (1.0 - b) }
+        let g = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { b.sqrt() }
+        return b + (2.0 * s - 1.0) * (g - b)
+    }
+    if m == 10 { return std.f32.abs(b - s) }
+    if m == 11 { return b + s - 2.0 * b * s }
+    s
+}
+
+priv fn lum(c: [f32; 3]) -> f32 { 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2] }
+priv fn low(c: [f32; 3]) -> f32 { min32(c[0], min32(c[1], c[2])) }
+priv fn high(c: [f32; 3]) -> f32 { max32(c[0], max32(c[1], c[2])) }
+priv fn sat(c: [f32; 3]) -> f32 { high(c) - low(c) }
+priv fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - lum(c)
+    let r: [f32; 3] = [c[0] + d, c[1] + d, c[2] + d]
+    let q = lum(r)
+    let n = low(r)
+    let x = high(r)
+    // three equal ones may be a little out by the rounding, and there would be 0 / 0
+    if n < 0.0 && n < q { for i in 0..3 { r[i] = q + (r[i] - q) * q / (q - n) } }
+    if x > 1.0 && x > q { for i in 0..3 { r[i] = q + (r[i] - q) * (1.0 - q) / (x - q) } }
+    r
+}
+priv fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+    let n = low(c)
+    let x = high(c)
+    if x <= n { return [0.0, 0.0, 0.0] }
+    [(c[0] - n) * s / (x - n), (c[1] - n) * s / (x - n), (c[2] - n) * s / (x - n)]
+}
+
+/// The same as `render` for small pictures, in the thread that asks for it and without a white page.
+pub fn serial(mut s: Scene, mut prof: Prof) -> Vec<u32> {
+    let out: Vec<u32> = []
+    provide { std.tasks.Tasks.Deterministic } { for p in s.paint(false, mut prof) { out.append_copy(p) } }
+    out
+}
+
+test "a batch keeps the sides of the clips, also if two have the same" {
+    provide { std.tasks.PoolTasks } {
+        // where the sides of each clip are among ten
+        for t in [[(1u32, 3u32), (3, 3), (5, 9)], [(4, 8), (2, 6), (4, 8)], [(0, 5), (0, 5), (9, 10)]] {
+            let s = Scene.new(9, 9)
+            for i in 0..10 { s.edges.push(Edge { x0: i.to_f32(), y0: 0.0, x1: 0.0, y1: 0.0 }) }
+            for c in t { s.clips.push(Clip { a: c.0, b: c.1, last: 7 }) }
+            let prof = Prof {}
+            s.batch(mut prof)
+            for i in 0..t.len() {
+                let c = s.clips[i + 1]
+                assert c.b - c.a == t[i].1 - t[i].0 && c.last == 0
+                for k in c.a..c.b { assert s.edges[k.to_u64()].x0 == (t[i].0 + k - c.a).to_f32() }
+            }
+        }
+    }
+}
+
+test "groups as large as the page do not go on after the time is over" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene.new(1500, 1500)
+        let r = Rect { x0: 0, y0: 0, x1: 1500, y1: 1500 }
+        for i in 0u32..20000 {
+            s.ops.push(Op { kind: O_BEGIN, r, blend: 15, b: i * 3 + 2 })
+            s.ops.push(Op { kind: O_ALL, r, color: 0xff00ff00 + i, blend: 15 })
+            s.ops.push(Op { kind: O_END, r, a: i * 3 })
+        }
+        let from = std.perf.now_ns()
+        s.deadline = from
+        let prof = Prof {}
+        let _px = s.paint(true, mut prof)
+        assert s.late && std.perf.now_ns() - from < 3 * GRACE_NS
+    }
+}
+
+test "a grey blended with a grey is a grey" {
+    for i in 0u32..256 { for back in [0.0f32, 0.35, 1.0] { for mode in 12u8..16 {
+        let g = i.to_f32() / 255.0
+        let want = if mode == 15 { g } else { back }
+        // not a number is neither
+        for v in blended(mode, [back; 3], [g; 3]) { assert v > want - 0.001 && v < want + 0.001 }
+    } } }
+}
+
+test "on a finer grid a rectangle is as wide as it says" {
+    // a crowd of slanted slivers above, in the same bands, asks for the grid
+    let text = ""
+    for i in 0..4000 { text.push("${i % 100} ${i / 100 % 40} m ${i % 100 + 1} ${i / 100 % 40} l ${i % 100} ${i / 100 % 40 + 3} l f ") }
+    text.push("1 g 0 0 100 100 re f 0 g 20.3 0 .1 100 re f 40.6 0 9 100 re f ")
+    // each covers less than a byte can say, and all of them 0.64 of a pixel, with no order: 1 / e^0.64 is left
+    for i in 0..6400 { text.push("${60.0 + (i % 80).to_f64() * 0.0125} ${20.0 + (i / 80).to_f64() * 0.0125} .01 .01 re f ") }
+    provide { std.tasks.PoolTasks } {
+        let px = drawn("", text, "")
+        for y in 0u64..100 {
+            let v = px[y * 100 + 20] & 255
+            assert v >= 226 && v <= 233
+            let v = px[y * 100 + 40] & 255
+            assert v >= 150 && v <= 156
+        }
+        assert px[7960] & 255 >= 126 && px[7960] & 255 <= 142
+    }
+}
+
+test "on a finer grid nothing is seen between rectangles that touch, and a rule drawn twice is as wide as it says" {
+    let text = ""
+    for i in 0..4000 { text.push("${i % 100} ${i / 100 % 40} m ${i % 100 + 1} ${i / 100 % 40} l ${i % 100} ${i / 100 % 40 + 3} l f ") }
+    text.push("1 g 0 0 100 100 re f 0 g ")
+    // upright strips of 0.2, flat ones, cells of 1.4, and a rule of 0.1 that is there twice
+    for i in 0..100 { text.push("${(100 + i * 2).to_f64() / 10.0} 50 .2 40 re f 40 ${(500 + i * 2).to_f64() / 10.0} 20 .2 re f ") }
+    for i in 0..400 { text.push("${70.3 + (i % 20).to_f64() * 1.4} ${50.3 + (i / 20).to_f64() * 1.4} 1.4 1.4 re f ") }
+    text.push("5.3 0 .1 100 re f 5.3 0 .1 100 re f ")
+    provide { std.tasks.PoolTasks } {
+        let px = drawn("", text, "")
+        for y in 32u64..48 { for from in [12u64, 42, 72] { for x in from..from + 16 { assert px[y * 100 + x] & 255 <= 2 } } }
+        for y in 0u64..100 {
+            let v = px[y * 100 + 5] & 255
+            assert v >= 206 && v <= 216
+        }
+    }
+}
+
+test "a blended rectangle so thin that no point is left for it is not drawn" {
+    let text = ""
+    for i in 0..4000 { text.push("${i % 100} ${i / 100 % 40} m ${i % 100 + 1} ${i / 100 % 40} l ${i % 100} ${i / 100 % 40 + 3} l f ") }
+    // layers enough for 16 bits, of the colour of the paper
+    text.push("1 g 0 0 100 100 re f /H gs 0 0 100 100 re f 0 0 100 100 re f 0 0 100 100 re f 0 0 100 100 re f 0 0 100 100 re f 0 g /M gs ")
+    // strips that touch, whose sides are rounded, and one that is alone, on a line of the grid
+    for i in 0..400 { text.push("${10.0 + i.to_f64() * 0.05} 0 .05 100 re f ") }
+    text.push("40 0 .000001 100 re f ")
+    provide { std.tasks.PoolTasks } {
+        let px = drawn("/ExtGState<</H<</ca .5>>/M<</ca .5/BM/Multiply>>>>", text, "")
+        for y in 0u64..100 { for x in 12u64..28 { assert px[y * 100 + x] & 255 >= 126 && px[y * 100 + x] & 255 <= 129 } }
+    }
+}
+
+/// Triangles over a page of 200 x 200, one inside another, as the clips from 1 on.
+fn clip_chain(mut s: Scene, n: u32) {
+    let r = Rect { x0: 0, y0: 0, x1: 200, y1: 200 }
+    for i in 0..n {
+        let a = s.edges.len().to_u32()
+        let x = 100.0 + (i % 50).to_f32() / 50.0
+        s.edges.push(Edge { x0: x, y0: 0.0, x1: 200.0, y1: 200.0 })
+        s.edges.push(Edge { x0: 0.0, y0: 200.0, x1: x, y1: 0.0 })
+        s.clips.push(Clip { parent: i, mask: i + 1, a, b: a + 2, r })
+    }
+}
+
+test "the clock is looked at inside a chain of clips, and nothing shows through the one that is cut" {
+    let s = Scene.new(200, 200)
+    clip_chain(mut s, 20000)
+    for (until, n) in [(0u64, 100u32), (1, 100), (1, 20000)] {
+        s.until = until
+        let b = Band { y0: 0, y1: 32, w: 200, prof: Prof {} }
+        b.cov = Vec.filled(264, 0)
+        let from = std.perf.now_ns()
+        let m = b.clip_mask(s, n, 0) ?? return assert false
+        assert b.over == (until != 0)
+        let seen = false
+        for c in b.masks[m].m { if c != 0 { seen = true } }
+        assert seen != b.over && std.perf.now_ns() - from < 1000000000
+    }
+}

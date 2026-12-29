@@ -1,0 +1,601 @@
+/// The state of reading one document: the position, the cursor, the selection, and what each command does to them. It asks
+/// for what it lacks through `wanted`, and gives what is to be copied in `copied` and what is to be opened in `to_open`; windows
+/// and processes are elsewhere.
+namespace reader
+
+/// Points that `j` moves the page, without a cursor.
+const SCROLL_STEP: f64 = 60.0
+const ZOOM_STEP: f64 = 0.9
+/// Pages without text that a motion goes through before it gives up, so as not to read a whole scanned book.
+const MOST_EMPTY_PAGES: u64 = 20
+const FAR_AWAY: f32 = 1e9
+
+/// A letter of the document.
+@derive(Copy, Eq)
+struct Cursor { page: u64, at: u64 }
+
+fn Cursor.before(a: Cursor, b: Cursor) -> bool { a.page < b.page || a.page == b.page && a.at < b.at }
+fn in_order(a: Cursor, b: Cursor) -> (Cursor, Cursor) { if b.before(a) { (b, a) } else { (a, b) } }
+
+/// It goes from the anchor to the cursor, with both.
+@derive(Copy)
+struct Selection { shape: Shape, anchor: Cursor }
+
+/// How much an operator takes with a motion: up to where it goes, that letter too, or all the lines.
+@derive(Copy, Eq)
+enum Reach { UpTo, Through, Lines }
+
+/// An operator at work: where it began.
+@derive(Copy)
+struct Operation { operator: Operator, from: Cursor, reach: Reach }
+
+@derive(Copy)
+enum Spot { Start, End, Near { x: f32, y: f32 }, Letter { at: u64 } }
+
+/// What a command may lack of a page: its text, its notes, its links, or its part in the index of references. Or of the file: the
+/// pages that have notes, its table of contents, or what its pages are called.
+@derive(Copy, Eq)
+enum Need { Text { page: u64 }, Notes { page: u64 }, Links { page: u64 }, Read { page: u64 }, NotedPages, Chapters, Labels }
+
+/// What waits for `wanted`.
+@derive(Copy)
+enum Pending {
+    Move { motion: Motion, times: u64 }
+    Land { page: u64, spot: Spot }
+    Select { shape: Shape }
+    Operate { operator: Operator, origin: Cursor }
+    Object { portion: Portion, operator: Option<Operator> }
+    NextNote { forward: bool, times: u64 }
+    Hints { preview: bool }
+    FollowHere { preview: bool }
+    Pursue { preview: bool }
+    VisitNote { note: Chosen }
+    Choose { listing: Listing }
+    NextChapter { forward: bool, times: u64 }
+}
+
+struct Session {
+    view: Viewport = Viewport {}
+    /// ponytail: every text read stays; a book of a thousand pages is some 60 MB.
+    texts: Map<u64, Text> = Map.new()
+    /// Pages read in the order of the engine instead of the one of their content.
+    reordered: Set<u64> = Set.new()
+    /// There only while a letter of a text in `texts` has it.
+    cursor: Option<Cursor> = .None
+    /// Where `j` and `k` go down, in points of the page.
+    column: f32 = 0.0
+    selection: Option<Selection> = .None
+    /// The cursor is there only for what the mouse has selected: it is not shown, and goes when the selection ends.
+    lent: bool = false
+    operation: Option<Operation> = .None
+    pending: Option<Pending> = .None
+    wanted: Need = Need.Text { page: 0 }
+    copied: Option<str> = .None
+    jumps: Jumps = Jumps {}
+    marks: Map<u32, Place> = Map.new()
+    finder: Finder = Finder {}
+    notebook: Notebook = Notebook {}
+    guide: Guide = Guide {}
+    chooser: Chooser = Chooser {}
+    /// The table of contents, which may be empty, once it is known.
+    chapters: Option<Vec<Chapter>> = .None
+    /// What the pages are called; empty if the file does not say.
+    labels: Option<Vec<str>> = .None
+    /// A document to open, where the settings say.
+    to_open: Option<str> = .None
+    /// Pages are shown as they are in the file, with its colours and the borders of its links.
+    original_colours: bool = false
+    /// Something to tell the reader.
+    message: Option<str> = .None
+}
+
+/// What an operator takes with a motion. `gg` and `G` take lines, as in Vim.
+fn reach_of(action: Action) -> Reach {
+    let .Move { motion } = action else { return .Lines }
+    if motion is .Down | .Up { .Lines } else if motion is .End | .Last { .Through } else { .UpTo }
+}
+
+/// Begins a document with pages of these sizes.
+fn Session.open(mut s: Session, move pages: Vec<(f64, f64)>) {
+    s.finder.search = Search.new(pages.len())
+    s.guide.index = References.of(pages.len())
+    s.view.pages = move pages
+}
+
+fn Session.perform(mut s: Session, command: Command) {
+    if s.view.pages.len() == 0 { return }
+    s.message = .None
+    s.finder.counting = false
+    s.abandon()
+    let before = s.cursor
+    let previewed = if command.action is .Follow { .. } { false } else { s.guide.close() }
+    if command.operator is .Some(operator) && !(command.action is .Object { .. }) { if !s.begin_operation(operator, reach_of(command.action)) { return } }
+    let times = command.times()
+    match command.action {
+        .Move { motion } => s.move_or_scroll(motion, times)
+        .Object { object, around } => s.take_object(Portion { object, around, times }, command.operator)
+        .HalfPageDown => s.scroll_with_cursor(s.view.height * 0.5 * times.to_f64())
+        .HalfPageUp => s.scroll_with_cursor(s.view.height * -0.5 * times.to_f64())
+        .PageDown => s.scroll_with_cursor(s.view.window_page() * times.to_f64())
+        .PageUp => s.scroll_with_cursor(s.view.window_page() * -1.0 * times.to_f64())
+        .FirstPage => s.go_to(times - 1, .Start)
+        .LastPage => if command.count > 0 { s.go_to(times - 1, .Start) } else { s.go_to(s.view.pages.len() - 1, .End) }
+        .Select { shape } => s.select(shape)
+        .SwapEnds => s.swap_ends()
+        .Operate { operator } => if s.cursor is .Some(origin) { s.operate(operator.counted(command.count), origin) }
+        .OperateLines { operator } => if s.begin_operation(operator, .Lines) && times > 1 { s.move_cursor(.Down, times - 1) }
+        .ChangeOrder => s.change_order()
+        .SetMark => { let _ = s.marks.insert(command.letter, s.here()) }
+        .GoToMark => s.go_to_mark(if command.letter == '`' { LAST_JUMP } else { command.letter })
+        .JumpBack => if s.jumps.back(s.here(), times) is .Some(place) { s.return_to(place) }
+        .JumpForward => if s.jumps.forward(times) is .Some(place) { s.return_to(place) }
+        .ShowPlace => s.message = .Some("Page ${s.view.page + 1} of ${s.view.pages.len()}")
+        .Tabs { .. } => {}
+        // the window has the prompt
+        .OpenPrompt { kind } => if !(kind is .Command) { s.begin_search(kind is .SearchForward) }
+        .NextMatch { same_way } => s.next_match(same_way, times)
+        .SearchWord { forward } => s.search_word(forward, times)
+        .AddNote => s.add_note()
+        .EditNote => s.edit_note()
+        .DeleteNote => s.delete_note()
+        .NextNote { forward } => s.next_note(forward, times)
+        .NextChapter { forward } => s.next_chapter(forward, times)
+        .Choose { listing } => s.choose_from(listing)
+        .Undo => s.undo(times)
+        .Redo => s.redo(times)
+        .ShowHints { preview } => s.show_hints(preview)
+        .Follow { preview } => s.follow_here(preview)
+        .ZoomIn => s.view.zoom_by(1.0 / ZOOM_STEP)
+        .ZoomOut => s.view.zoom_by(ZOOM_STEP)
+        .SwitchColours => s.original_colours = !s.original_colours
+        // the window has the sheet and the slides
+        .ShowKeys | .Present | .Blacken => {}
+        .Cancel => if !previewed { s.cancel() }
+    }
+    s.finish_operation()
+    s.keep_cursor(before)
+}
+
+/// A command that moves the cursor of a selection made with the mouse makes it a cursor like any other.
+fn Session.keep_cursor(mut s: Session, before: Option<Cursor>) { if s.cursor != before || s.selection is .None { s.lent = false } }
+
+/// Goes on with what waited, if what it lacked is here.
+fn Session.resume(mut s: Session) {
+    let pending = s.pending ?? return
+    if !s.has(s.wanted) { return }
+    s.pending = .None
+    let before = s.cursor
+    match pending {
+        .Move { motion, times } => s.move_cursor(motion, times)
+        .Land { page, spot } => s.land(page, spot)
+        .Select { shape } => s.select(shape)
+        .Operate { operator, origin } => s.operate(operator, origin)
+        .Object { portion, operator } => s.take_object(portion, operator)
+        .NextNote { forward, times } => s.next_note(forward, times)
+        .Hints { preview } => s.show_hints(preview)
+        .FollowHere { preview } => s.follow_here(preview)
+        .Pursue { preview } => s.pursue(preview)
+        .VisitNote { note } => s.visit_note(note)
+        .Choose { listing } => s.choose_from(listing)
+        .NextChapter { forward, times } => s.next_chapter(forward, times)
+    }
+    s.finish_operation()
+    s.keep_cursor(before)
+}
+
+/// A new command puts an end to the one that still waited.
+fn Session.abandon(mut s: Session) {
+    if s.pending is .Some(.Operate { origin, .. }) {
+        s.cursor = .Some(origin)
+        s.end_selection()
+    }
+    if s.operation is .Some(o) { s.cursor = .Some(o.from) }
+    s.operation = .None
+    s.pending = .None
+    s.finder.goal = .None
+}
+
+fn Session.has(s: Session, need: Need) -> bool {
+    match need {
+        .Text { page } => s.texts.contains(page)
+        .Notes { page } => s.notebook.saved.contains(page)
+        .Links { page } => s.guide.links.contains(page)
+        .Read { page } => s.guide.has_read(page)
+        .NotedPages => s.notebook.noted is .Some(_)
+        .Chapters => s.chapters is .Some(_)
+        .Labels => s.labels is .Some(_)
+    }
+}
+
+/// Whether something is here. If not, `pending` goes on when it is.
+fn Session.has_or_waits(mut s: Session, need: Need, pending: Pending) -> bool {
+    if s.has(need) { return true }
+    s.wanted = need
+    s.pending = .Some(pending)
+    false
+}
+
+fn Session.has_text(mut s: Session, page: u64, pending: Pending) -> bool { s.has_or_waits(Need.Text { page }, pending) }
+
+/// A page that cannot be read has an empty text.
+fn Session.take_text(mut s: Session, page: u64, move text: Text) { s.texts.insert(page, move text) }
+
+fn Session.box_of(s: Session, c: Cursor) -> Option<[f32; 4]> {
+    let text = s.texts.get_view(c.page) ?? return .None
+    .Some(text.letters[c.at].box)
+}
+
+fn Session.move_or_scroll(mut s: Session, motion: Motion, times: u64) {
+    if s.cursor is .None {
+        let step = SCROLL_STEP * s.view.scale * times.to_f64()
+        if motion is .Down {
+            s.view.left += step
+            return
+        }
+        if motion is .Up {
+            s.view.left -= step
+            return
+        }
+        if motion is .Left | .Right { s.view.pan(if motion is .Right { step } else { 0.0 - step }) }
+        if motion.in_line() { return }
+    }
+    s.move_cursor(motion, times)
+}
+
+/// Where a motion begins: a page, and the letter there, or none to enter the page. Without a cursor, it is just before the
+/// first line that is seen whole.
+fn Session.start_of(s: Session, motion: Motion) -> (u64, Option<u64>) {
+    if s.cursor is .Some(c) { return (c.page, .Some(c.at)) }
+    let page = s.view.page
+    let text = s.texts.get_view(page) ?? return (page, .None)
+    let first = text.first_below(s.top_in_points())
+    if first is .Some(i) { return (page, if i == 0 { .None } else if motion.forward() { .Some(i - 1) } else { .Some(i) }) }
+    if motion.forward() && page + 1 < s.view.pages.len() { (page + 1, .None) } else { (page, .None) }
+}
+
+/// Points of the first page that are above the window.
+fn Session.top_in_points(s: Session) -> f32 { (s.view.offset / s.view.page_scale(s.view.page)).to_f32() }
+
+fn Session.move_cursor(mut s: Session, motion: Motion, times: u64) {
+    if s.cursor is .None && !s.has_text(s.view.page, Pending.Move { motion, times }) { return }
+    let (page, at) = s.start_of(motion)
+    let left = times
+    let empty: u64 = 0
+    while left > 0 {
+        if !s.has_text(page, Pending.Move { motion, times: left }) { return }
+        let next: Option<u64> = if s.texts.get_view(page) is .Some(text) { text.move_by(motion, at, s.column) } else { .None }
+        if next is .Some(i) {
+            at = next
+            s.cursor = .Some(Cursor { page, at: i })
+            left -= 1
+            empty = 0
+            continue
+        }
+        empty += 1
+        let last = if motion.forward() { page + 1 >= s.view.pages.len() } else { page == 0 }
+        if last || empty > MOST_EMPTY_PAGES {
+            s.reach_the_end(motion)
+            break
+        }
+        page = if motion.forward() { page + 1 } else { page - 1 }
+        at = .None
+    }
+    s.settle_cursor(motion)
+}
+
+/// `y)` in the last sentence of the document has no next sentence to go up to, and takes what is left.
+fn Session.reach_the_end(mut s: Session, motion: Motion) {
+    let o = s.operation ?? return
+    let c = s.cursor ?? return
+    if !motion.forward() || o.reach is .Lines { return }
+    let text = s.texts.get_view(c.page) ?? return
+    s.cursor = .Some(Cursor { page: c.page, at: text.letters.len() - 1 })
+    s.operation = .Some(Operation { reach: .Through, ..o })
+}
+
+/// After a motion the page follows the cursor. An operator leaves everything where it was.
+fn Session.settle_cursor(mut s: Session, motion: Motion) {
+    if s.operation is .Some(_) { return }
+    s.notebook.chosen = .None
+    let c = s.cursor ?? return
+    let box = s.box_of(c) ?? return
+    if motion is .Last { s.column = FAR_AWAY } else if !(motion is .Down | .Up) { s.column = center(box) }
+    s.view.reveal(c.page, box, MARGIN)
+    s.show_across(c)
+}
+
+/// Where the pages are wider than the window, the line of a letter is brought into it.
+fn Session.show_across(mut s: Session, c: Cursor) {
+    let text = s.texts.get_view(c.page) ?? return
+    s.view.reveal_across(c.page, text.lines[text.line_of(c.at)].box, text.letters[c.at].box)
+}
+
+fn Session.here(s: Session) -> Place {
+    let cursor: Option<Point> = .None
+    if s.cursor is .Some(c) && !s.lent { if s.box_of(c) is .Some(box) { cursor = .Some(Point { page: c.page, x: center(box), y: center_y(box) }) } }
+    Place { page: s.view.page, y: s.top_in_points().to_f64(), cursor }
+}
+
+/// Keeps the place that a jump is about to leave.
+fn Session.leave(mut s: Session) { s.leave_place(s.here()) }
+
+fn Session.leave_place(mut s: Session, place: Place) {
+    s.jumps.remember(place)
+    let _ = s.marks.insert(LAST_JUMP, place)
+}
+
+fn Session.go_to_mark(mut s: Session, letter: u32) {
+    let place = s.marks.get(letter) ?? {
+        s.message = .Some("Mark ${string_of([letter])} is not set")
+        return
+    }
+    s.leave()
+    s.return_to(place)
+}
+
+fn Session.return_to(mut s: Session, place: Place) {
+    s.view.go(place.page, place.y)
+    if place.cursor is .Some(point) { s.land(point.page, Spot.Near { x: point.x, y: point.y }) } else {
+        s.cursor = .None
+        s.selection = .None
+    }
+}
+
+fn Session.go_to(mut s: Session, page: u64, spot: Spot) {
+    let to = std.num.min(page, s.view.pages.len() - 1)
+    if s.operation is .None {
+        s.leave()
+        s.view.go(to, 0.0)
+    }
+    if s.cursor is .Some(_) { s.land(to, spot) } else if spot is .End { s.view.scroll(s.view.height_with_gap(to)) }
+}
+
+/// Half pages take the cursor with them, at the same height of the window.
+fn Session.scroll_with_cursor(mut s: Session, distance: f64) {
+    s.view.left += distance
+    let c = s.cursor ?? return
+    let box = s.box_of(c) ?? return
+    let middle = (box[1] + box[3]).to_f64() * 0.5
+    let (page, y) = s.view.page_at(s.view.top_of(c.page) + middle * s.view.page_scale(c.page) + distance)
+    s.land(page, Spot.Near { x: s.column, y: y.to_f32() })
+}
+
+/// Puts the cursor on a page. One without text leaves it where it was.
+fn Session.land(mut s: Session, page: u64, spot: Spot) {
+    if !s.has_text(page, Pending.Land { page, spot }) { return }
+    let text = s.texts.get_view(page) ?? return
+    if text.letters.len() == 0 { return }
+    let at = match spot {
+        .Start => 0
+        .End => text.lines[text.lines.len() - 1].a
+        .Near { x, y } => text.near(x, y)
+        .Letter { at } => std.num.min(at, text.letters.len() - 1)
+    }
+    let box = text.letters[at].box
+    s.cursor = .Some(Cursor { page, at })
+    if s.operation is .Some(_) { return }
+    s.notebook.chosen = .None
+    if !(spot is .Near { .. }) { s.column = center(box) }
+    // but for a letter that was looked for, whoever lands has chosen what to see: it only moves if the cursor would be outside
+    if spot is .Letter { .. } { s.view.show(page, box) } else { s.view.reveal(page, box, 0.0) }
+    s.show_across(Cursor { page, at })
+}
+
+/// Begins a selection, changes its shape, or ends it when it already has that shape.
+fn Session.select(mut s: Session, shape: Shape) {
+    if s.selection is .Some(now) {
+        s.selection = if now.shape == shape { .None } else { .Some(Selection { shape, anchor: now.anchor }) }
+        return
+    }
+    if s.cursor is .None {
+        if !s.has_text(s.view.page, Pending.Select { shape }) { return }
+        s.show_cursor()
+    }
+    if s.cursor is .Some(anchor) { s.selection = .Some(Selection { shape, anchor }) }
+}
+
+/// Puts the cursor at the first line that is seen whole.
+fn Session.show_cursor(mut s: Session) {
+    let page = s.view.page
+    let text = s.texts.get_view(page) ?? return
+    let at = text.first_below(s.top_in_points()) ?? return
+    let box = text.letters[at].box
+    s.cursor = .Some(Cursor { page, at })
+    s.column = center(box)
+}
+
+fn Session.swap_ends(mut s: Session) {
+    let now = s.selection ?? return
+    let c = s.cursor ?? return
+    s.cursor = .Some(now.anchor)
+    s.selection = .Some(Selection { shape: now.shape, anchor: c })
+    s.settle_cursor(.Left)
+}
+
+/// Takes away one thing at a time: the selection, the note that is shown, the marks of a search, the cursor.
+fn Session.cancel(mut s: Session) {
+    if s.selection is .Some(_) { s.end_selection() }
+    else if s.notebook.chosen is .Some(_) { s.notebook.chosen = .None }
+    else if s.finder.marking { s.finder.marking = false }
+    else { s.cursor = .None }
+}
+
+/// The cursor goes with it if it was there only for that.
+fn Session.end_selection(mut s: Session) {
+    s.selection = .None
+    if s.lent { s.cursor = .None }
+    s.lent = false
+}
+
+/// What the selection takes of a page: of each line, its letters `.0 .. .1`.
+fn Session.selected_on(s: Session, page: u64) -> Vec<(u64, u64)> {
+    let selection = s.selection ?? return []
+    let c = s.cursor ?? return []
+    let text = s.texts.get_view(page) ?? return []
+    let (first, last) = in_order(selection.anchor, c)
+    if page < first.page || page > last.page || text.letters.len() == 0 { return [] }
+    if selection.shape is .Block {
+        let rect = s.block_on(page, first, last) ?? return []
+        return text.select_block(rect)
+    }
+    let a = if page == first.page { first.at } else { 0 }
+    let b = if page == last.page { last.at } else { text.letters.len() - 1 }
+    text.select_range(a, b, selection.shape is .Lines)
+}
+
+/// The rectangle between two letters. Between two pages, it goes to the end of one and from the top of the other.
+fn Session.block_on(s: Session, page: u64, first: Cursor, last: Cursor) -> Option<[f32; 4]> {
+    let both = joined(s.box_of(first) ?? return .None, s.box_of(last) ?? return .None)
+    if first.page == last.page { return .Some(both) }
+    let top = if page == first.page { (s.box_of(first) ?? return .None)[1] } else { 0.0 - FAR_AWAY }
+    let bottom = if page == last.page { (s.box_of(last) ?? return .None)[3] } else { FAR_AWAY }
+    .Some([both[0], top, both[2], bottom])
+}
+
+/// On a selection, a count before the key of the highlighter takes that one of the colours.
+fn Operator.counted(o: Operator, count: u64) -> Operator { if o is .Highlight { .. } && count > 0 { Operator.Highlight { ink: std.num.min(count, INKS.len) - 1 } } else { o } }
+
+/// Does something to the selection and ends it, with the cursor where the selection begins. `origin` is where the cursor was for
+/// the reader, who should not see the page move if it stays there.
+fn Session.operate(mut s: Session, operator: Operator, origin: Cursor) {
+    let selection = s.selection ?? return
+    let c = s.cursor ?? return
+    let (first, last) = in_order(selection.anchor, c)
+    for page in first.page..=last.page { if !s.has_text(page, Pending.Operate { operator, origin }) { return } }
+    match operator {
+        .Copy => s.copied = .Some(s.selected_text(first.page, last.page, selection.shape is .Letters))
+        .Highlight { ink } => s.highlight_selection(first.page, last.page, INKS[ink])
+    }
+    if s.lent {
+        s.end_selection()
+        return
+    }
+    s.selection = .None
+    s.cursor = .Some(first)
+    if first != origin { s.settle_cursor(.Left) }
+}
+
+/// What is selected on these pages, as it is copied: `flow` joins the lines of a paragraph.
+fn Session.selected_text(s: Session, first: u64, last: u64, flow: bool) -> str {
+    let letters: Vec<u32> = []
+    for page in first..=last {
+        let chosen = s.selected_on(page)
+        if s.texts.get_view(page) is .Some(text) { text.append_copy(chosen, flow, mut letters) }
+    }
+    string_of(letters.view_of())
+}
+
+/// False if there is no cursor to begin from.
+fn Session.begin_operation(mut s: Session, operator: Operator, reach: Reach) -> bool {
+    let from = s.cursor ?? return false
+    s.selection = .None
+    s.operation = .Some(Operation { operator, from, reach })
+    true
+}
+
+/// When the motion of an operator has arrived, does it to what it went over.
+fn Session.finish_operation(mut s: Session) {
+    let o = s.operation ?? return
+    if s.pending is .Some(_) { return }
+    s.operation = .None
+    let c = s.cursor ?? return
+    let (first, last) = in_order(o.from, c)
+    if o.reach is .UpTo {
+        if first == last { return }
+        last = s.letter_before(last)
+    }
+    s.selection = .Some(Selection { shape: if o.reach is .Lines { .Lines } else { .Letters }, anchor: first })
+    s.cursor = .Some(last)
+    s.operate(o.operator, o.from)
+}
+
+fn Session.letter_before(s: Session, c: Cursor) -> Cursor {
+    if c.at > 0 { return Cursor { page: c.page, at: c.at - 1 } }
+    let page = c.page
+    while page > 0 {
+        page -= 1
+        if s.texts.get_view(page) is .Some(text) { if text.letters.len() > 0 { return Cursor { page, at: text.letters.len() - 1 } } }
+    }
+    c
+}
+
+/// Reads the page of the cursor, or the first one that is seen, in the other order. The cursor stays at the same place.
+fn Session.change_order(mut s: Session) {
+    let page = s.view.page
+    let spot: Option<Spot> = .None
+    if s.cursor is .Some(c) {
+        page = c.page
+        if s.box_of(c) is .Some(box) { spot = .Some(Spot.Near { x: center(box), y: center_y(box) }) }
+    }
+    if s.reordered.contains(page) { let _ = s.reordered.remove(page) } else { let _ = s.reordered.insert(page) }
+    let _ = s.texts.remove(page)
+    s.selection = .None
+    s.cursor = .None
+    if spot is .Some(there) { s.land(page, there) }
+}
+
+test "session: a copy with a motion, over lines and pages, leaves the cursor" {
+    let s = reading()
+    let _ = s.type_keys("w")
+    assert s.cursor == .Some(Cursor { page: 0, at: 0 })
+    assert s.type_keys("yw") == "One"
+    assert s.type_keys("y2e") == "One is"
+    assert s.type_keys("y)") == "One is here."
+    assert s.type_keys("y$") == "One is here. Two goes"
+    assert s.type_keys("yy") == "One is here. Two goes"
+    assert s.type_keys("yj") == "One is here. Two goes\non to the end."
+    assert s.type_keys("y3)") == "One is here. Two goes on to the end. Three begins here."
+    assert s.cursor == .Some(Cursor { page: 0, at: 0 })
+    assert s.type_keys("4)y)") == "Four is the last."
+    assert s.type_keys("y(") == "Three begins here."
+}
+
+test "session: selections by letters, lines and blocks" {
+    let s = reading()
+    assert s.type_keys("vey") == "One"
+    assert s.type_keys("wvjy") == "is here. Two goes on to"
+    assert s.type_keys("Vjy") == "One is here. Two goes\non to the end."
+    assert s.type_keys("0\u{16}ljy") == "On\non"
+    assert s.type_keys("vGoy") == "One is here. Two goes on to the end. Three begins here. Four i"
+    assert s.type_keys("vv").len == 0 && s.selection is .None
+}
+
+test "session: a command waits for the text of a page, and another one replaces it" {
+    let s = reading()
+    let _ = s.texts.remove(1)
+    let _ = s.type_keys("w2)")
+    assert s.pending is .None
+    let _ = s.type_keys("y)")
+    assert s.pending is .Some(_) && s.wanted == Need.Text { page: 1 } && s.copied is .None
+    s.take_text(1, said([("gins here. Four", 0.0, 0.0)]))
+    s.resume()
+    assert (s.copied.clone() ?? "") == "Three begins here."
+}
+
+test "session: the other reading order keeps the cursor at its place" {
+    let s = reading()
+    let _ = s.type_keys("wjgo")
+    assert s.reordered.contains(0) && s.cursor is .None && s.wanted == Need.Text { page: 0 }
+    // the same lines, with the first one at the end
+    s.take_text(0, said([("on to the end.", 0.0, 12.0), ("Three be-", 0.0, 24.0), ("One is here. Two goes", 0.0, 0.0)]))
+    s.resume()
+    assert s.cursor is .Some(_) && s.type_keys("yy") == "on to the end."
+}
+
+test "session: marks and jumps bring back the page and the cursor" {
+    let s = reading()
+    s.view.height = 100.0
+    let _ = s.type_keys("2wmaG")
+    let end = s.cursor
+    assert s.view.page == 1 && end is .Some(_)
+    let _ = s.type_keys("'a")
+    assert s.cursor == .Some(Cursor { page: 0, at: 4 }) && s.view.page == 0
+    let _ = s.type_keys("''")
+    assert s.cursor == end
+    let _ = s.type_keys("\u{f}")
+    assert s.cursor == .Some(Cursor { page: 0, at: 4 })
+    let _ = s.type_keys("\t")
+    assert s.cursor == end
+    let _ = s.type_keys("'z")
+    assert s.cursor == end && (s.message.clone() ?? "") == "Mark z is not set"
+}

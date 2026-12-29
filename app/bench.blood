@@ -1,0 +1,206 @@
+/// Measures and checks from the inside of the real window: holds keys down as a person would and times the frames, or types
+/// keys one by one and says what each one did.
+namespace reader
+
+shareable extern service Probe {
+    fn watch_frames() = "shell_watch_frames";
+    fn frames_reset() = "shell_frames_reset";
+    fn frames(mut out: [f64]) -> u64 = "shell_frames";
+    fn press(code: u32) = "shell_press";
+    fn point(what: u32, x: f64, y: f64) = "shell_point";
+    fn wheel(after_ns: u64, dx: f64, dy: f64, phase: u32, momentum: u32, precise: bool, cmd: bool) = "shell_wheel";
+    fn be_busy(ms: u32) = "shell_be_busy";
+    fn wheels_coming() -> bool = "shell_wheels_coming";
+    fn stay_unseen() = "shell_stay_unseen";
+    fn complete_picture(path: [u8]) = "shell_complete_picture";
+    fn visible() -> bool = "shell_visible";
+    fn widen(factor: f64) = "shell_widen";
+    fn most_memory(of_engines: bool) -> u64 = "shell_most_memory";
+    fn used(what: u32) -> u64 = "shell_used";
+    fn wake_later(ms: u32) = "shell_wake_later";
+}
+
+const SETTLING_NS: u64 = 500_000_000
+const BETWEEN_KEYS_NS: u64 = 150_000_000
+const MOST_FRAMES: u64 = 65536
+const LETTERS_SHOWN: u64 = 40
+
+/// A key held down: how often it repeats, and for how long.
+struct Hold { name: str, key: u32, ctrl: bool, every_ns: u64, long_ns: u64 }
+
+fn holds() -> Vec<Hold> {
+    [
+        Hold { name: "j held", key: 'j', ctrl: false, every_ns: 33_000_000, long_ns: 10_000_000_000 },
+        Hold { name: "Ctrl-d", key: 'd', ctrl: true, every_ns: 350_000_000, long_ns: 7_000_000_000 },
+    ]
+}
+
+/// Something that the mouse does, by the letters of `shell_point`, or `k` with the code of a key, to press it in between.
+@derive(Copy)
+struct Gesture { what: u32, x: f64, y: f64 }
+
+/// Such as `d 100 200, m 300 200, u 300 200`. What is wrong is left out.
+fn gestures_of(line: str) -> Vec<Gesture> {
+    let out: Vec<Gesture> = []
+    for one in line.split(",") {
+        let words = [w.clone() for w in one.trim().split(" ")]
+        if words.len() != 3 || words[0].len != 1 { continue }
+        out.push(Gesture { what: words[0].byte(0).to_u32(), x: std.num.parse_f64(words[1]) ?? continue, y: std.num.parse_f64(words[2]) ?? continue })
+    }
+    out
+}
+
+/// Uses the mouse and then types `keys` if there are any, before and after what `pace` does, or goes through the script of `flicker` or
+/// `swipes`, and otherwise holds keys down. Leaves a picture of the window at the end.
+struct Bench {
+    on: bool = false
+    /// Shown on the screen, to hold keys down and time the frames. All else is hidden, whatever it is given to do.
+    seen: bool = false
+    gestures: Vec<Gesture> = []
+    keys: Vec<u32> = []
+    flicker: Flicker = Flicker {}
+    swipes: Swipes = Swipes {}
+    pace: Pace = Pace {}
+    picture: str = ""
+    moved: u64 = 0
+    typed: u64 = 0
+    hold: u64 = 0
+    /// When everything around was there, when this hold began, and when a key was last pressed.
+    ready: u64 = 0
+    began: u64 = 0
+    last: u64 = 0
+    /// When all that the last key asked for was there.
+    done: u64 = 0
+    frames: u64 = 0
+    blank: u64 = 0
+    covered: bool = false
+    most_work: u64 = 0
+}
+
+/// Before the window opens. Frames are only shown, and can only be measured, in one that is seen; for all else nobody is disturbed.
+fn Bench.prepare(b: Bench) needs { Probe } {
+    if !b.on { return }
+    Probe.watch_frames()
+    if !b.seen { Probe.stay_unseen() }
+}
+
+/// The time that a turn of the loop worked before handing over its frame, if it `drew` one.
+fn Bench.work_took(mut b: Bench, ns: u64, drew: bool) {
+    b.most_work = std.num.max(b.most_work, ns)
+    if drew { b.pace.pictures += 1 }
+}
+
+/// Takes its turn in the loop. False when it is over.
+fn Bench.turn(mut b: Bench, mut a: App, sh: ui.Window, held: bool) -> bool needs { ui.WindowHost, Probe, std.sys.Stdio } {
+    // a copy is printed at once: a check never touches the clipboard
+    if a.tabs[a.at].session.copied.clone() is .Some(text) { std.sys.Stdio.eprintln("copied: $text") }
+    a.tabs[a.at].session.copied = .None
+    let now = std.perf.now_ns()
+    if b.began == 0 {
+        if a.tabs[a.at].asked is .Some(_) || a.tabs[a.at].next_request() is .Some(_) { return true }
+        if b.ready == 0 { b.ready = now }
+        if now - b.ready < SETTLING_NS { return true }
+        b.begin(now)
+    }
+    let more = if b.swipes.script.len() > 0 { b.swipes.turn(a, now, held) } else if b.flicker.script.len() > 0 { b.flicker.turn(a, now, held) } else if b.pace.on { b.pace.scroll() || b.pace.calm_since == 0 && b.type_next(mut a, now) || b.pace.rest(now) } else if !b.seen { b.type_next(mut a, now) } else { b.hold_key(mut a, now) }
+    if !more {
+        if b.flicker.script.len() > 0 { std.sys.Stdio.eprintln(b.flicker.report()) }
+        if b.swipes.script.len() > 0 { std.sys.Stdio.eprintln(b.swipes.report()) }
+        let _ = sh.screenshot(b.picture)
+        Probe.complete_picture(std.bytes.of_str(b.picture))
+    }
+    more
+}
+
+fn Bench.begin(mut b: Bench, now: u64) needs { Probe } {
+    b.began = now
+    b.frames = 0
+    b.blank = 0
+    b.covered = false
+    b.most_work = 0
+    Probe.frames_reset()
+}
+
+fn Bench.type_next(mut b: Bench, mut a: App, now: u64) -> bool needs { Probe, std.sys.Stdio } {
+    let busy = a.tabs[a.at].session.view.moves() || a.strip.moves() || a.tabs[a.at].session.pending is .Some(_) || a.tabs[a.at].session.finder.goal is .Some(_) || a.tabs[a.at].session.notebook.saving || a.tabs[a.at].copies() || a.tabs[a.at].asked is .Some(_) || a.tabs[a.at].asked_beside.len() > 0 || a.tabs[a.at].session.chooser.is_looking()
+    if !busy && b.done == 0 {
+        // the frame that shows it comes after this turn
+        b.done = now
+        return true
+    }
+    if busy || now - b.last < BETWEEN_KEYS_NS { return true }
+    if b.moved < b.gestures.len() {
+        let g = b.gestures[b.moved]
+        if g.what == 'k' { Probe.press(g.x.to_u32()) } else { Probe.point(g.what, g.x, g.y) }
+        b.moved += 1
+        b.last = now
+        b.done = 0
+        return true
+    }
+    let took = (b.done - b.last).to_f64() / 1e6
+    b.last = now
+    b.done = 0
+    if b.typed > 0 { std.sys.Stdio.eprintln("${b.keys[b.typed - 1]} -> ${described(a.tabs[a.at].session)}${if a.tabs.len() > 1 { "; tabs: ${a.row()}" } else { "" }}${if a.tabs[a.at].session.message.clone() is .Some(said) { "; says: $said" } else { "" }} (after $took ms)") }
+    if b.typed == b.keys.len() { return false }
+    Probe.press(b.keys[b.typed])
+    b.typed += 1
+    true
+}
+
+fn described(s: Session) -> str {
+    let found = if s.finder.counting { "${s.match_status()}; " } else { "" }
+    let place = "${found}page ${s.view.page + 1}, ${std.f64.floor(s.view.offset)} pixels down"
+    let c = s.cursor ?? return place
+    let text = s.texts.get_view(c.page) ?? return place
+    let near: Vec<u32> = [if l.u == 10 { 0xb6 } else { l.u } for l in text.letters.view_of()[c.at..std.num.min(c.at + LETTERS_SHOWN, text.letters.len())]]
+    "$place; cursor on page ${c.page + 1}: ${string_of(near.view_of())}"
+}
+
+fn Bench.hold_key(mut b: Bench, mut a: App, now: u64) -> bool needs { Probe, std.sys.Stdio } {
+    let all = holds()
+    b.covered = b.covered || !Probe.visible()
+    if a.tabs[a.at].session.view.left != 0.0 {
+        b.frames += 1
+        if shows_blank(a) { b.blank += 1 }
+    }
+    if now - b.began < all[b.hold].long_ns {
+        if now - b.last >= all[b.hold].every_ns {
+            b.last = now
+            a.key(.Char { ch: all[b.hold].key }, ui.Mods { ctrl: all[b.hold].ctrl })
+        }
+        return true
+    }
+    std.sys.Stdio.eprintln("${all[b.hold].name}: ${b.report()}; page ${a.tabs[a.at].session.view.page + 1}")
+    b.hold += 1
+    b.begin(now)
+    b.hold < all.len()
+}
+
+fn shows_blank(a: App) -> bool {
+    let (first, end) = a.tabs[a.at].session.view.visible()
+    for page in first..end { if a.tabs[a.at].sheets.index_of(page) is .None { return true } }
+    false
+}
+
+fn Bench.report(b: Bench) -> str needs { Probe } {
+    let raw: Vec<f64> = Vec.filled<f64>(MOST_FRAMES, 0.0)
+    let count = Probe.frames(mut raw)
+    let never_shown: u64 = 0
+    let gaps: Vec<f64> = []
+    let sum = 0.0
+    for t in raw.view_of()[0..count] {
+        if t < 0.0 {
+            never_shown += 1
+            continue
+        }
+        gaps.push(t * 1000.0)
+        sum += t * 1000.0
+    }
+    if gaps.len() == 0 { return "no frames" }
+    gaps.sort_by { (x: f64, y: f64) -> Ordering => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+    let middle = gaps[gaps.len() / 2]
+    let late: u64 = 0
+    for t in gaps { if t > middle * 1.5 { late += 1 } }
+    let warning = if b.covered { "; THE WINDOW WAS COVERED" } else { "" }
+    "${gaps.len()} frames, ${gaps.len().to_f64() / sum * 1000.0} a second; between them $middle ms in the middle, ${gaps[gaps.len() * 99 / 100]} at 99%, ${gaps[gaps.len() - 1]} at most; late $late, never shown $never_shown, with a blank page ${b.blank} of ${b.frames}; work before handing over a frame at most ${b.most_work.to_f64() / 1e6} ms$warning"
+}

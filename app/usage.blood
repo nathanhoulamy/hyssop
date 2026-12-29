@@ -1,0 +1,239 @@
+/// What can be said to `hyssop` on the command line: every command with its arguments, its options and examples, what a line
+/// means, and the help, which is made of the same table. Doing it is the matter of `commands`.
+namespace reader
+
+/// The one of `package.blood`; a test compares them.
+const VERSION: str = "0.1.0"
+
+@derive(Copy, Eq)
+enum Job { OpenFiles, ShowSettings, GetSetting, SetSetting, ResetSetting, ShowKeys, Check, Guide, InstallCli }
+
+/// An option. `value` names what follows it, and is empty if nothing does.
+struct Flag { name: str, value: str = "", about: str }
+
+/// A command. `most` and `least` are how many arguments it takes.
+struct Usage {
+    name: str
+    job: Job
+    arguments: str = ""
+    least: u64 = 0
+    most: u64 = 0
+    about: str
+    more: str = ""
+    flags: Vec<Flag> = []
+    /// Each with what it does.
+    examples: Vec<(str, str)>
+}
+
+const ANY_NUMBER: u64 = 1000
+
+fn all_commands() -> Vec<Usage> {
+    let json = Flag { name: "json", about: "Print the result as JSON" }
+    [
+        Usage { name: "open", job: .OpenFiles, arguments: "FILE...", least: 1, most: ANY_NUMBER
+            about: "Open PDFs in Hyssop, without waiting"
+            flags: [Flag { name: "page", value: "N", about: "Go to this page, for a single file; the first page is 1" }]
+            examples: [("hyssop open paper.pdf", "opens it where you left off"), ("hyssop open book.pdf --page 212", "opens it on page 212")] }
+        Usage { name: "settings", job: .ShowSettings
+            about: "Show all settings with their current and possible values"
+            flags: [json.clone()]
+            examples: [("hyssop settings", "shows what each value does"), ("hyssop settings --json", "for scripts")] }
+        Usage { name: "settings get", job: .GetSetting, arguments: "KEY", least: 1, most: 1
+            about: "Print the value of one setting"
+            flags: [json.clone()]
+            examples: [("hyssop settings get closing", "prints ask, save or discard"), ("hyssop settings get dark-theme --json", "adds its default and possible values")] }
+        Usage { name: "settings set", job: .SetSetting, arguments: "KEY VALUE", least: 2, most: 2
+            about: "Change a setting, including the themes and the app icon"
+            more: "Open windows follow within a second."
+            flags: [json.clone()]
+            examples: [("hyssop settings set closing save", "saves when you close, and only asks about signed PDFs"), ("hyssop settings set dark-theme 'Rosé Pine'", "uses this theme when the appearance is dark")] }
+        Usage { name: "settings reset", job: .ResetSetting, arguments: "KEY|--all", most: 1
+            about: "Reset one setting to its default, or all of them"
+            more: "This keeps your theme files and your keys file."
+            flags: [Flag { name: "all", about: "Reset all settings" }, json.clone()]
+            examples: [("hyssop settings reset closing", "asks again when you close with unsaved changes"), ("hyssop settings reset --all", "resets everything")] }
+        Usage { name: "keys", job: .ShowKeys, arguments: "[KEY|ACTION]", most: 1
+            about: "Show all actions and their keys, or what one key does"
+            more: "Action names are in parentheses. To change keys, see `hyssop guide`. Write a KEY like s, gg, space or ctrl-d."
+            flags: [json.clone()]
+            examples: [("hyssop keys ctrl-d", "shows what this key does"), ("hyssop keys highlight", "shows the keys for this action")] }
+        Usage { name: "check", job: .Check
+            about: "Find mistakes in your themes, keys and settings"
+            more: "Shows the file and line of each mistake. The exit status is 1 if there are any. Notes don't count as mistakes."
+            flags: [json.clone()]
+            examples: [("hyssop check", "run it after every change to a file"), ("hyssop check --json", "for scripts")] }
+        Usage { name: "guide", job: .Guide
+            about: "Explain how to customize Hyssop: themes, keys, settings and recipes"
+            flags: [Flag { name: "skill", about: "Print a SKILL.md that points AI agents to the guide" }]
+            examples: [("hyssop guide", "start here"), ("hyssop guide --skill > SKILL.md", "saves it for an agent that uses skills")] }
+        Usage { name: "install-cli", job: .InstallCli
+            about: "Install the `hyssop` command, as a link to this app"
+            more: "The link goes into /usr/local/bin, or into ~/.local/bin if the first needs a password."
+            flags: [Flag { name: "folder", value: "FOLDER", about: "Put the link in this folder" }]
+            examples: [("hyssop install-cli", "says where the link is, and what to add to your shell if needed"), ("hyssop install-cli --folder ~/bin", "uses a folder of your choice")] }
+    ]
+}
+
+/// What cannot be done, and the exit status for it.
+struct Refused { why: str, status: u8 = FAILED }
+
+const FAILED: u8 = 1
+/// Something was written wrongly, so that the same line can never work.
+const MISUSED: u8 = 2
+
+fn misused(why: str) -> Refused { Refused { why: why.clone(), status: MISUSED } }
+
+/// A line that can be obeyed.
+struct Request { job: Job, words: Vec<str> = [], flags: Vec<(str, str)> = [] }
+
+fn Request.value_of(r: Request, flag: str) -> Option<str> {
+    for (name, value) in r.flags { if name == flag { return .Some(value.clone()) } }
+    .None
+}
+
+fn Request.has(r: Request, flag: str) -> bool { r.value_of(flag) is .Some(_) }
+
+enum Asked { Work { request: Request }, Help { text: str }, Version, Document { path: str } }
+
+/// Says that there is no such thing, what may have been meant, and what there is.
+fn unknown(kind: str, said: str, words: Vec<str>) -> Refused { misused("unknown $kind `$said`${guess_at(said, words)} Available: ${std.text.join(words, ", ")}") }
+
+/// The command that the first words name, and how many of them: `settings set` before `settings`.
+priv fn command_at(words: Vec<str>) -> (Usage, u64) fails { Refused } {
+    let all = all_commands()
+    for count in [2u64, 1] { if words.len() >= count { for u in all_commands() { if u.name == std.text.join(words.view_of()[0..count].to_vec(), " ") {
+        let below = [other.name[u.name.len() + 1..].clone() for other in all if other.name.starts_with("${u.name} ")]
+        if below.len() > 0 && words.len() > 1 && !words[1].starts_with("-") { fail unknown("`${u.name}` command", words[1], below) }
+        return (u.clone(), count)
+    } } } }
+    fail unknown("command or file", words[0], [u.name.clone() for u in all if !u.name.contains(" ")])
+}
+
+priv fn Usage.request(u: Usage, words: Vec<str>) -> Request fails { Refused } {
+    let r = Request { job: u.job }
+    let i: u64 = 0
+    let only_words = false
+    while i < words.len() {
+        let word = words[i].clone()
+        i += 1
+        if only_words || !word.starts_with("--") {
+            r.words.push(word)
+            continue
+        }
+        if word == "--" {
+            only_words = true
+            continue
+        }
+        let cut = word.find("=") ?? word.len()
+        let name = word[2..cut].clone()
+        let which = u.flags.find_index { (f: Flag) -> bool => f.name == name } ?? fail unknown("option", word[0..cut].clone(), ["--${f.name}" for f in u.flags])
+        let value = ""
+        if u.flags[which].value.len() > 0 {
+            if cut < word.len() { value = word[cut + 1..].clone() } else if i < words.len() && !words[i].starts_with("--") {
+                value = words[i].clone()
+                i += 1
+            }
+            if value.len() == 0 { fail misused("--$name needs a value: --$name ${u.flags[which].value}") }
+        } else if cut < word.len() { fail misused("--$name takes no value") }
+        if r.has(name) { fail misused("--$name can only be used once") }
+        r.flags.push((name, value))
+    }
+    if r.words.len() < u.least || r.words.len() > u.most {
+        if u.most == 0 { fail misused("`hyssop ${u.name}` takes no arguments, only options") }
+        fail misused("wrong number of arguments. Use `hyssop ${u.line()}`, with quotes around names that contain spaces")
+    }
+    move r
+}
+
+/// What a line asks for. What is no command and looks like a file is a document to be shown.
+fn asked_by(words: Vec<str>) -> Asked fails { Refused } {
+    if words.len() == 0 || words[0] == "--help" || words[0] == "-h" { return Asked.Help { text: overview() } }
+    if words[0] == "--version" { return .Version }
+    if words[0] == "help" { return Asked.Help { text: help_for(words.view_of()[1..].to_vec())? } }
+    if words.contains("--help") || words.contains("-h") { return Asked.Help { text: help_for([w.clone() for w in words if !w.starts_with("-")])? } }
+    if words[0].contains("/") || words[0].contains(".") {
+        if words.len() == 1 { return Asked.Document { path: words[0].clone() } }
+        fail misused("to open several PDFs, or one at a certain page, use `hyssop open FILE... [--page N]`")
+    }
+    let (u, used) = command_at(words)?
+    Asked.Work { request: u.request(words.view_of()[used..].to_vec())? }
+}
+
+/// The help that belongs to a line, as somebody would type it.
+fn help_line(words: Vec<str>) -> str { if (try command_at(words)) is .Ok((u, _)) { "hyssop ${u.name} --help" } else { "hyssop --help" } }
+
+/// The help for the first words that name something, whatever comes after them.
+priv fn help_for(words: Vec<str>) -> str fails { Refused } { if words.len() == 0 { overview() } else { command_at(words)?.0.help() } }
+
+/// Two columns, the first as wide as its longest text.
+fn side_by_side(rows: Vec<(str, str)>) -> str {
+    let width: u64 = 0
+    for (left, _) in rows { width = std.num.max(width, letters_in(left)) }
+    let out = ""
+    for (left, right) in rows { out.push("    $left${" ".repeat(width - letters_in(left))}  $right\n") }
+    out
+}
+
+fn letters_in(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+fn Usage.line(u: Usage) -> str { "${u.name}${if u.arguments.len() > 0 { " ${u.arguments}" } else { "" }}" }
+
+priv fn Usage.help(u: Usage) -> str {
+    let flags: Vec<(str, str)> = [("--${f.name}${if f.value.len() > 0 { " ${f.value}" } else { "" }}", f.about.clone()) for f in u.flags]
+    "${u.about}.\n\n    hyssop ${u.line()} [OPTIONS]\n${if u.more.len() > 0 { "\n${u.more}\n" } else { "" }}\nOptions:\n${side_by_side(flags)}\nExamples:\n${side_by_side(u.examples)}"
+}
+
+/// `hyssop --help`: all commands on one screen.
+fn overview() -> str {
+    let rows: Vec<(str, str)> = [("hyssop FILE.pdf", "Open a PDF, and wait until you close it")]
+    for u in all_commands() { rows.push(("hyssop ${u.line()}", u.about.clone())) }
+    """
+Hyssop is a keyboard-driven PDF reader for macOS, with real Vim motions.
+
+${side_by_side(rows)}
+Examples:
+    hyssop open book.pdf --page 212
+    hyssop settings set closing save
+    hyssop settings set dark-theme Nord
+    hyssop keys ctrl-d
+
+Your themes and keys are text files in ~/.config/hyssop. `hyssop guide` explains how to write them, and `hyssop check` finds mistakes. AI agents should read the guide first.
+Every command has --help. settings, keys and check have --json. Open windows follow changes within a second.
+Exit status: 0 done, 1 failed or mistakes found, 2 used wrongly. Errors go to standard error.
+"""
+}
+
+test "usage: every example in the help is understood, and every command has two" {
+    let wrong = ""
+    for u in all_commands() {
+        assert u.examples.len() == 2 && help_for(std.text.split_whitespace(u.name))?.starts_with(u.about)
+        for (line, _) in u.examples { wrong.push(wrong_example(line)) }
+    }
+    for line in overview().split("\nExamples:")[1].lines() { wrong.push(wrong_example(line.trim())) }
+    assert wrong == ""
+}
+
+test "usage: a line is a request, with its options wherever they stand" {
+    let Asked.Work { request: r } = asked_by(shell_words("settings set --json dark-theme 'Tokyo Night'"))? else { fail NotFound {} }
+    assert r.job == .SetSetting && r.words == ["dark-theme", "Tokyo Night"] && r.has("json")
+    let Asked.Work { request: page } = asked_by(shell_words("open a.pdf --page=7"))? else { fail NotFound {} }
+    assert page.value_of("page") == .Some("7") && page.value_of("json") is .None
+    assert asked_by(["keys", "-"])? is .Work { .. } && asked_by(["keys", "--", "--"])? is .Work { .. } && asked_by(["settings", "--json"])? is .Work { .. }
+    assert asked_by(["a b.pdf"])? is .Document { .. } && asked_by(["./keys"])? is .Document { .. } && asked_by(["--version"])? is .Version
+    for line in ["", "--help", "help", "help settings", "settings --help", "settings set --help", "settings set x -h", "help settings set"] { assert asked_by(shell_words(line))? is .Help { .. } }
+}
+
+test "usage: what is written wrongly is told, with what may have been meant" {
+    assert refusal("settings change closing save") == "unknown `settings` command `change`. Available: get, set, reset"
+    assert refusal("check --jsn").contains("Did you mean --json?") && refusal("open a.pdf --page").contains("needs a value: --page N") && refusal("check --json=1").contains("no value")
+    assert refusal("settings set dark-theme Tokyo Night") == "wrong number of arguments. Use `hyssop settings set KEY VALUE`, with quotes around names that contain spaces"
+    assert refusal("a.pdf b.pdf").contains("hyssop open")
+}
+
+test "usage: the version is that of the package" {
+    provide { std.sys.Host } { assert std.sys.Fs.read_text("package.blood")?.contains("\"$VERSION\"") }
+}

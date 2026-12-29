@@ -1,0 +1,152 @@
+/// The line that `:`, `/` and `?` open over the pages, and choosing one of many over the pages: what was typed before, and what a
+/// command means. The typing itself is a text field of the toolkit.
+namespace reader
+
+const MOST_HISTORY: u64 = 100
+
+@derive(Copy, Eq)
+enum PromptKind { Command, SearchForward, SearchBackward, Choice, Keys }
+
+fn PromptKind.has_history(k: PromptKind) -> bool { !(k is .Choice | .Keys) }
+
+/// What the line says while it is empty. A list says what it is a list of.
+fn PromptKind.name(k: PromptKind) -> str {
+    match k {
+        .Command => "Type a command"
+        .SearchForward => "Find in document"
+        .SearchBackward => "Find backward"
+        .Choice => ""
+        .Keys => "Find a keyboard shortcut"
+    }
+}
+
+struct History { lines: Vec<str> = [], at: u64 = 0 }
+
+fn History.keep(mut h: History, line: str) {
+    if line.len == 0 || h.lines.len() > 0 && h.lines[h.lines.len() - 1] == line { return }
+    h.lines.push(line.clone())
+    if h.lines.len() > MOST_HISTORY { let _ = h.lines.try_remove(0) }
+}
+
+/// An older line, or a newer one, and after the newest an empty one.
+fn History.recall(mut h: History, older: bool) -> str {
+    h.at = if older { std.num.max(h.at, 1) - 1 } else { std.num.min(h.at + 1, h.lines.len()) }
+    if h.at < h.lines.len() { h.lines[h.at].clone() } else { "" }
+}
+
+struct Prompt {
+    /// None while the line is closed.
+    open: Option<PromptKind> = .None
+    text: str = ""
+    commands: History = History {}
+    phrases: History = History {}
+}
+
+fn Prompt.start(mut p: Prompt, kind: PromptKind, move text: str) {
+    p.open = .Some(kind)
+    p.text = move text
+    p.commands.at = p.commands.lines.len()
+    p.phrases.at = p.phrases.lines.len()
+}
+
+fn Prompt.recall(mut p: Prompt, older: bool) {
+    let kind = p.open ?? return
+    if !kind.has_history() { return }
+    p.text = if kind is .Command { p.commands.recall(older) } else { p.phrases.recall(older) }
+}
+
+/// Closes the line, and keeps what it said.
+fn Prompt.submit(mut p: Prompt) -> str {
+    let line = p.text.clone()
+    if p.open is .Some(kind) { if kind is .Command { p.commands.keep(line) } else if kind.has_history() { p.phrases.keep(line) } }
+    p.open = .None
+    line
+}
+
+enum Order {
+    Nothing
+    Save
+    /// Without a question, also into a signed document.
+    SaveAnyway
+    SaveAndClose
+    /// Into another file, which `over` allows to be there already.
+    SaveCopy { path: str, over: bool }
+    Print
+    /// The tab, and with the last one the window. `anyway` leaves out what is not saved.
+    Close { anyway: bool }
+    /// All tabs.
+    Quit { anyway: bool }
+    NewTab
+    /// In a tab of its own, whatever the settings say.
+    OpenInTab { path: str }
+    /// Counted from 1, as people do.
+    GoToPage { number: u64 }
+    /// To choose one.
+    Documents
+    /// The sheet with all the keys.
+    Keys
+    /// Slides, or the end of them.
+    Present
+    Open { path: str }
+    Unknown { line: str }
+}
+
+fn order_of(said: str) -> Order {
+    let line = said.trim()
+    if line.len == 0 { return .Nothing }
+    if line == "w" || line == "write" { return .Save }
+    if line == "w!" || line == "write!" { return .SaveAnyway }
+    for word in ["w ", "write "] { if line.starts_with(word) { return Order.SaveCopy { path: line[word.len..line.len].trim(), over: false } } }
+    for word in ["w! ", "write! "] { if line.starts_with(word) { return Order.SaveCopy { path: line[word.len..line.len].trim(), over: true } } }
+    if line == "print" { return .Print }
+    if line == "wq" || line == "x" { return .SaveAndClose }
+    if line == "q" || line == "quit" || line == "tabc" || line == "tabclose" { return Order.Close { anyway: false } }
+    if line == "q!" || line == "quit!" || line == "tabc!" || line == "tabclose!" { return Order.Close { anyway: true } }
+    if line == "qa" || line == "qall" { return Order.Quit { anyway: false } }
+    if line == "qa!" || line == "qall!" { return Order.Quit { anyway: true } }
+    if line == "e" || line == "edit" { return .Documents }
+    for word in ["tabnew", "tabe", "tabedit"] {
+        if line == word { return .NewTab }
+        if line.starts_with("$word ") { return Order.OpenInTab { path: line[word.len + 1..line.len].trim() } }
+    }
+    if line == "help" || line == "h" || line == "keys" { return .Keys }
+    if line == "present" { return .Present }
+    for word in ["e ", "edit "] { if line.starts_with(word) { return Order.Open { path: line[word.len..line.len].trim() } } }
+    let page: Option<u64> = try std.num.parse_u64(line)
+    if page is .Some(number) { return Order.GoToPage { number } }
+    Order.Unknown { line: line.clone() }
+}
+
+test "prompt: each kind of line has its history" {
+    let p = Prompt {}
+    for (kind, line) in [(PromptKind.Command, "12"), (.Command, "q"), (.SearchForward, "graph"), (.Command, "q")] {
+        p.start(kind, "")
+        p.text = line.clone()
+        assert p.submit() == line
+    }
+    p.start(.Command, "")
+    p.recall(true)
+    assert p.text == "q"
+    p.recall(true)
+    p.recall(true)
+    assert p.text == "12"
+    p.recall(false)
+    p.recall(false)
+    assert p.text == ""
+    p.start(.SearchBackward, "")
+    p.recall(true)
+    assert p.text == "graph"
+}
+
+test "prompt: what a line means" {
+    assert order_of("") is .Nothing && order_of(" quit ") is .Close { anyway } && !anyway
+    assert order_of("q!") is .Close { anyway } && anyway
+    assert order_of("qa") is .Quit { anyway } && !anyway && order_of("qa!") is .Quit { anyway: all } && all
+    assert order_of("tabe") is .NewTab && order_of("tabe ~/a b.pdf") is .OpenInTab { path: tab } && tab == "~/a b.pdf"
+    assert order_of("w") is .Save && order_of("wq") is .SaveAndClose && order_of("present") is .Present
+    assert order_of("w ~/a b.pdf ") is .SaveCopy { path: new, over: false } && new == "~/a b.pdf" && order_of("write! b") is .SaveCopy { path: old, over: true } && old == "b"
+    assert order_of("print") is .Print && order_of("w ") is .Save && order_of("w!") is .SaveAnyway && order_of("write! ") is .SaveAnyway
+    assert order_of("12") is .GoToPage { number } && number == 12
+    assert order_of("e ") is .Documents && order_of("e ~/a b.pdf ") is .Open { path } && path == "~/a b.pdf"
+    assert order_of("12x") is .Unknown { line } && line == "12x"
+}

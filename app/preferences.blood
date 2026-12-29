@@ -1,0 +1,283 @@
+/// What the reader has chosen in the settings of the application, for all documents. The window for it and the store are in
+/// `settings.m`, which uses the same names for what is stored.
+namespace reader
+
+shareable extern service Defaults {
+    fn use_store(domain: [u8]) = "shell_use_settings";
+    fn offer(domain: [u8]) = "shell_offer_settings";
+    fn read(name: [u8], mut out: [u8]) -> u64 = "shell_read_setting";
+    fn write(name: [u8], value: [u8]) = "shell_write_setting";
+    fn open() = "shell_open_settings";
+    fn settle() -> bool = "shell_settle_settings";
+    fn wear_icon(name: [u8]) -> bool = "shell_wear_icon";
+    fn names(mut out: [u8]) -> u64 = "shell_setting_names";
+    fn take_wish_for_keys() -> bool = "shell_take_wish_for_keys";
+    fn take_wish_for_themes() -> bool = "shell_take_wish_for_themes";
+    fn offer_themes(lines: [u8]) = "shell_offer_themes";
+    fn show_folder(path: [u8]) = "shell_show_folder";
+    fn ask_to_save(document: [u8]) = "shell_ask_to_save";
+    fn ask_about_seal(certified: bool) = "shell_ask_about_seal";
+    fn take_answer() -> u32 = "shell_take_answer";
+    fn edit(path: [u8]) = "shell_edit_text";
+}
+
+/// Where macOS keeps them, also when the program runs outside of its application.
+const DEFAULTS_DOMAIN: str = "org.hyssop.Hyssop"
+/// Bytes of a value. Only the name of a theme can be nearly as long.
+const MOST_VALUE: u64 = 100
+
+/// A value that a setting can have: the word for it, what is stored, and what it does.
+struct SettingValue { word: str, stored: str, does: str }
+
+/// What a setting takes: one of its choices, the name of a theme or of an icon, or a whole number. `usual` is its default.
+@derive(Copy, Eq)
+enum Takes { Choices, Theme, Icon, Number { least: u64, most: u64, usual: u64 } }
+
+/// A setting as people and programs name it, and the name that it is stored by. The first of its choices is the default.
+struct Setting { key: str, stored: str, takes: Takes, choices: Vec<SettingValue> = [], about: str }
+
+/// The word for no theme and for the icon that the application came with. An empty text is stored for it.
+const DEFAULT_WORD: str = "default"
+
+/// Between two pages, in points.
+const USUAL_GAP: u64 = 12
+const LARGEST_GAP: u64 = 100
+
+/// All settings. The command line and its help are made of this. The window of the settings and `Preferences` use the names of
+/// what is stored, and the tests below fail when they do not agree.
+fn all_settings() -> Vec<Setting> {
+    [
+        Setting { key: "closing", stored: "closing", takes: .Choices, about: "What to do when closing a document with unsaved highlights or notes", choices: [
+            SettingValue { word: "ask", stored: "ask", does: "asks whether to save" }
+            SettingValue { word: "save", stored: "save", does: "saves the changes, and asks only if the PDF is signed" }
+            SettingValue { word: "discard", stored: "discard", does: "closes without saving" }
+        ] }
+        Setting { key: "opening", stored: "opening", takes: .Choices, about: "Where to open documents, also from the Finder and `hyssop open`", choices: [
+            SettingValue { word: "tab", stored: "tab", does: "in a new tab" }
+            SettingValue { word: "replace", stored: "replace", does: "in the current tab" }
+            SettingValue { word: "window", stored: "window", does: "in a new window" }
+        ] }
+        Setting { key: "open-where-stopped", stored: "opensWhereStopped", takes: .Choices, about: "Resume where you left off", choices: [
+            SettingValue { word: "yes", stored: "1", does: "reopens documents at the last page you read" }
+            SettingValue { word: "no", stored: "0", does: "opens documents at the first page" }
+        ] }
+        Setting { key: "appearance", stored: "theme", takes: .Choices, about: "Use the light or the dark theme", choices: [
+            SettingValue { word: "system", stored: "system", does: "follows macOS" }
+            SettingValue { word: "light", stored: "light", does: "always light" }
+            SettingValue { word: "dark", stored: "dark", does: "always dark" }
+        ] }
+        Setting { key: "light-theme", stored: "lightTheme", takes: .Theme, about: "The theme for the light appearance" }
+        Setting { key: "dark-theme", stored: "darkTheme", takes: .Theme, about: "The theme for the dark appearance" }
+        Setting { key: "title-bar", stored: "titleBar", takes: .Choices, about: "Show the title bar, with the close, minimize and zoom buttons", choices: [
+            SettingValue { word: "no", stored: "0", does: "hidden" }
+            SettingValue { word: "yes", stored: "1", does: "shown" }
+        ] }
+        Setting { key: "tabs", stored: "tabs", takes: .Choices, about: "The position of the tab bar, which is shown when two or more tabs are open", choices: [
+            SettingValue { word: "top", stored: "top", does: "above the pages" }
+            SettingValue { word: "bottom", stored: "bottom", does: "below the pages" }
+            SettingValue { word: "left", stored: "left", does: "a list on the left" }
+            SettingValue { word: "right", stored: "right", does: "a list on the right" }
+        ] }
+        Setting { key: "page-gap", stored: "pageGap", takes: Takes.Number { least: 0, most: LARGEST_GAP, usual: USUAL_GAP }, about: "The spacing between pages, in points" }
+        Setting { key: "seamless-background", stored: "seamlessBackground", takes: .Choices, about: "Match the background to the page color", choices: [
+            SettingValue { word: "no", stored: "0", does: "a background of its own" }
+            SettingValue { word: "yes", stored: "1", does: "the page color of the theme, or white without one" }
+        ] }
+        Setting { key: "links", stored: "links", takes: .Choices, about: "The style of links with a box around them in the PDF", choices: [
+            SettingValue { word: "boxes", stored: "boxes", does: "the original box" }
+            SettingValue { word: "underline", stored: "underline", does: "a thin underline" }
+            SettingValue { word: "hidden", stored: "hidden", does: "no box and no line" }
+        ] }
+        Setting { key: "icon", stored: "icon", takes: .Icon, about: "The app icon in the Finder and the Dock" }
+    ]
+}
+
+fn Setting.default_word(s: Setting) -> str {
+    match s.takes {
+        .Choices => s.choices[0].word.clone()
+        .Theme | .Icon => DEFAULT_WORD
+        .Number { usual, .. } => "$usual"
+    }
+}
+
+/// The number that a text says, if it is written as it is stored and lies in the range.
+fn number_in(text: str, least: u64, most: u64) -> Option<u64> {
+    let n = std.num.parse_u64(text) ?? return .None
+    if n >= least && n <= most && text == "$n" { .Some(n) } else { .None }
+}
+
+/// The word for what is stored, or none if it is no value of this setting. Whether there is a theme or an icon of a name is not
+/// known here.
+fn Setting.word_for(s: Setting, stored: str) -> Option<str> {
+    if stored.len() == 0 { return .Some(s.default_word()) }
+    match s.takes {
+        .Choices => {
+            for c in s.choices { if c.stored == stored { return .Some(c.word.clone()) } }
+            .None
+        }
+        .Theme | .Icon => .Some(stored.clone())
+        .Number { least, most, .. } => if number_in(stored, least, most) is .Some(_) { .Some(stored.clone()) } else { .None }
+    }
+}
+
+/// What a number can be, to be put after `a`.
+fn range_said(least: u64, most: u64) -> str { "whole number from $least to $most" }
+
+fn Setting.words(s: Setting) -> Vec<str> { [c.word.clone() for c in s.choices] }
+
+/// What happens to changes that are not saved when a document is closed.
+@derive(Copy, Eq)
+enum Closing { Ask, Save, Discard }
+
+/// To the question whether to save, once it is given, and to the one before the first save into a signed document.
+const ANSWER_SAVE: u32 = 1
+const ANSWER_DISCARD: u32 = 2
+const ANSWER_CANCEL: u32 = 3
+const ANSWER_COPY: u32 = 4
+const ANSWER_SAVE_ANYWAY: u32 = 5
+
+/// Where a document opens that is chosen while another one is seen.
+@derive(Copy, Eq)
+enum Opening { Tab, Replace, Window }
+
+@derive(Copy, Eq)
+enum Appearance { System, Light, Dark }
+
+fn Appearance.is_dark(a: Appearance, system: bool) -> bool {
+    match a {
+        .System => system
+        .Light => false
+        .Dark => true
+    }
+}
+
+fn Appearance.stored(a: Appearance) -> str { if a is .Light { "light" } else if a is .Dark { "dark" } else { "system" } }
+
+/// What is seen of the links that have a border in the file.
+@derive(Copy, Eq)
+enum LinkMarks { Boxes, Underline, Hidden }
+
+/// Where the bar with the tabs is.
+@derive(Copy, Eq)
+enum Side { Top, Bottom, Left, Right }
+
+fn Side.stored(s: Side) -> str {
+    match s {
+        .Top => "top"
+        .Bottom => "bottom"
+        .Left => "left"
+        .Right => "right"
+    }
+}
+
+@derive(Eq)
+struct Preferences {
+    closing: Closing = .Ask
+    opening: Opening = .Tab
+    /// A document opens where it was when it was closed.
+    opens_where_stopped: bool = true
+    appearance: Appearance = .System
+    /// The names of the themes for each appearance. An empty one is none.
+    light_theme: str = ""
+    dark_theme: str = ""
+    links: LinkMarks = .Boxes
+    tabs: Side = .Top
+    /// Between two pages, in points.
+    page_gap: u64 = USUAL_GAP
+    /// With the buttons of the window, or the pages go up to its top edge.
+    title_bar: bool = false
+    /// What is around the pages has the colour of their paper.
+    seamless: bool = false
+}
+
+/// `stored` gives what is stored under a name, or an empty text. What is not known counts as the default.
+fn Preferences.from(stored: str -> str) -> Preferences {
+    let (theme, closing, opening, links, tabs) = (stored("theme"), stored("closing"), stored("opening"), stored("links"), stored("tabs"))
+    Preferences {
+        closing: if closing == "save" { .Save } else if closing == "discard" { .Discard } else { .Ask }
+        opening: if opening == "replace" { .Replace } else if opening == "window" { .Window } else { .Tab }
+        opens_where_stopped: stored("opensWhereStopped") != "0"
+        appearance: if theme == "light" { .Light } else if theme == "dark" { .Dark } else { .System }
+        light_theme: stored("lightTheme")
+        dark_theme: stored("darkTheme")
+        links: if links == "underline" { .Underline } else if links == "hidden" { .Hidden } else { .Boxes }
+        tabs: if tabs == "bottom" { .Bottom } else if tabs == "left" { .Left } else if tabs == "right" { .Right } else { .Top }
+        page_gap: number_in(stored("pageGap"), 0, LARGEST_GAP) ?? USUAL_GAP
+        title_bar: stored("titleBar") == "1"
+        seamless: stored("seamlessBackground") == "1"
+    }
+}
+
+fn read_stored(name: str) -> str needs { Defaults } {
+    let bytes: Vec<u8> = Vec.filled<u8>(MOST_VALUE, 0)
+    let length = Defaults.read(std.bytes.of_str(name), mut bytes)
+    std.text.from_utf8_slice(bytes.view_of()[0..length]) ?? ""
+}
+
+/// The domain to use. A check of the window neither follows nor changes what the reader has chosen, but can name another one.
+fn defaults_domain(checking: bool) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HYSSOP_DEFAULTS") is .Some(domain) { return .Some(domain) }
+    if checking { .None } else { .Some(DEFAULTS_DOMAIN) }
+}
+
+priv fn preferred(all: Vec<(str, str)>) -> Preferences {
+    Preferences.from { name =>
+        let found = ""
+        for (known, value) in all { if known == name { found = value.clone() } }
+        found
+    }
+}
+
+test "preferences: what is stored is what counts, and what is not known is the default" {
+    assert preferred([]) == Preferences {}
+    assert preferred([("closing", "save"), ("opening", "replace"), ("opensWhereStopped", "0"), ("theme", "dark"), ("darkTheme", "Nord")]) == Preferences { closing: .Save, opening: .Replace, opens_where_stopped: false, appearance: .Dark, dark_theme: "Nord" }
+    assert preferred([("closing", "Save"), ("opening", "1"), ("opensWhereStopped", "no"), ("theme", "sepia"), ("links", "none")]) == Preferences {}
+    for wrong in ["101", "-1", "12.5", "030", "+30", " 30", "30 ", "wide", "99999999999999999999"] { assert preferred([("pageGap", wrong.clone())]) == Preferences {} }
+    for right in ["0", "30", "100"] { assert "${preferred([("pageGap", right.clone())]).page_gap}" == right }
+    assert preferred([("theme", "light")]).appearance == .Light && preferred([("closing", "discard")]).closing == .Discard && preferred([("opening", "window")]).opening == .Window
+    for system in [true, false] { assert Appearance.Dark.is_dark(system) && !Appearance.Light.is_dark(system) && Appearance.System.is_dark(system) == system }
+}
+
+test "preferences: every choice of the table is understood, and the first one is the default" {
+    let keys: Set<str> = Set.new()
+    for s in all_settings() {
+        assert keys.insert(s.key.clone()) && s.about.len() > 0
+        let seen: Vec<Preferences> = []
+        for c in s.choices {
+            let made = preferred([(s.stored.clone(), c.stored.clone())])
+            assert !seen.contains(made) && s.word_for(c.stored) == .Some(c.word.clone())
+            seen.push(made)
+        }
+        if s.choices.len() > 0 { assert seen[0] == Preferences {} && s.word_for("sepia") is .None }
+        if s.takes is .Number { least, most, usual } {
+            assert preferred([(s.stored.clone(), "$usual")]) == Preferences {}
+            for n in least..=most { assert s.word_for("$n") == .Some("$n") && (n == usual || preferred([(s.stored.clone(), "$n")]) != Preferences {}) }
+            assert s.word_for("${most + 1}") is .None && s.word_for("sepia") is .None
+        }
+        assert s.word_for("") == .Some(s.default_word())
+    }
+}
+
+/// The names after `before` in a program text, as in `before@"name"`.
+priv fn names_after(text: str, before: str) -> Vec<str> {
+    let parts = text.split("$before@\"")
+    [parts[i][0..parts[i].find("\"") ?? 0].clone() for i in 1..parts.len()]
+}
+
+test "preferences: what the window of the settings has can be reached from the command line, and is stored the same way" {
+    provide { std.sys.Host } {
+        let window = std.sys.Fs.read_text("app/settings.m")?
+        let found: Vec<str> = []
+        for before in ["choiceOf:", "switchOf:", "themesFor:", "forKey:", "numberOf:"] { for name in names_after(window, before) { found.push(name.clone()) } }
+        assert found.len() >= 7
+        for name in found {
+            let known = false
+            for s in all_settings() { if s.stored == name {
+                known = true
+                if window.contains("choiceOf:@\"$name\"") { for c in s.choices { assert window.contains("@\"${c.stored}\"") } }
+                if s.takes is .Number { least, most, usual } { assert window.contains("numberOf:@\"$name\" from:$least to:$most otherwise:$usual") }
+            } }
+            assert known
+        }
+    }
+}

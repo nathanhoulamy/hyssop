@@ -1,0 +1,173 @@
+/// What two fingers on a trackpad and the wheel of a mouse mean: a gesture belongs to where it began and keeps its direction until
+/// it has faded. macOS says which way things go, for each device, so nothing here turns that round.
+namespace reader
+
+/// Points after which the direction of a gesture is certain.
+const CERTAIN: f64 = 8.0
+/// More of the other direction than this, and it is a diagonal.
+const DIAGONAL: f64 = 0.5
+/// A speed is measured over at least so long, since events come in bunches, and only over what follows at once.
+const MEASURED_NS: u64 = 6_000_000
+const PAUSE_NS: u64 = 100_000_000
+/// Fingers that say nothing for so long do not hold the pages any more: the event of their lifting may never come, as when macOS
+/// ends a gesture by itself. If they do lie there, the pages follow them again from where they are.
+const HELD_NS: u64 = 2_000_000_000
+
+/// What is moved. A tab is known by its `id`.
+@derive(Copy, Eq)
+enum Moved { Pages { tab: u64 }, List { tab: u64 }, Sheet, Strip }
+
+/// Right and down, as what is seen of the page goes.
+@derive(Copy, Eq)
+struct Travel { across: f64 = 0.0, down: f64 = 0.0 }
+
+@derive(Copy, Eq)
+enum Axis { Across, Down, Both }
+
+@derive(Copy, Eq)
+enum Stage { Still, Fingers, Fading }
+
+/// An event, in points. `zooms` with Cmd.
+@derive(Copy)
+struct Turn { by: Travel, phase: ui.ScrollPhase = .None, fade: ui.ScrollPhase = .None, zooms: bool = false, now: u64 = 0 }
+
+/// The gesture of now, or the last one.
+struct Wheel {
+    moved: Option<Moved> = .None
+    stage: Stage = .Still
+    zooms: bool = false
+    /// The rest of it is for nobody.
+    spent: bool = false
+    axis: Option<Axis> = .None
+    /// How far the fingers have gone, and how much of that was passed on.
+    gone: Travel = Travel {}
+    given: Travel = Travel {}
+    /// Points in a second, with what has come since it was last measured.
+    speed: Travel = Travel {}
+    run: Travel = Travel {}
+    since: u64 = 0
+    last: u64 = 0
+}
+
+fn Travel.plus(a: Travel, b: Travel) -> Travel { Travel { across: a.across + b.across, down: a.down + b.down } }
+fn Travel.times(a: Travel, x: f64) -> Travel { Travel { across: a.across * x, down: a.down * x } }
+
+/// The direction of a movement. Only what is `wide` moves both ways at once, as fingers never go quite straight.
+fn Travel.axis(way: Travel, wide: bool) -> Axis {
+    let (across, down) = (std.f64.abs(way.across), std.f64.abs(way.down))
+    if wide && std.f64.min(across, down) > std.f64.max(across, down) * DIAGONAL { .Both } else if across > down { .Across } else { .Down }
+}
+
+/// Whether fingers are laid down by it.
+fn Turn.touches(t: Turn) -> bool { t.phase is .MayBegin || t.phase is .Began }
+
+/// Takes an event over something, and gives how far that is to move.
+fn Wheel.take(mut w: Wheel, t: Turn, over: Moved, wide: bool) -> Option<Travel> {
+    // those of a mouse belong to no gesture
+    let alone = t.phase is .None && t.fade is .None
+    if alone || t.touches() { w = Wheel { zooms: t.zooms, since: t.now } }
+    w.last = t.now
+    w.stage = if t.fade is .Began || t.fade is .Changed { .Fading } else if alone || t.phase is .None || t.phase is .Ended || t.phase is .Cancelled { .Still } else { .Fingers }
+    if w.moved is .None { w.moved = .Some(over) }
+    w.spent = w.spent || w.moved != .Some(over) || w.zooms && w.stage == .Fading || t.fade is .Ended
+    if w.spent || t.by.across == 0.0 && t.by.down == 0.0 { return .None }
+    w.measure(t)
+    w.gone = w.gone.plus(t.by)
+    let axis = w.axis ?? w.gone.axis(wide)
+    if std.f64.abs(w.gone.across) + std.f64.abs(w.gone.down) >= CERTAIN { w.axis = .Some(axis) }
+    // what went the wrong way before that was certain is taken back
+    let all = match axis { .Across => Travel { down: 0.0, ..w.gone }, .Down => Travel { across: 0.0, ..w.gone }, .Both => w.gone }
+    let way = all.plus(w.given.times(-1.0))
+    w.given = all
+    .Some(way)
+}
+
+priv fn Wheel.measure(mut w: Wheel, t: Turn) {
+    if t.now - w.since > PAUSE_NS {
+        w.run = Travel {}
+        w.since = t.now
+        return
+    }
+    w.run = w.run.plus(t.by)
+    if t.now - w.since < MEASURED_NS { return }
+    w.speed = w.run.times(1e9 / (t.now - w.since).to_f64())
+    w.run = Travel {}
+    w.since = t.now
+}
+
+/// Ends what goes on after the fingers, as when a key is pressed.
+fn Wheel.stop(mut w: Wheel) { w.spent = w.spent || w.stage == .Fading }
+
+/// Lets go of what fingers hold, as when the window is left. If they are still there, their next event takes it again.
+fn Wheel.let_go(mut w: Wheel) { if w.stage == .Fingers { w.stage = .Still } }
+
+/// Whether fingers hold this.
+fn Wheel.holds(w: Wheel, what: Moved, now: u64) -> bool { w.stage == .Fingers && w.moved == .Some(what) && now < w.last + HELD_NS }
+
+/// Whether more is likely to come at once.
+fn Wheel.goes_on(w: Wheel, now: u64) -> bool { w.last > 0 && now < w.last + PAUSE_NS }
+
+const PAGES: Moved = Moved.Pages { tab: 1 }
+
+/// Fingers that go so far each time, and what is passed on.
+priv fn Wheel.drag(mut w: Wheel, ways: Vec<(f64, f64)>, wide: bool) -> Travel {
+    let sum = Travel {}
+    let _ = w.take(Turn { by: Travel {}, phase: .Began, now: 1 }, PAGES, wide)
+    for (across, down) in ways { sum = sum.plus(w.take(Turn { by: Travel { across, down }, phase: .Changed, now: w.last + 8_000_000 }, PAGES, wide) ?? Travel {}) }
+    sum
+}
+
+test "wheel: a gesture keeps its direction, and nothing of it is lost" {
+    let w = Wheel {}
+    // it begins sideways, and has a bend later
+    assert w.drag([(1.0, 0.0), (1.0, 0.5), (1.0, 10.0), (9.0, 4.0), (0.0, 0.1)], true) == Travel { down: 14.6 }
+    assert w.drag([(1.0, 0.0), (10.0, 2.0), (1.0, 9.0)], true) == Travel { across: 12.0 }
+    assert w.drag([(3.0, 4.0), (3.0, 4.0), (0.0, 5.0)], true) == Travel { across: 6.0, down: 13.0 }
+    // a page that is not wide has no diagonal
+    assert w.drag([(3.0, 4.0), (3.0, 4.0), (0.0, 5.0)], false) == Travel { down: 13.0 }
+    let slow: Vec<(f64, f64)> = Vec.filled<(f64, f64)>(100, (0.0, 0.25))
+    assert w.drag(slow, false) == Travel { down: 25.0 }
+}
+
+test "wheel: what goes on after the fingers ends with a key, with other things under it, and when they touch again" {
+    let fades = Turn { by: Travel { down: 5.0 }, fade: .Changed, now: 90_000_000 }
+    for way in 0..4u64 {
+        let w = Wheel {}
+        let _ = w.drag([(0.0, 20.0)], false)
+        assert w.holds(PAGES, w.last)
+        assert w.take(Turn { by: Travel {}, phase: .Ended, now: 80_000_000 }, PAGES, false) is .None && !w.holds(PAGES, w.last)
+        // a key before it has begun is for something else
+        w.stop()
+        assert w.take(fades, PAGES, false) == .Some(Travel { down: 5.0 })
+        if way == 0 { w.stop() }
+        if way == 1 { assert w.take(fades, Moved.Pages { tab: 2 }, false) is .None }
+        if way == 2 { assert w.take(fades, Moved.List { tab: 1 }, false) is .None }
+        if way == 3 { assert w.take(Turn { by: Travel {}, phase: .MayBegin, now: 95_000_000 }, PAGES, false) is .None && w.holds(PAGES, w.last) }
+        if way < 3 { assert w.take(fades, PAGES, false) is .None }
+        assert w.drag([(0.0, 20.0)], false) == Travel { down: 20.0 }
+    }
+}
+
+test "wheel: a mouse moves one way with each notch, and Cmd is that of the beginning" {
+    let w = Wheel {}
+    for way in [Travel { down: 40.0 }, Travel { across: -40.0 }, Travel { down: -4.0 }] { assert w.take(Turn { by: way, now: 1 }, PAGES, true) == .Some(way) }
+    let _ = w.take(Turn { by: Travel {}, phase: .Began, zooms: true, now: 1 }, PAGES, false)
+    assert w.take(Turn { by: Travel { down: 3.0 }, phase: .Changed, now: 9_000_000 }, PAGES, false) is .Some(_) && w.zooms
+    assert w.take(Turn { by: Travel { down: 3.0 }, fade: .Began, zooms: true, now: 18_000_000 }, PAGES, false) is .None
+}
+
+test "wheel: the speed is that of the last moment, also when events come in bunches" {
+    let w = Wheel {}
+    let _ = w.take(Turn { by: Travel {}, phase: .Began, now: 1 }, PAGES, false)
+    for i in 1..=8u64 { for _k in 0..2u64 { let _ = w.take(Turn { by: Travel { down: 8.0 }, phase: .Changed, now: i * 16_000_000 }, PAGES, false) } }
+    assert std.f64.abs(w.speed.down - 1000.0) < 1.0
+}
+
+test "wheel: fingers whose lifting nobody tells do not hold the pages for good" {
+    let w = Wheel {}
+    let _ = w.drag([(0.0, 20.0)], false)
+    assert w.holds(PAGES, w.last + HELD_NS - 1) && !w.holds(PAGES, w.last + HELD_NS)
+    w.let_go()
+    assert !w.holds(PAGES, w.last)
+    assert w.take(Turn { by: Travel { down: 5.0 }, phase: .Changed, now: w.last + 8_000_000 }, PAGES, false) == .Some(Travel { down: 5.0 }) && w.holds(PAGES, w.last)
+}

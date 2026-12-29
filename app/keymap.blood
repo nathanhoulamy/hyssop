@@ -1,0 +1,407 @@
+/// From keys to commands: counts, sequences such as `gg`, and operators that wait for a motion. Nothing here knows what the
+/// commands do.
+namespace reader
+
+/// What is done to the text that a motion goes over, or to a selection.
+@derive(Copy, Eq)
+enum Operator {
+    Copy
+    /// `ink` is the place of a colour in `INKS`.
+    Highlight { ink: u64 }
+}
+
+/// The one of the key `s`.
+const YELLOW: Operator = Operator.Highlight { ink: 0 }
+
+/// Which part of the text a selection takes, between its two ends.
+@derive(Copy, Eq)
+enum Shape { Letters, Lines, Block }
+
+/// What `is` and `a(` are about.
+@derive(Copy, Eq)
+enum TextObject { Word, Sentence, Paragraph, Parentheses, Brackets, Quotes }
+
+@derive(Copy, Eq)
+enum Action {
+    Move { motion: Motion }
+    /// For an operator, or to select it. `around` takes the space beside it too, or the signs that enclose it.
+    Object { object: TextObject, around: bool }
+    HalfPageDown
+    HalfPageUp
+    /// What the window shows, but for a little that is seen again.
+    PageDown
+    PageUp
+    /// To the page that the count says, or else to the first one or to the last one.
+    FirstPage
+    LastPage
+    Select { shape: Shape }
+    SwapEnds
+    Operate { operator: Operator }
+    OperateLines { operator: Operator }
+    ChangeOrder
+    /// These two take one more key, the letter of the mark.
+    SetMark
+    GoToMark
+    JumpBack
+    JumpForward
+    ShowPlace
+    OpenPrompt { kind: PromptKind }
+    /// The same way as the last search, or the other one.
+    NextMatch { same_way: bool }
+    SearchWord { forward: bool }
+    /// A note beside the line, or on what is selected, which is then highlighted.
+    AddNote
+    /// These two are for the highlight or the note where we are.
+    EditNote
+    DeleteNote
+    NextNote { forward: bool }
+    Undo
+    Redo
+    /// These two go to what the text refers to, or show it beside the text: the first after asking which one by hints, the
+    /// second for what is under the cursor.
+    ShowHints { preview: bool }
+    Follow { preview: bool }
+    ZoomIn
+    ZoomOut
+    /// To the place of the next or the previous chapter.
+    NextChapter { forward: bool }
+    /// Opens the panel where one of many is chosen.
+    Choose { listing: Listing }
+    /// The pages as they are in the file, or with the theme and the marks of links that were chosen.
+    SwitchColours
+    /// The window has them.
+    Tabs { what: TabAction }
+    /// The sheet with all the keys, which the window has.
+    ShowKeys
+    /// Shows one page after the other as slides, or ends that. The window does it, in `present`.
+    Present
+    /// Only among slides: nothing is seen until the next key.
+    Blacken
+    Cancel
+}
+
+@derive(Copy, Eq)
+enum TabAction {
+    New
+    /// With the last one, the window.
+    Close
+    Reopen
+    /// To the tab that the count says, or to the next one.
+    Next
+    Previous
+    /// With the file picker of the system.
+    OpenFile
+    /// These two are for the document with what is not saved, too.
+    SaveCopy
+    Print
+}
+
+/// The actions that have no key at first but one with Cmd.
+fn actions_without_keys() -> Vec<Action> { [Action.Tabs { what } for what in [TabAction.New, .Close, .Reopen, .OpenFile, .SaveCopy, .Print]] }
+
+fn action_names() -> Vec<str> {
+    let all = [b.action.name() for b in default_bindings()]
+    for action in actions_without_keys() { all.push(action.name()) }
+    all
+}
+
+fn Motion.name(m: Motion) -> str {
+    match m {
+        .Word => "next-word"
+        .Back => "previous-word"
+        .End => "end-of-word"
+        .Down => "down"
+        .Up => "up"
+        .Next => "next-paragraph"
+        .Prev => "previous-paragraph"
+        .NextSentence => "next-sentence"
+        .PrevSentence => "previous-sentence"
+        .Left => "left"
+        .Right => "right"
+        .First => "start-of-line"
+        .Last => "end-of-line"
+    }
+}
+
+fn TextObject.name(o: TextObject) -> str {
+    match o {
+        .Word => "word"
+        .Sentence => "sentence"
+        .Paragraph => "paragraph"
+        .Parentheses => "parentheses"
+        .Brackets => "brackets"
+        .Quotes => "quotes"
+    }
+}
+
+/// What the reader's own file of keys calls it. A new action needs a name here, a default key or a place in
+/// `actions_without_keys` to be known there, and its place in `help`.
+fn Action.name(a: Action) -> str {
+    match a {
+        .Move { motion } => motion.name()
+        .Object { object, around } => if around { "around-${object.name()}" } else { "inside-${object.name()}" }
+        .HalfPageDown => "half-page-down"
+        .HalfPageUp => "half-page-up"
+        .PageDown => "page-down"
+        .PageUp => "page-up"
+        .FirstPage => "first-page"
+        .LastPage => "last-page"
+        .Select { shape } => if shape is .Letters { "select-letters" } else if shape is .Lines { "select-lines" } else { "select-block" }
+        .SwapEnds => "other-end"
+        .Operate { operator } => if operator is .Copy { "copy" } else { "highlight" }
+        // the key of the operator twice
+        .OperateLines { operator } => if operator is .Copy { "copy-lines" } else { "highlight-lines" }
+        .ChangeOrder => "change-reading-order"
+        .SetMark => "set-mark"
+        .GoToMark => "go-to-mark"
+        .JumpBack => "jump-back"
+        .JumpForward => "jump-forward"
+        .ShowPlace => "show-page-number"
+        .OpenPrompt { kind } => match kind {
+            .Command => "command-line"
+            .SearchForward => "search-forward"
+            .SearchBackward => "search-backward"
+            // opened by `Choose`, and by `ShowKeys`
+            .Choice => "choose"
+            .Keys => "keys"
+        }
+        .NextMatch { same_way } => if same_way { "next-match" } else { "previous-match" }
+        .SearchWord { forward } => if forward { "search-word-forward" } else { "search-word-backward" }
+        .AddNote => "add-note"
+        .EditNote => "edit-note"
+        .DeleteNote => "delete-note"
+        .NextNote { forward } => if forward { "next-note" } else { "previous-note" }
+        .Undo => "undo"
+        .Redo => "redo"
+        .ShowHints { preview } => if preview { "hints-to-preview" } else { "hints-to-follow" }
+        .Follow { preview } => if preview { "preview" } else { "follow" }
+        .NextChapter { forward } => if forward { "next-chapter" } else { "previous-chapter" }
+        .Choose { listing } => match listing {
+            .Chapters => "choose-chapter"
+            .Notes => "choose-note"
+            .Documents => "choose-document"
+        }
+        .ZoomIn => "zoom-in"
+        .ZoomOut => "zoom-out"
+        .SwitchColours => "switch-colors"
+        .Tabs { what } => match what {
+            .New => "new-tab"
+            .Close => "close-tab"
+            .Reopen => "reopen-tab"
+            .Next => "next-tab"
+            .Previous => "previous-tab"
+            .OpenFile => "open-file"
+            .SaveCopy => "save-copy"
+            .Print => "print"
+        }
+        .ShowKeys => "show-keys"
+        .Present => "present"
+        // among slides the keys stay as they are, so no file has this name
+        .Blacken => "black"
+        .Cancel => "cancel"
+    }
+}
+
+fn action_named(name: str) -> Option<Action> {
+    for b in default_bindings() { if b.action.name() == name { return .Some(b.action) } }
+    for action in actions_without_keys() { if action.name() == name { return .Some(action) } }
+    .None
+}
+
+fn Action.takes_letter(a: Action) -> bool { a is .SetMark | .GoToMark }
+
+/// `count` is 0 if none was typed. With an `operator`, the action is the motion or the object that says what it takes, as in
+/// `yw`. `letter` is the one of a mark.
+@derive(Copy, Eq)
+struct Command { action: Action, count: u64 = 0, operator: Option<Operator> = .None, letter: u32 = 0 }
+
+fn Command.times(c: Command) -> u64 { std.num.max(c.count, 1) }
+
+/// Keys as control characters where they are chords: Ctrl-d is 4, as in a terminal.
+struct Binding { keys: Vec<u32>, action: Action }
+
+const ESCAPE: u32 = 27
+const MOST_TIMES: u64 = 1_000_000
+
+/// Keys without a letter, as in macOS. The codes of F1 to F12 come after `FUNCTION_KEYS`.
+const UP_KEY: u32 = 0xf700
+const DOWN_KEY: u32 = 0xf701
+const LEFT_KEY: u32 = 0xf702
+const RIGHT_KEY: u32 = 0xf703
+const FUNCTION_KEYS: u32 = 0xf703
+const PAGE_UP_KEY: u32 = 0xf72c
+const PAGE_DOWN_KEY: u32 = 0xf72d
+
+/// The code of a letter held with Ctrl.
+fn control(letter: u32) -> u32 { letter & 31 }
+
+fn binding(keys: str, action: Action) -> Binding { Binding { keys: letters_of(keys), action } }
+fn motion(key: str, motion: Motion) -> Binding { binding(key, Action.Move { motion }) }
+
+fn inside(object: TextObject) -> Action { Action.Object { object, around: false } }
+fn around(object: TextObject) -> Action { Action.Object { object, around: true } }
+
+fn default_bindings() -> Vec<Binding> {
+    [
+        motion("j", .Down), motion("k", .Up), motion("h", .Left), motion("l", .Right),
+        Binding { keys: [DOWN_KEY], action: Action.Move { motion: .Down } }, Binding { keys: [UP_KEY], action: Action.Move { motion: .Up } },
+        Binding { keys: [LEFT_KEY], action: Action.Move { motion: .Left } }, Binding { keys: [RIGHT_KEY], action: Action.Move { motion: .Right } },
+        motion("0", .First), motion("$", .Last),
+        motion("w", .Word), motion("b", .Back), motion("e", .End),
+        motion(")", .NextSentence), motion("(", .PrevSentence),
+        motion("}", .Next), motion("{", .Prev),
+        Binding { keys: [control('d')], action: .HalfPageDown },
+        Binding { keys: [control('u')], action: .HalfPageUp },
+        Binding { keys: [control('f')], action: .PageDown }, Binding { keys: [PAGE_DOWN_KEY], action: .PageDown },
+        Binding { keys: [control('b')], action: .PageUp }, Binding { keys: [PAGE_UP_KEY], action: .PageUp },
+        binding("gg", .FirstPage), binding("G", .LastPage),
+        binding("iw", inside(.Word)), binding("aw", around(.Word)),
+        binding("is", inside(.Sentence)), binding("as", around(.Sentence)),
+        binding("ip", inside(.Paragraph)), binding("ap", around(.Paragraph)),
+        binding("i(", inside(.Parentheses)), binding("i)", inside(.Parentheses)), binding("ib", inside(.Parentheses)),
+        binding("a(", around(.Parentheses)), binding("a)", around(.Parentheses)), binding("ab", around(.Parentheses)),
+        binding("i[", inside(.Brackets)), binding("i]", inside(.Brackets)),
+        binding("a[", around(.Brackets)), binding("a]", around(.Brackets)),
+        binding("i\"", inside(.Quotes)), binding("a\"", around(.Quotes)),
+        binding("v", Action.Select { shape: .Letters }),
+        binding("V", Action.Select { shape: .Lines }),
+        Binding { keys: [control('v')], action: Action.Select { shape: .Block } },
+        binding("o", .SwapEnds),
+        binding("y", Action.Operate { operator: .Copy }), binding("s", Action.Operate { operator: YELLOW }),
+        binding("a", .AddNote), binding("c", .EditNote), binding("d", .DeleteNote),
+        binding("]h", Action.NextNote { forward: true }), binding("[h", Action.NextNote { forward: false }),
+        binding("u", .Undo), Binding { keys: [control('r')], action: .Redo },
+        binding("f", Action.ShowHints { preview: false }), binding("F", Action.ShowHints { preview: true }),
+        binding("gd", Action.Follow { preview: false }), binding("K", Action.Follow { preview: true }),
+        binding("go", .ChangeOrder),
+        binding("]]", Action.NextChapter { forward: true }), binding("[[", Action.NextChapter { forward: false }),
+        binding("gO", Action.Choose { listing: .Chapters }), binding("gh", Action.Choose { listing: .Notes }), binding("gf", Action.Choose { listing: .Documents }),
+        binding("gt", Action.Tabs { what: .Next }), binding("gT", Action.Tabs { what: .Previous }),
+        binding("m", .SetMark), binding("'", .GoToMark), binding("`", .GoToMark),
+        Binding { keys: [control('o')], action: .JumpBack },
+        // the same code as Tab, as in a terminal
+        Binding { keys: [control('i')], action: .JumpForward },
+        Binding { keys: [control('g')], action: .ShowPlace },
+        binding(":", Action.OpenPrompt { kind: .Command }),
+        binding("/", Action.OpenPrompt { kind: .SearchForward }), binding("?", Action.OpenPrompt { kind: .SearchBackward }),
+        binding("n", Action.NextMatch { same_way: true }), binding("N", Action.NextMatch { same_way: false }),
+        binding("*", Action.SearchWord { forward: true }), binding("#", Action.SearchWord { forward: false }),
+        binding("+", .ZoomIn), binding("=", .ZoomIn), binding("-", .ZoomOut),
+        Binding { keys: [FUNCTION_KEYS + 8], action: .SwitchColours },
+        binding("gp", .Present),
+        binding("g?", .ShowKeys),
+        Binding { keys: [ESCAPE], action: .Cancel },
+    ]
+}
+
+/// What has been typed and is not a command yet.
+struct Keymap {
+    bindings: Vec<Binding> = default_bindings()
+    typed: Vec<u32> = []
+    count: u64 = 0
+    /// An operator that waits for its motion, and the count before it.
+    operator: Option<(Operator, u64)> = .None
+    /// An action that waits for its letter.
+    lettered: Option<Action> = .None
+}
+
+/// Whether nothing has been typed that waits for more.
+fn Keymap.is_idle(m: Keymap) -> bool { m.typed.len() == 0 && m.count == 0 && m.operator is .None && m.lettered is .None }
+
+fn Keymap.forget(mut m: Keymap) {
+    m.typed = []
+    m.count = 0
+    m.operator = .None
+    m.lettered = .None
+}
+
+fn starts_with(keys: [u32], typed: [u32]) -> bool {
+    if typed.len > keys.len { return false }
+    for i in 0..typed.len { if keys[i] != typed[i] { return false } }
+    true
+}
+
+/// Whether an action has a place here. After an operator only what says what it takes does, and objects need an operator or a
+/// selection. So `a` is a note, but not in `yas`; and as it is one in a selection too, only the objects with `i` are there.
+fn Keymap.has_place(m: Keymap, action: Action, selecting: bool) -> bool {
+    let (operator, _) = m.operator ?? return selecting || !(action is .Object { .. })
+    action is .Move { .. } | .Object { .. } | .FirstPage | .LastPage || action == Action.Operate { operator }
+}
+
+/// Takes a key, and gives the command that it completes. `selecting` when there is a selection, that operators take at once.
+fn Keymap.press(mut m: Keymap, key: u32, selecting: bool) -> Option<Command> {
+    if m.lettered is .Some(action) {
+        m.forget()
+        return .Some(Command { action, letter: key })
+    }
+    if m.typed.len() == 0 && digit(key) && (key != '0' || m.count > 0) {
+        m.count = std.num.min(m.count * 10 + (key - '0').to_u64(), MOST_TIMES)
+        return .None
+    }
+    m.typed.push(key)
+    let waits = false
+    for b in m.bindings {
+        if !m.has_place(b.action, selecting) || !starts_with(b.keys.view_of(), m.typed.view_of()) { continue }
+        if b.keys.len() == m.typed.len() { return m.complete(b.action, selecting) }
+        waits = true
+    }
+    if !waits { m.forget() }
+    .None
+}
+
+fn Keymap.complete(mut m: Keymap, action: Action, selecting: bool) -> Option<Command> {
+    let count = m.count
+    let operator = m.operator
+    m.forget()
+    if operator is .Some((waiting, before)) {
+        // `2y3w` copies six words
+        let both = if count == 0 { before } else { std.num.min(count * std.num.max(before, 1), MOST_TIMES) }
+        if action is .Operate { operator } { return .Some(Command { action: Action.OperateLines { operator }, count: both }) }
+        return .Some(Command { action, count: both, operator: .Some(waiting) })
+    }
+    if action.takes_letter() {
+        m.lettered = .Some(action)
+        return .None
+    }
+    if action is .Operate { operator } && !selecting {
+        m.operator = .Some((operator, count))
+        return .None
+    }
+    .Some(Command { action, count })
+}
+
+priv fn commands(keys: str, selecting: bool) -> Vec<Command> {
+    let m = Keymap {}
+    let out: Vec<Command> = []
+    for c in keys.chars() { if m.press(c.to_u64().to_u32(), selecting) is .Some(command) { out.push(command) } }
+    out
+}
+
+test "keymap: counts, sequences and keys that mean nothing" {
+    let word = Action.Move { motion: .Word }
+    assert commands("12w", false) == [Command { action: word, count: 12 }]
+    assert commands("12gg", false) == [Command { action: .FirstPage, count: 12 }]
+    assert commands("10", false).len() == 0
+    assert commands("0", false) == [Command { action: Action.Move { motion: .First } }]
+    assert commands("3gxw", false) == [Command { action: word }]
+    assert commands("m1w", false) == [Command { action: .SetMark, letter: '1' }, Command { action: word }]
+}
+
+test "keymap: an operator waits for its motion, and both counts count" {
+    let word = Action.Move { motion: .Word }
+    assert commands("2y3w", false) == [Command { action: word, count: 6, operator: .Some(.Copy) }]
+    assert commands("3yy", false) == [Command { action: Action.OperateLines { operator: .Copy }, count: 3 }]
+    assert commands("ygg", false) == [Command { action: .FirstPage, operator: .Some(.Copy) }]
+    assert commands("yvw", false) == [Command { action: word }]
+    assert commands("y", true) == [Command { action: Action.Operate { operator: .Copy } }]
+    assert commands("s)", false) == [Command { action: Action.Move { motion: .NextSentence }, operator: .Some(YELLOW) }]
+    assert commands("ysw", false) == [Command { action: word }]
+}
+
+test "keymap: objects need an operator or a selection, where `a` stays a note" {
+    let sentence = Action.Object { object: .Sentence, around: true }
+    assert commands("2yas", false) == [Command { action: sentence, count: 2, operator: .Some(.Copy) }]
+    assert commands("is", false).len() == 0
+    assert commands("is", true) == [Command { action: Action.Object { object: .Sentence, around: false } }]
+    assert commands("a", true) == [Command { action: .AddNote }] && commands("a", false) == [Command { action: .AddNote }]
+}

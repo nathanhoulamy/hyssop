@@ -1,0 +1,548 @@
+/// Choosing one of many: the chapters of the document, its highlights and notes, or the documents of this Mac. Finding is in
+/// `fuzzy`; this decides what the rows say, which of them the panel shows, and where the chosen one leads.
+namespace reader
+
+/// How many of the rows that match can be gone through, best first. Without a query, all can.
+const MOST_MATCHES: u64 = 1000
+/// What is scrolled is kept in such parts of a row, much smaller than a pixel, so that whole rows stay whole numbers.
+const PARTS_OF_ROW: f64 = 6000.0
+/// Signs of a row: more than fit in the widest panel.
+const MOST_SIGNS: u64 = 300
+/// Signs of the name of a page.
+const MOST_IN_PAGE_NAME: u64 = 12
+/// Rows that are shown before the one that is chosen at first.
+const ROWS_BEFORE: u64 = 4
+
+@derive(Copy, Eq)
+enum Listing { Chapters, Notes, Documents }
+
+@derive(Copy)
+enum Purpose {
+    /// Not to be followed, such as a chapter without a place.
+    Nowhere
+    Place { at: LinkPlace }
+    Note { note: Chosen }
+    /// The document that the row names.
+    Document
+}
+
+struct Row {
+    text: str
+    /// Shown dimmer beside it: the text of a note, or the folder of a document.
+    aside: str = ""
+    /// The name of its page.
+    page: str = ""
+    /// How far in it is.
+    level: u64 = 0
+    lead: Purpose = .Nowhere
+}
+
+/// Where a query is looked for. Of a document it is the path.
+fn Row.line(r: Row) -> str {
+    if r.lead is .Document { "${r.aside}/${r.text}" } else if r.aside.len > 0 { "${r.text} ${r.aside}" } else { r.text.clone() }
+}
+
+/// Signs of the line as signs of the text and of what is beside it.
+priv fn Row.split(r: Row, signs: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+    let first = if r.lead is .Document { std.text.char_count(r.aside) } else { std.text.char_count(r.text) }
+    let (before, after): (Vec<u64>, Vec<u64>) = ([n for n in signs if n < first], [n - first - 1 for n in signs if n > first])
+    if r.lead is .Document { (after, before) } else { (before, after) }
+}
+
+/// One line of at most so many signs.
+fn cut(text: str, most: u64) -> str {
+    let out = ""
+    let left = most
+    for c in text.chars() {
+        if left == 0 { break }
+        left -= 1
+        if c == '\n' { out.push(" ") } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+/// Signs that follow one another as runs, `.0 .. .1`.
+priv fn runs_of(signs: Vec<u64>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for n in signs {
+        let last = out.len()
+        if last > 0 && out[last - 1].1 == n { out[last - 1] = (out[last - 1].0, n + 1) } else { out.push((n, n + 1)) }
+    }
+    out
+}
+
+/// A row on the panel, with the runs of signs that the query matched.
+@derive(Eq)
+struct Shown { row: u64, chosen: bool, text: Vec<(u64, u64)>, aside: Vec<(u64, u64)> }
+
+struct Chooser {
+    /// None while nothing is being chosen.
+    listing: Option<Listing> = .None
+    rows: Vec<Row> = []
+    picker: Picker = Picker.new([], MOST_MATCHES)
+    /// Whether there are rows still to come.
+    filling: bool = false
+    /// The window has to have the documents looked for.
+    to_find: bool = false
+    /// The pages that the list of notes goes through, once they are known, and the next one.
+    pages: Option<Vec<u64>> = .None
+    next: u64 = 0
+    /// The row that is chosen while there is no query.
+    start: u64 = 0
+    /// Which of the rows that match is chosen, and how many of them, with a part of one, have gone out at the top.
+    at: u64 = 0
+    top: f64 = 0.0
+    /// Whether the chosen one has to be seen whole, as after a key. The pointer moves nothing.
+    follows: bool = true
+    /// How many rows fit, those that are shown, some of them in part, and what `top` was when they were worked out.
+    room: u64 = 0
+    shown: Vec<Shown> = []
+    shown_from: f64 = 0.0
+}
+
+/// How many rows match.
+fn Chooser.count(c: Chooser) -> u64 { if c.picker.words.len() == 0 { c.rows.len() } else { c.picker.best.len() } }
+
+/// The row at a place among those that match. Without a query they are in their order.
+priv fn Chooser.row_at(c: Chooser, place: u64) -> u64 { if c.picker.words.len() == 0 { place } else { c.picker.best[place].line } }
+
+fn Chooser.add(mut c: Chooser, move row: Row) {
+    c.picker.add(row.line())
+    c.rows.push(move row)
+}
+
+/// Brings all the rows at once, with a picker that has their lines.
+fn Chooser.fill(mut c: Chooser, move rows: Vec<Row>, move picker: Picker) {
+    let query = c.picker.query.clone()
+    c.rows = move rows
+    c.picker = move picker
+    c.picker.look_for(query)
+    c.shown = []
+    c.filling = false
+}
+
+fn Chooser.look_for(mut c: Chooser, query: str) {
+    c.picker.look_for(query)
+    c.at = if c.picker.words.len() == 0 { c.start } else { 0 }
+    c.top = c.at.saturating_sub(ROWS_BEFORE).to_f64()
+    c.follows = true
+}
+
+fn Chooser.move_by(mut c: Chooser, rows: i64) {
+    let last = std.num.max(c.count().to_i64() - 1, 0)
+    c.at = std.num.clamp(c.at.to_i64() + rows, 0, last).to_u64()
+    c.follows = true
+}
+
+/// Fingers move the list as far as they go, and a notch of a wheel to the next whole row or further. What is chosen goes along only where it
+/// would not be seen whole any more.
+fn Chooser.turn(mut c: Chooser, rows: f64, by_notch: bool) {
+    let by = if by_notch { std.f64.round(c.top) - c.top + std.f64.copysign(std.f64.max(std.f64.round(std.f64.abs(rows)), 1.0), rows) } else { rows }
+    c.top = std.f64.clamp(std.f64.round((c.top + by) * PARTS_OF_ROW) / PARTS_OF_ROW, 0.0, c.count().saturating_sub(c.room).to_f64())
+    let first = std.f64.ceil(c.top).to_u64()
+    c.at = std.num.clamp(c.at, first, std.num.max(std.f64.floor(c.top).to_u64() + c.room.saturating_sub(1), first))
+}
+
+/// Goes on looking until the time `until`. Whether there is more to do, and whether something has come of it.
+fn Chooser.advance(mut c: Chooser, until: u64) -> (bool, bool) {
+    let before = c.picker.next
+    let more = c.picker.advance(until)
+    (more, c.picker.next != before)
+}
+
+/// Works out what a panel of so many rows shows. The panel shows nothing else, so that what is
+/// seen fits together while more is looked at. True if that is something else than before, whatever has changed it.
+fn Chooser.arrange(mut c: Chooser, rows: u64) -> bool {
+    let before = std.mem.take(mut c.shown)
+    let count = c.count()
+    c.at = std.num.min(c.at, count.saturating_sub(1))
+    if c.follows || rows != c.room { c.top = std.f64.clamp(c.top, (c.at + 1).saturating_sub(rows).to_f64(), c.at.to_f64()) }
+    c.follows = false
+    c.room = rows
+    // no room is left empty at the end
+    c.top = std.f64.min(c.top, count.saturating_sub(rows).to_f64())
+    let moved = c.top != c.shown_from
+    c.shown_from = c.top
+    for place in std.f64.floor(c.top).to_u64()..std.num.min(std.f64.ceil(c.top).to_u64() + rows, count) {
+        let row = c.row_at(place)
+        let (text, aside) = c.rows[row].split(c.picker.matched(row))
+        c.shown.push(Shown { row, chosen: place == c.at, text: runs_of(text), aside: runs_of(aside) })
+    }
+    moved || c.shown != before
+}
+
+/// Whether the chosen row leads somewhere, once all that match are known.
+fn Chooser.leads(mut c: Chooser) -> bool {
+    let _ = c.advance(std.u64.MAX)
+    c.at < c.count() && !(c.rows[c.row_at(c.at)].lead is .Nowhere)
+}
+
+/// Chooses a row, if it matches what has been typed since it was shown.
+fn Chooser.point_at(mut c: Chooser, row: u64) {
+    let _ = c.advance(std.u64.MAX)
+    for place in 0..c.count() { if c.row_at(place) == row { c.at = place } }
+}
+
+/// Whether more rows may come, or more of them match.
+fn Chooser.is_looking(c: Chooser) -> bool { c.filling || c.picker.next < c.picker.todo.len() }
+
+/// How many rows high the list is: one that has gone out in part at the top is there in part at the end.
+fn Chooser.height(c: Chooser) -> u64 { c.shown.len().saturating_sub(if std.f64.fract(c.shown_from) > 0.0 { 1 } else { 0 }) }
+
+/// How many rows there are, and how many of them match what is looked for.
+fn Chooser.tally(c: Chooser) -> str {
+    if c.rows.len() == 0 { return "" }
+    if c.picker.words.len() == 0 { return "${c.rows.len()}" }
+    "${c.count()}${if c.count() == MOST_MATCHES { "+" } else { "" }} of ${c.rows.len()}"
+}
+
+/// What its field says while it is empty.
+fn Chooser.asks(c: Chooser) -> str { if c.listing is .Some(.Chapters) { "Find a chapter" } else if c.listing is .Some(.Notes) { "Find a highlight or note" } else { "Find a PDF on this Mac" } }
+
+/// What the panel says when it has no rows.
+fn Chooser.status(c: Chooser) -> str {
+    if c.is_looking() { return "Searching\u{2026}" }
+    if c.rows.len() > 0 { return "No matches" }
+    if c.listing is .Some(.Notes) { "No highlights or notes in this document" } else { "No PDFs found" }
+}
+
+/// What a page is called: by its label if the document has them, and otherwise by its number.
+fn Session.page_name(s: Session, page: u64) -> str {
+    if s.labels is .Some(all) { if page < all.len() && all[page].len > 0 { return cut(all[page], MOST_IN_PAGE_NAME) } }
+    "${page + 1}"
+}
+
+fn Session.choose_from(mut s: Session, listing: Listing) {
+    let pending = Pending.Choose { listing }
+    let chooser = Chooser { listing: .Some(listing) }
+    match listing {
+        .Chapters => {
+            if !s.knows_chapters(pending) || !s.has_or_waits(.Labels, pending) { return }
+            for row in s.chapter_rows() { chooser.add(row.clone()) }
+            if chooser.rows.len() == 0 {
+                s.message = .Some("This document has no table of contents")
+                return
+            }
+            chooser.start = s.chapter_here()
+        }
+        .Notes => {
+            // a save gives them other identities
+            if s.notebook.saving {
+                s.message = .Some("Still saving. Try again in a moment")
+                return
+            }
+            chooser.filling = true
+        }
+        .Documents => {
+            chooser.filling = true
+            chooser.to_find = true
+        }
+    }
+    chooser.look_for("")
+    s.chooser = move chooser
+}
+
+/// Whether the chapters are known. A file without a table of contents has the one that its headings make, once all pages are read.
+priv fn Session.knows_chapters(mut s: Session, pending: Pending) -> bool {
+    if !s.has_or_waits(.Chapters, pending) { return false }
+    if s.chapters is .Some(all) { if all.len() > 0 { return true } }
+    for page in 0..s.guide.index.read.len() { if !s.has_or_waits(Need.Read { page }, pending) { return false } }
+    s.chapters = .Some(s.guide.index.contents())
+    true
+}
+
+priv fn Session.chapter_rows(s: Session) -> Vec<Row> {
+    let out: Vec<Row> = []
+    if s.chapters is .Some(all) { for c in all {
+        let (page, lead): (str, Purpose) = if c.to is .Place { at } { (s.page_name(at.page), Purpose.Place { at }) } else { ("", .Nowhere) }
+        out.push(Row { text: cut(c.title, MOST_SIGNS), page, level: c.level, lead })
+    } }
+    out
+}
+
+/// The page and the height of the cursor, or of the top of the window.
+priv fn Session.reading_at(s: Session) -> (u64, f64) {
+    let here = s.here()
+    if here.cursor is .Some(c) { (c.page, c.y.to_f64()) } else { (here.page, here.y) }
+}
+
+/// Goes to the beginning of a chapter after or before this place, in the order of the pages.
+fn Session.next_chapter(mut s: Session, forward: bool, times: u64) {
+    if !s.knows_chapters(Pending.NextChapter { forward, times }) { return }
+    let (page, y) = s.reading_at()
+    let places: Vec<LinkPlace> = []
+    if s.chapters is .Some(all) { for c in all {
+        let .Place { at } = c.to else { continue }
+        let far = at.y.to_f64() - y
+        let is_there = if forward { at.page > page || at.page == page && far > SAME_PLACE } else { at.page < page || at.page == page && far < 0.0 - SAME_PLACE }
+        if is_there { places.push(at) }
+    } }
+    if places.len() == 0 {
+        s.message = .Some(if forward { "No next chapter" } else { "No previous chapter" })
+        return
+    }
+    places.sort_by { (a: LinkPlace, b: LinkPlace) -> Ordering => {
+        let order: Ordering = if a.page != b.page { a.page.cmp(b.page) } else if a.y < b.y { .Less } else if a.y > b.y { .Greater } else { .Equal }
+        if forward { order } else { order.reverse() }
+    } }
+    s.go_to_place(places[std.num.min(times, places.len()) - 1])
+}
+
+/// The chapter that the reader is in: the one that begins last before the cursor, or before the top of the window.
+priv fn Session.chapter_here(s: Session) -> u64 {
+    let (page, y) = s.reading_at()
+    let best: u64 = 0
+    let last = LinkPlace { page: 0, x: 0.0, y: 0.0 - FAR_AWAY }
+    if s.chapters is .Some(all) { for i in 0..all.len() {
+        let .Place { at } = all[i].to else { continue }
+        // who has just gone to a chapter is in it, though its place may be a little under the cursor
+        let ahead = at.page > page || at.page == page && at.y.to_f64() > y + SAME_PLACE
+        if ahead || at.page < last.page || at.page == last.page && at.y < last.y { continue }
+        last = at
+        best = i
+    } }
+    best
+}
+
+/// What the list of notes lacks next, at most so many, besides what has been asked for.
+fn Session.wanted_for_notes(s: Session, asked: Vec<Need>, most: u64) -> Vec<Need> {
+    if !s.is_listing_notes() { return [] }
+    for need in [Need.Labels, .NotedPages] { if !s.has(need) { return if most == 0 || asked.contains(need) { [] } else { [need] } } }
+    let out: Vec<Need> = []
+    if s.chooser.pages is .Some(pages) { for page in pages.view_of()[s.chooser.next..] {
+        if out.len() >= most { break }
+        let need = if s.has(Need.Notes { page }) { Need.Text { page } } else { Need.Notes { page } }
+        if !s.has(need) && !asked.contains(need) { out.push(need) }
+    } }
+    out
+}
+
+priv fn Session.is_listing_notes(s: Session) -> bool { s.chooser.filling && s.chooser.listing is .Some(.Notes) }
+
+/// Lists the notes of the pages that are here, up to the first one that is not.
+fn Session.list_notes(mut s: Session) {
+    if !s.is_listing_notes() || !s.has(.Labels) || !s.has(.NotedPages) { return }
+    if s.chooser.pages is .None { s.chooser.pages = .Some(s.notebook.pages_from(0, true)) }
+    while s.next_page_of_notes() is .Some(page) {
+        if !s.has(Need.Text { page }) || !s.has(Need.Notes { page }) { return }
+        let rows = if s.texts.get_view(page) is .Some(text) { s.note_rows(page, text) } else { [] }
+        s.add_notes(move rows)
+    }
+    s.chooser.filling = false
+}
+
+/// The same with a text that has come only for this, and is not kept.
+fn Session.list_notes_with(mut s: Session, page: u64, text: Text) {
+    s.list_notes()
+    if !s.is_listing_notes() || s.next_page_of_notes() != .Some(page) || !s.has(Need.Notes { page }) { return }
+    let rows = s.note_rows(page, text)
+    s.add_notes(move rows)
+}
+
+priv fn Session.next_page_of_notes(s: Session) -> Option<u64> { if s.chooser.pages is .Some(pages) { pages.get_cloned(s.chooser.next) } else { .None } }
+
+priv fn Session.add_notes(mut s: Session, move rows: Vec<Row>) {
+    for row in move rows { s.chooser.add(move row) }
+    s.chooser.next += 1
+}
+
+/// The highlights and notes of a page, as one comes to them when reading.
+priv fn Session.note_rows(s: Session, page: u64, text: Text) -> Vec<Row> {
+    let all = s.notebook.on_page(page)
+    let out: Vec<Row> = []
+    for (rank, id) in s.notebook.in_order(page, text) {
+        let note = all[rank.place]
+        let under = text.text_under(note.quads)
+        let contents = cut(note.contents, MOST_SIGNS)
+        let (said, aside) = if under.len > 0 { (under, contents) } else if contents.len > 0 { (contents, "") } else { ("(no text)", "") }
+        out.push(Row { text: said, aside, page: s.page_name(page), lead: Purpose.Note { note: Chosen { page, id } } })
+    }
+    out
+}
+
+/// The text that a highlight lies on, as one line.
+priv fn Text.text_under(t: Text, quads: Vec<Quad>) -> str {
+    let letters: Vec<u32> = []
+    for q in quads {
+        if letters.len() >= MOST_SIGNS { break }
+        t.append_copy(t.select_block(Area.covering(q).edges()), true, mut letters)
+    }
+    cut(string_of(letters.view_of()), MOST_SIGNS)
+}
+
+/// Goes to where the chosen row leads, and ends choosing.
+fn Session.accept_choice(mut s: Session) {
+    if !s.chooser.leads() { return }
+    let row = s.chooser.rows[s.chooser.row_at(s.chooser.at)].clone()
+    s.chooser = Chooser {}
+    match row.lead {
+        .Nowhere => {}
+        .Place { at } => s.go_to_place(at)
+        .Note { note } => s.visit_note(note)
+        .Document => s.to_open = .Some(row.line())
+    }
+}
+
+/// Goes to where a chapter leads.
+fn Session.go_to_place(mut s: Session, to: LinkPlace) {
+    let y = std.f64.clamp(to.y.to_f64(), 0.0, s.view.pages[to.page].1)
+    let cursor: Option<Point> = if s.cursor is .Some(_) { .Some(Point { page: to.page, x: to.x, y: y.to_f32() }) } else { .None }
+    s.leave()
+    s.return_to(Place { page: to.page, y, cursor })
+}
+
+/// Two pages with a table of contents, of which the middle line leads out of the document.
+priv fn with_chapters() -> Session {
+    let s = reading()
+    s.view.height = 100.0
+    s.labels = .Some(["iv", ""])
+    s.chapters = .Some([
+        Chapter { title: "One", level: 0, to: LinkGoal.Place { at: LinkPlace { page: 0, x: 0.0, y: 0.0 } } }
+        Chapter { title: "Elsewhere", level: 1, to: .Refused }
+        Chapter { title: "Four", level: 1, to: LinkGoal.Place { at: LinkPlace { page: 1, x: 0.0, y: 12.0 } } }
+    ])
+    s
+}
+
+/// What the panel shows, with the chosen row between brackets.
+priv fn Session.panel(mut s: Session, rows: u64) -> str {
+    let _ = s.chooser.advance(std.u64.MAX)
+    let _ = s.chooser.arrange(rows)
+    std.text.join([{
+        let r = s.chooser.rows[shown.row]
+        let said = "${r.level} ${r.line()} ${r.page}"
+        if shown.chosen { "[$said]" } else { said }
+    } for shown in s.chooser.shown], "|")
+}
+
+test "chooser: the chapters, from the one we are in, back with Ctrl-o, and from one to the next" {
+    let s = with_chapters()
+    let _ = s.type_keys("gO")
+    assert s.panel(9) == "[0 One iv]|1 Elsewhere |1 Four 2"
+    // a line that leads nowhere cannot be followed
+    s.chooser.move_by(1)
+    s.accept_choice()
+    assert s.chooser.listing is .Some(_) && s.view.page == 0
+    s.chooser.move_by(5)
+    s.accept_choice()
+    assert s.chooser.listing is .None && s.view.page == 1 && s.cursor is .None
+    let _ = s.type_keys("gO")
+    assert s.panel(2) == "1 Elsewhere |[1 Four 2]"
+    s.chooser = Chooser {}
+    let _ = s.type_keys("\u{f}")
+    assert s.view.page == 0
+    let _ = s.type_keys("]]")
+    assert s.view.page == 1
+    let _ = s.type_keys("[[")
+    assert s.view.page == 0
+    let _ = s.type_keys("[[")
+    assert s.message == .Some("No previous chapter")
+    let _ = s.type_keys("wgO")
+    s.chooser.look_for("fo")
+    assert s.panel(9) == "[1 Four 2]" && s.chooser.shown[0].text == [(0, 2)]
+    s.accept_choice()
+    assert s.cursor is .Some(c) && c.page == 1 && s.texts.get_view(1) is .Some(text) && text.line_of(c.at) == 1
+}
+
+test "chooser: a table of contents is waited for, and there may be none" {
+    let s = reading()
+    let _ = s.type_keys("gO")
+    assert s.wanted == Need.Chapters && s.chooser.listing is .None
+    s.chapters = .Some([])
+    s.resume()
+    assert s.wanted == Need.Labels
+    s.labels = .Some([])
+    s.resume()
+    assert s.pending is .None && s.chooser.listing is .None && s.message == .Some("This document has no table of contents")
+}
+
+test "chooser: notes come page by page, with the unsaved and without the deleted" {
+    let s = reading()
+    s.notebook.noted = .Some([])
+    for page in 0..2u64 { s.notebook.take(page, []) }
+    let _ = s.type_keys("ws)")
+    let _ = s.type_keys("2)s)")
+    let _ = s.type_keys("GVs")
+    let _ = s.type_keys("ggwja")
+    s.write_note("beside\nit")
+    s.accept_note()
+    let _ = s.type_keys("ggwd")
+    let brought = s.texts.get(1) ?? Text {}
+    let _ = s.texts.remove(1)
+    let _ = s.type_keys("gh")
+    assert s.wanted_for_notes([], 9) == [Need.Labels]
+    s.labels = .Some([])
+    s.list_notes()
+    assert s.panel(9) == "[0 beside it 1]|0 Three be- 1" && s.chooser.status() == "Searching\u{2026}"
+    assert s.wanted_for_notes([], 9) == [Need.Text { page: 1 }] && s.wanted_for_notes([Need.Text { page: 1 }], 9).len() == 0
+    s.chooser.look_for("last")
+    s.list_notes_with(1, brought)
+    assert !s.chooser.filling || s.wanted_for_notes([], 9).len() == 0
+    assert s.panel(9) == "[0 is the last. 2]"
+    s.list_notes()
+    assert !s.chooser.filling
+    // it waits for the text that it did not keep
+    s.accept_choice()
+    assert s.wanted == Need.Text { page: 1 } && s.pending is .Some(_)
+    s.take_text(1, brought)
+    s.resume()
+    assert s.pending is .None && s.notebook.chosen is .Some(c) && c.page == 1
+}
+
+test "chooser: the list moves only when the choice would leave it, and fills the panel" {
+    let c = Chooser { listing: .Some(.Notes) }
+    for n in 0..10u64 { c.add(Row { text: "row $n" }) }
+    c.start = 6
+    c.look_for("")
+    let tops: Vec<f64> = []
+    for step in [0i64, 1, -3, -3, 9, -9] {
+        c.move_by(step)
+        assert c.arrange(4) && !c.arrange(4)
+        assert c.shown.len() == 4 && c.shown[c.at - c.top.to_u64()].chosen
+        tops.push(c.top)
+    }
+    assert tops == [3.0, 4.0, 4.0, 1.0, 6.0, 0.0]
+    // the wheel takes the choice along only when it would be out of sight
+    c.move_by(1)
+    for _n in 0..30u64 { c.turn(0.05, false) }
+    assert c.arrange(4) && !c.arrange(4) && c.top == 1.5 && c.at == 2 && c.shown.len() == 5 && c.height() == 4 && c.shown[0].row == 1
+    // the pointer leaves a row that is seen in part where it is, and a key brings it in
+    c.point_at(1)
+    assert c.arrange(4) && c.top == 1.5 && c.at == 1
+    c.move_by(0)
+    assert c.arrange(4) && c.top == 1.0 && c.shown.len() == 4
+    c.turn(0.5, false)
+    c.turn(0.2, true)
+    assert c.arrange(4) && c.top == 3.0 && c.at == 3
+    c.turn(99.0, false)
+    c.turn(-1.5, false)
+    assert c.arrange(4) && c.top == 4.5 && c.at == 6
+    c.move_by(2)
+    assert c.arrange(4) && c.top == 5.0 && c.at == 8
+    // a query goes to the best, and without it we are where we were
+    c.look_for("7")
+    let _ = c.advance(std.u64.MAX)
+    let _ = c.arrange(4)
+    assert c.shown.len() == 1 && c.shown[0].chosen && c.shown[0].row == 7
+    c.look_for("")
+    c.point_at(6)
+    assert c.at == 6 && !c.leads()
+    c.look_for("x")
+    let _ = c.advance(std.u64.MAX)
+    let _ = c.arrange(4)
+    assert c.shown.len() == 0 && !c.leads() && c.status() == "No matches"
+}
+
+test "chooser: documents that come late are looked through for what has been typed" {
+    let s = reading()
+    let _ = s.type_keys("gf")
+    assert s.chooser.to_find && s.chooser.status() == "Searching\u{2026}"
+    s.chooser.look_for("ab")
+    let paths: Vec<str> = ["~/a/x.pdf", "~/x/ab.pdf", "~/ab/y.pdf"]
+    s.chooser.fill([Row.of_document(path) for path in paths], Picker.new(paths, MOST_MATCHES))
+    assert s.panel(9) == "[0 ~/x/ab.pdf ]|0 ~/ab/y.pdf "
+    // signs of the name, and of the folder
+    assert s.chooser.shown[0].text == [(0, 2)] && s.chooser.shown[1].aside == [(2, 4)]
+    s.accept_choice()
+    assert s.to_open == .Some("~/x/ab.pdf")
+}
