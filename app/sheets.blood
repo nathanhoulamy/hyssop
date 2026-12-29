@@ -52,7 +52,7 @@ fn Sheet.release_strip(mut s: Sheet, mut sh: ui.Window, k: u64) needs { ui.Windo
 
 fn Sheet.upload_strip(mut s: Sheet, mut sh: ui.Window, k: u64) needs { ui.WindowHost } {
     let first = k * s.strip_bands()
-    let part = s.picture.unpack(first, std.num.min(s.strip_bands(), s.picture.bands.len() - first), true)
+    let part = s.picture.unpack(first, std.num.min(s.strip_bands(), s.picture.bands.len() - first))
     s.strips[k] = .Some(if part is .Some(p) { OnCard { left: p.left, width: p.width, image: .Some(sh.upload_image(p.pixels.view_of(), p.width, p.height)) } } else { OnCard { left: 0, width: 0, image: .None } })
 }
 

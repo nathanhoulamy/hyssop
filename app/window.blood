@@ -175,7 +175,10 @@ fn App.settle(mut a: App, mut sh: ui.Window, held: bool) -> bool needs { ui.Wind
     let at = a.on_show() ?? return false
     if a.tabs[at].session.view.pages.len() == 0 { return false }
     // the last frame may still show another tab
-    if !held { for i in 0..a.tabs.len() { if i != at { a.tabs[i].sheets.leave_card(mut sh) } } }
+    if !held { for i in 0..a.tabs.len() { if i != at {
+        a.tabs[i].sheets.leave_card(mut sh)
+        a.tabs[i].drop_block(mut sh)
+    } } }
     let view = a.tabs[at].session.view
     a.tabs[at].settle_block(mut sh, a.theme_on(a.tabs[at].sheets.look))
     a.tabs[at].sheets.settle(mut sh, view, view.height_in(a.room()))
@@ -1205,6 +1208,23 @@ test "window: while the last frame stays the strip moves over its pages, and wai
     // the tab that is seen has jumped before the strip was at its goal
     a.on_screen.tab = 2
     assert a.on_show() is .None
+}
+
+test "window: a tab that the last frame still shows has its cursor on the graphics card, and gives it back when it is gone" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let a = App { tabs: [Tab { id: 1, path: "/a", session: reading() }, Tab { id: 2, path: "/b", session: reading() }] }
+        a.fit()
+        for page in 0..2 { a.tabs[0].sheets.all.push(blank_sheet(page, 8)) }
+        a.types("w")
+        a.on_screen = OnScreen { tab: 1, first: 0, end: 1 }
+        a.go_to(1)
+        a.rest_tabs(mut sh)
+        let _ = a.settle(mut sh, a.holds(1))
+        assert a.on_show() == .Some(0) && a.tabs[0].block is .Some(_)
+        let _ = a.settle(mut sh, a.holds(1 + LONGEST_HOLD_NS))
+        assert a.on_show() == .Some(1) && a.tabs[0].block is .None
+    }
 }
 
 test "window: the keys of the tabs are shown while Cmd is held, and never when the window has lost the keys" {

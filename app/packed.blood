@@ -64,15 +64,15 @@ fn Picture.of(width: u64, height: u64, at: u64, move bytes: std.bytes.Bytes) -> 
 /// Columns of some rows of a picture, from `left` on.
 struct Cutout { left: u64, width: u64, height: u64, pixels: std.bytes.Bytes }
 
-/// The rows of `count` bands. If `cropped`, only the columns that have more than clear paper, and none if there are none.
-fn Picture.unpack(p: Picture, first: u64, count: u64, cropped: bool) -> Option<Cutout> {
+/// The rows of `count` bands: only the columns that have more than clear paper, and none if there are none.
+fn Picture.unpack(p: Picture, first: u64, count: u64) -> Option<Cutout> {
     let rows = std.num.min((first + count) * BAND_ROWS, p.height) - first * BAND_ROWS
-    let (left, right): (u64, u64) = if cropped { (p.width, 0) } else { (0, p.width) }
-    if cropped { for i in first..first + count {
+    let (left, right): (u64, u64) = (p.width, 0)
+    for i in first..first + count {
         let (from, to) = p.columns(i)
         left = std.num.min(left, from)
         right = std.num.max(right, to)
-    } }
+    }
     if left >= right { return .None }
     let width = right - left
     let out = std.bytes.Bytes.zeroed(width * rows * 4)
@@ -282,14 +282,14 @@ test "packed: a page comes out as it went in, with few colours, with many, and w
             } }
             let p = picture_of(px, width)
             assert p.height == height && p.bands.len() == 3 && p.covered == (kind == 3)
-            let all = p.unpack(0, 3, false) ?? Cutout { left: 1, width: 0, height: 0, pixels: std.bytes.Bytes.new() }
-            assert (all.left, all.width, all.height) == (0, width, height)
-            for i in 0..px.len() { assert pixel_of(all.pixels, i) == px[i] }
+            let all = p.cut((0, 0, width, height))
+            assert all.len() == px.len() * 4
+            for i in 0..px.len() { assert pixel_of(all, i) == px[i] }
             // a part that begins and ends in the middle of what is there, over two bands
             let cut = p.cut((33, 20, 20, 30))
             for y in 0..30u64 { for x in 0..20u64 { assert pixel_of(cut, y * 20 + x) == px[(y + 20) * width + x + 33] } }
             // of the last two bands, only what has something on it
-            if p.unpack(1, 2, true) is .Some(part) {
+            if p.unpack(1, 2) is .Some(part) {
                 assert kind > 0 && part.height == height - BAND_ROWS && (kind != 1 || part.left == 20 && part.width == 51)
                 for y in 0..part.height { for x in 0..part.width { assert pixel_of(part.pixels, y * part.width + x) == px[(y + BAND_ROWS) * width + part.left + x] } }
             } else { assert kind == 0 }
@@ -306,7 +306,10 @@ test "packed: whatever the engine says, it is refused or comes out as paper" {
         for at in 0..good.len() { for value in [0u8, 1, 40, 255] {
             let bad = good.clone()
             bad.set(at, value)
-            if Picture.of(40, 40, 0, move bad) is .Some(p) { for cropped in [true, false] { if p.unpack(0, 2, cropped) is .Some(part) { assert part.left + part.width <= 40 && part.pixels.len() == part.width * 40 * 4 } } }
+            if Picture.of(40, 40, 0, move bad) is .Some(p) {
+                if p.unpack(0, 2) is .Some(part) { assert part.left + part.width <= 40 && part.pixels.len() == part.width * 40 * 4 }
+                assert p.cut((7, 5, 9, 30)).len() == 9 * 30 * 4
+            }
         } }
     }
 }

@@ -21,17 +21,12 @@ fn Tab.take_figure(mut tab: Tab, mut sh: ui.Window, ask: Ask, picture: Picture) 
     let wanted = tab.figure_wanted() ?? return
     let p = tab.session.guide.preview ?? return
     if wanted != ask { return }
-    let (left, top, across, down) = part_of(p.shows.box, tab.session.view.page_scale(ask.page), picture.width, picture.height)
-    let first = top / BAND_ROWS
-    let above = first * BAND_ROWS
-    let rows = picture.unpack(first, bands_in(top + down) - first, false) ?? return
-    let pixels = rows.pixels.view_of()
-    let (x, y, width, height) = without_margin(pixels, picture.width, (left, top - above, across, down))
-    let part = std.bytes.Bytes.new()
-    for row in y..y + height { part.push_bytes(pixels[(row * picture.width + x) * 4..(row * picture.width + x + width) * 4]) }
+    let part = part_of(p.shows.box, tab.session.view.page_scale(ask.page), picture.width, picture.height)
+    let (width, cut) = (part.2, picture.cut(part))
+    let (y, height) = without_margin(cut.view_of(), width)
     tab.drop_figure(mut sh)
     tab.changed = true
-    tab.figure = .Some(Figure { ask, shows: p.shows, width, height, image: sh.upload_image(part.view_of(), width, height) })
+    tab.figure = .Some(Figure { ask, shows: p.shows, width, height, image: sh.upload_image(cut.view_of()[y * width * 4..(y + height) * width * 4], width, height) })
 }
 
 fn Tab.drop_figure(mut tab: Tab, mut sh: ui.Window) needs { ui.WindowHost } {
@@ -47,15 +42,16 @@ fn part_of(box: [f32; 4], scale: f64, columns: u64, rows: u64) -> (u64, u64, u64
     (x, y, std.num.max(right, x + 1) - x, std.num.max(bottom, y + 1) - y)
 }
 
-/// Leaves out the rows above and below where there is no ink. Of a figure, only the text around it says where it may begin.
-fn without_margin(pixels: [u8], columns: u64, part: (u64, u64, u64, u64)) -> (u64, u64, u64, u64) {
-    let (x, y, width, height) = part
-    while height > 1 && is_clear(pixels, y * columns + x, width) {
+/// The first row and the number of them, without those above and below where there is no ink. Of a figure, only the text around it says
+/// where it may begin.
+fn without_margin(pixels: [u8], width: u64) -> (u64, u64) {
+    let (y, height): (u64, u64) = (0, pixels.len / 4 / width)
+    while height > 1 && is_clear(pixels, y * width, width) {
         y += 1
         height -= 1
     }
-    while height > 1 && is_clear(pixels, (y + height - 1) * columns + x, width) { height -= 1 }
-    (x, y, width, height)
+    while height > 1 && is_clear(pixels, (y + height - 1) * width, width) { height -= 1 }
+    (y, height)
 }
 
 fn is_clear(pixels: [u8], from: u64, count: u64) -> bool {
@@ -75,6 +71,6 @@ test "figure: rows without ink are left out" {
     let pixels: Vec<u8> = Vec.filled<u8>(4 * 6 * 4, 0)
     pixels[(2 * 4 + 1) * 4 + 3] = 9
     pixels[(3 * 4 + 2) * 4 + 3] = 9
-    assert without_margin(pixels, 4, (0, 0, 4, 6)) == (0, 2, 4, 2)
-    assert without_margin(pixels, 4, (3, 0, 1, 6)) == (3, 5, 1, 1)
+    assert without_margin(pixels, 4) == (2, 2)
+    assert without_margin(pixels[0..32], 4) == (1, 1)
 }
