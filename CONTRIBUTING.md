@@ -124,13 +124,13 @@ These print and open no window: `--annotations FILE PAGE` the highlights and not
 
     tools/check.sh --all
     tools/package.sh && tools/disk_image.sh
-    gh release create v0.1.0 build/Hyssop-0.1.0.dmg build/Hyssop-0.1.0.dmg.sha256 --draft --target main --title "Hyssop 0.1.0, public beta" --notes-file packaging/release-notes.md
+    gh release create v0.1.1 build/Hyssop-0.1.1.dmg build/Hyssop-0.1.1.dmg.sha256 --draft --target main --title "Hyssop 0.1.1, public beta" --notes-file packaging/release-notes.md
 
 The image is downloaded from the draft with a browser and started once, as a stranger would. If all is well, it goes out, and the cask that belongs to this image into `Casks` of [homebrew-tap](https://github.com/nathanhoulamy/homebrew-tap), which is beside this folder:
 
-    gh release edit v0.1.0 --draft=false
+    gh release edit v0.1.1 --draft=false
     cp build/hyssop.rb ../homebrew-tap/Casks/hyssop.rb
-    git -C ../homebrew-tap add Casks && git -C ../homebrew-tap commit -m "hyssop 0.1.0" && git -C ../homebrew-tap push
+    git -C ../homebrew-tap add Casks && git -C ../homebrew-tap commit -m "hyssop 0.1.1" && git -C ../homebrew-tap push
     brew tap nathanhoulamy/tap && brew update && brew trust --cask nathanhoulamy/tap/hyssop && brew audit --cask --online nathanhoulamy/tap/hyssop
 
 `disk_image.sh` makes another image each time, with another checksum, so the image, its `.sha256` and the cask are always of the same run. The template of the cask is `packaging/hyssop.rb`.
