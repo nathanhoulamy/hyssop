@@ -486,8 +486,11 @@ fn Text.nearest(t: Text, l: Line, x: f32) -> u64 {
 }
 
 /// The first letter of the first line that is not above a height.
-fn Text.first_below(t: Text, y: f32) -> Option<u64> {
-    for l in t.lines { if l.box[1] >= y - 0.5 { return .Some(l.a) } }
+fn Text.first_below(t: Text, y: f32) -> Option<u64> { t.first_between(y, 3e38) }
+
+/// The same, of those that begin above another one.
+fn Text.first_between(t: Text, y: f32, end: f32) -> Option<u64> {
+    for l in t.lines { if l.box[1] >= y - 0.5 && l.box[1] < end { return .Some(l.a) } }
     .None
 }
 
