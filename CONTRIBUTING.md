@@ -99,6 +99,7 @@ These use the real window with real events, never show it, and leave a picture o
 - `HYSSOP_CHECK_FILES`: what the file picker chooses and what `f` drops, and the first of them is where a copy is saved
 - `HYSSOP_CHECK_PRINT`: what is chosen in the panel for printing, which is always Save as PDF, such as `2-3:/a/b.pdf`. Without it the panel is cancelled
 - `HYSSOP_CHECK_LIST`: the documents of this Mac
+- `HYSSOP_CHECK_ACCESS=1`: `gf` first says that macOS will ask for folders, as in the application. macOS is not asked
 - `HYSSOP_CHECK_FILM`: a file for each frame that is drawn, one after the other: the seconds as a double, width and height as `u32`, and the pixels as BGRA. They take much room, so the window is best small
 
 `--bench FILE PICTURE` measures scrolling, and is the only one that shows the window.

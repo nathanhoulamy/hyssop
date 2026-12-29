@@ -84,6 +84,8 @@ struct App {
     asking: Option<u64> = .None
     about_seal: bool = false
     to_ask: bool = false
+    /// The tab for whose list the reader is being told that macOS will ask for folders.
+    explaining: Option<u64> = .None
     /// Those that were closed, to be let go, and the documents that can be opened again.
     gone: Vec<Tab> = []
     closed: Vec<Closed> = []
@@ -512,11 +514,37 @@ fn App.copy_seen(mut a: App, move path: str) {
 
 /// Asks whether to save before a document is closed, or whether to do so in a signed one, and does what the reader has answered.
 fn App.ask_to_save(mut a: App) needs { Defaults } {
-    a.take_answer(Defaults.take_answer())
-    if a.to_ask {
+    let answer = Defaults.take_answer()
+    a.go_on_with_list(answer)
+    a.take_answer(answer)
+    // one question after the other
+    if a.to_ask && a.explaining is .None {
         a.to_ask = false
         if a.about_seal { Defaults.ask_about_seal(a.tabs[a.at].session.notebook.seal == .Some(.Certified)) } else { Defaults.ask_to_save(std.bytes.of_str(a.tabs[a.at].file_name())) }
     }
+}
+
+/// Says why macOS is about to ask for folders, and holds the list of all documents until the reader has answered.
+fn App.explain_access(mut a: App) needs { Defaults } {
+    if !a.tabs[a.at].session.chooser.to_find || a.tabs[a.at].session.chooser.recent || a.tabs[a.at].session.chooser.asks_macos is .Some(_) { return }
+    if Defaults.has_explained_access() {
+        a.tabs[a.at].session.chooser.asks_macos = .Some(true)
+        return
+    }
+    a.tabs[a.at].session.chooser.to_find = false
+    if a.explaining is .None { Defaults.explain_access() }
+    a.explaining = .Some(a.tabs[a.at].id)
+}
+
+/// Without the folders the list has what can be seen anyway.
+fn App.go_on_with_list(mut a: App, answer: u32) {
+    if answer != ANSWER_CONTINUE && answer != ANSWER_NOT_NOW { return }
+    let id = a.explaining ?? return
+    a.explaining = .None
+    let i = tab_with(a.tabs, id) ?? return
+    if !(a.tabs[i].session.chooser.listing is .Some(.Documents)) || a.tabs[i].session.chooser.recent { return }
+    a.tabs[i].session.chooser.asks_macos = .Some(answer == ANSWER_CONTINUE)
+    a.tabs[i].session.chooser.to_find = true
 }
 
 /// Lets go of the tabs that were closed.
@@ -692,6 +720,7 @@ fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.C
             a.tabs[i].send_changes(work)
             a.tabs[i].send_copy(work, home)
         }
+        a.explain_access()
         a.tabs[a.at].send_errands(work, lookups)
         let until = std.perf.now_ns() + FIRST_PAGE_NS
         while a.on_screen.tab == NO_TAB && a.tabs[a.at].awaits_what_is_seen() {
@@ -750,7 +779,7 @@ fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.C
         // ponytail: the answers of the engine are looked for, not announced; an event from its thread would save those turns
         let saving = false
         for tab in a.tabs { saving = saving || tab.session.notebook.saving || tab.copies() || tab.asked is .Some(_) }
-        let wait: u64 = if scrolls { 20 } else if uploading || searching || choosing || a.to_pick || a.to_place { 0 } else if held || a.tabs[a.at].asked_beside.len() > 0 { 1 } else if a.tabs[a.at].session.chooser.filling || saving || bench.on && !bench.pace.still { 4 } else if moving || sh.has_pending_submit() { 20 } else if drew { 4 } else { a.rests_for() }
+        let wait: u64 = if scrolls { 20 } else if uploading || searching || choosing || a.to_pick || a.to_place { 0 } else if held || a.tabs[a.at].asked_beside.len() > 0 { 1 } else if a.explaining is .None && a.tabs[a.at].session.chooser.filling || saving || bench.on && !bench.pace.still { 4 } else if moving || sh.has_pending_submit() { 20 } else if drew { 4 } else { a.rests_for() }
         a.show_menus()
         let more = true
         while more {

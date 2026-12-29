@@ -107,3 +107,24 @@ test "start: it lists what was read here, and all of this Mac when that is asked
     a.prefer(Preferences { recent_since: "13" })
     assert !a.tabs[0].session.chooser.to_find
 }
+
+test "start: the list of all documents waits for the answer to the word on access" {
+    for (answer, asks) in [(ANSWER_CONTINUE, true), (ANSWER_NOT_NOW, false)] {
+        let a = App { tabs: [Tab.blank()] }
+        a.obey(.Documents)
+        a.tabs[0].session.chooser.to_find = false
+        a.explaining = .Some(a.tabs[0].id)
+        for other in [0u32, ANSWER_SAVE, ANSWER_CANCEL] {
+            a.go_on_with_list(other)
+            assert a.explaining is .Some(_) && !a.tabs[0].session.chooser.to_find
+        }
+        a.go_on_with_list(answer)
+        assert a.explaining is .None && a.tabs[0].session.chooser.to_find && a.tabs[0].session.chooser.asks_macos == .Some(asks)
+        // a list that has gone meanwhile stays away
+        a.tabs[0].session.choose_recent()
+        a.tabs[0].session.chooser.to_find = false
+        a.explaining = .Some(a.tabs[0].id)
+        a.go_on_with_list(answer)
+        assert !a.tabs[0].session.chooser.to_find
+    }
+}

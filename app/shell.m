@@ -445,6 +445,11 @@ void shell_stay_unseen(void) {
         [w setFrame:size.width > 0 ? (NSRect){NSScreen.mainScreen.frame.origin, size} : NSScreen.mainScreen.frame display:NO];
         [w orderFrontRegardless];
     });
+    // a question without a window to come over would be seen
+    replace_method(NSAlert.class, @selector(runModal), ^NSModalResponse(NSAlert *alert) {
+        fprintf(stderr, "a check would show a dialog, \"%s\": it stops\n", alert.messageText.UTF8String);
+        exit(3);
+    });
     // the file picker would be seen: it gives the files of `HYSSOP_CHECK_FILES`, such as one.pdf:two.pdf, at once, and so does `f` of `shell_point`
     replace_method(NSOpenPanel.class, @selector(runModal), ^NSModalResponse(NSOpenPanel *panel) { return NSModalResponseOK; });
     replace_method(NSOpenPanel.class, @selector(URLs), ^NSArray<NSURL *> *(NSOpenPanel *panel) { return files_to_check(); });

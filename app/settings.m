@@ -641,6 +641,22 @@ void shell_offer_themes(const uint8_t *lines, size_t n) {
 // document. The answers are `ANSWER_SAVE` and the others in `preferences.blood`.
 static NSAlert *g_question;
 static uint32_t g_answer;
+
+// The build for which the reader has gone on from the word on access. macOS takes each build for another application, as it is signed
+// without an identity, and asks again.
+static NSString *const EXPLAINED = @"accessExplained";
+static NSString *this_build(void) {
+    NSDate *made;
+    [NSBundle.mainBundle.executableURL getResourceValue:&made forKey:NSURLContentModificationDateKey error:NULL];
+    return [NSString stringWithFormat:@"%.0f", made.timeIntervalSince1970];
+}
+// Outside of its bundle the program asks for no folders, see `ask_for_folders`, and only a check has it explain that.
+bool shell_has_explained_access(void) {
+    @autoreleasepool {
+        if (!NSBundle.mainBundle.bundleIdentifier && !NSProcessInfo.processInfo.environment[@"HYSSOP_CHECK_ACCESS"]) return true;
+        return [stored(EXPLAINED) isEqualToString:this_build()];
+    }
+}
 uint32_t shell_take_answer(void) {
     uint32_t answer = g_answer;
     g_answer = 0;
@@ -662,6 +678,7 @@ static void put_question(uint32_t first, uint32_t second, uint32_t third) {
     void (^answered)(NSModalResponse) = ^(NSModalResponse button) {
         g_answer = button == NSAlertFirstButtonReturn ? first : button == NSAlertSecondButtonReturn ? second : button == NSAlertThirdButtonReturn ? third : 3;
         if ((g_answer == 1 || g_answer == 2) && g_question.suppressionButton.state) [g_store setObject:g_answer == 1 ? @"save" : @"discard" forKey:@"closing"];
+        if (g_answer == 6) [g_store setObject:this_build() forKey:EXPLAINED];
         g_question = nil;
         wake_window();
     };
@@ -686,6 +703,18 @@ void shell_ask_to_save(const uint8_t *document, size_t n) {
     }
 }
 
+// Before macOS asks for one folder after the other.
+void shell_explain_access(void) {
+    @autoreleasepool {
+        if (g_question) return;
+        g_question = [NSAlert new];
+        g_question.messageText = @"Allow Hyssop to find your PDFs?";
+        g_question.informativeText = @"To list the PDFs on your Mac, Hyssop needs access to the folders where you keep them. macOS will ask you about Documents, Downloads, Desktop and iCloud Drive, one at a time.\n\nYou can change this later in System Settings.";
+        [g_question addButtonWithTitle:@"Continue"];
+        [g_question addButtonWithTitle:@"Not Now"].keyEquivalent = @"\033";
+        put_question(6, 7, 7);
+    }
+}
 void shell_ask_about_seal(bool certified) {
     @autoreleasepool {
         if (is_asked_again()) return;

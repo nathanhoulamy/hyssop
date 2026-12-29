@@ -17,6 +17,8 @@ shareable extern service Defaults {
     fn show_folder(path: [u8]) = "shell_show_folder";
     fn ask_to_save(document: [u8]) = "shell_ask_to_save";
     fn ask_about_seal(certified: bool) = "shell_ask_about_seal";
+    fn has_explained_access() -> bool = "shell_has_explained_access";
+    fn explain_access() = "shell_explain_access";
     fn take_answer() -> u32 = "shell_take_answer";
     fn edit(path: [u8]) = "shell_edit_text";
 }
@@ -143,6 +145,9 @@ const ANSWER_DISCARD: u32 = 2
 const ANSWER_CANCEL: u32 = 3
 const ANSWER_COPY: u32 = 4
 const ANSWER_SAVE_ANYWAY: u32 = 5
+/// To the word on access to folders.
+const ANSWER_CONTINUE: u32 = 6
+const ANSWER_NOT_NOW: u32 = 7
 
 /// Where a document opens that is chosen while another one is seen.
 @derive(Copy, Eq)

@@ -171,6 +171,11 @@ try:
     said = type_keys(chr(0xE100 + 203) + "\r" + LIST)
     check("and nothing once that is cleared", re.search(r"\|(Hyssop)\|", said.rsplit("menu Window", 1)[1]), said)
     check("Clear Menu clears it", re.search(r"File/Open Recent: 0\|Clear Menu\|\|\|grey", said) and "File/Open Recent: 0|one" not in said, said)
+    # Return is for Continue and Escape for Not Now, and only then does Return open the first of the list
+    access = {"HYSSOP_CHECK_ACCESS": "1", "HYSSOP_CHECK_LIST": "/a/first.pdf"}
+    opened = [len(re.findall("says: File not found: /a/first.pdf", type_keys(keys, one, **access))) for keys in ("gf\x1b\r", "gf\r", "gf\r")]
+    check("gf tells of access until the reader goes on from that", opened == [1, 0, 1], opened)
+
     said = type_keys("k", one)
     check("and keeps where the reader stopped", int(re.search(r"page (\d+)", said)[1]) > 1, said)
 finally:

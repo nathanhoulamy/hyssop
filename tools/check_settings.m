@@ -224,6 +224,19 @@ static void check_question(void) {
         right = right && shell_take_answer() == meant[i];
     }
     expect(right && stored(@"closing").length == 0, "before a save into a signed document: a copy, anyway or not at all, and none is kept");
+    uint32_t said[2];
+    BOOL kept[2];
+    for (NSUInteger i = 0; i < 2; i++) {
+        // Not Now first
+        shell_explain_access();
+        [g_question.buttons[1 - i] performClick:nil];
+        wait_for(^{ return (BOOL)(g_question == nil); });
+        said[i] = shell_take_answer();
+        kept[i] = shell_has_explained_access();
+    }
+    expect(said[0] == 7 && !kept[0] && said[1] == 6 && kept[1], "the word on access comes again after Not Now, and not after Continue");
+    [g_store setObject:@"1" forKey:EXPLAINED];
+    expect(!shell_has_explained_access(), "but it does for another build");
     expect(answered(0, YES, YES) == 1 && [stored(@"closing") isEqualToString:@"save"] && shell_take_answer() == 0, "asked twice it saves, and an answer is given once");
 }
 

@@ -84,6 +84,8 @@ struct Chooser {
     filling: bool = false
     /// The documents are those that were read here, and not all of this Mac.
     recent: bool = false
+    /// Whether macOS may ask the reader for the folders of the others. None until the reader has been told of it.
+    asks_macos: Option<bool> = .None
     /// The window has to have the documents looked for.
     to_find: bool = false
     /// The pages that the list of notes goes through, once they are known, and the next one.

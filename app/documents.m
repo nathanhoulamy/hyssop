@@ -169,7 +169,8 @@ uint64_t shell_recent_documents(uint8_t *out, size_t cap) {
 
 // Spotlight leaves out what is in folders that macOS keeps from this application, and does not say so. To look into one has macOS ask
 // the reader, once for each, and waits for the answer. We ask for the places where people keep documents, and never for the whole
-// disk. Outside of its bundle the program would ask in the name of the terminal.
+// disk. The window has told the reader before, with `shell_explain_access`. Outside of its bundle the program would ask in the name of
+// the terminal.
 static void ask_for_folders(void) {
     if (!NSBundle.mainBundle.bundleIdentifier) return;
     for (NSString *name in @[@"Documents", @"Downloads", @"Desktop", @"Library/Mobile Documents/com~apple~CloudDocs"]) {
@@ -182,11 +183,11 @@ static void ask_for_folders(void) {
 
 // The paths of all PDFs that Spotlight knows and tells this application, each with a 0 after it: the last used first, and then the newest. Gives their
 // length in `out`; what does not fit is left out. It takes a moment, and may be called from any thread.
-uint64_t shell_find_documents(uint8_t *out, size_t cap) {
+uint64_t shell_find_documents(bool asks, uint8_t *out, size_t cap) {
     @autoreleasepool {
         NSMutableArray<NSString *> *check = list_of_check();
         if (check) return take(check, out, cap);
-        ask_for_folders();
+        if (asks) ask_for_folders();
         NSArray *order = @[(id)kMDItemLastUsedDate, (id)kMDItemContentModificationDate];
         MDQueryRef query = MDQueryCreate(NULL, CFSTR("kMDItemContentType == 'com.adobe.pdf'"), NULL, (__bridge CFArrayRef)order);
         if (!query) return 0;

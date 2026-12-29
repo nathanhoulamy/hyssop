@@ -122,7 +122,7 @@ fn Bench.begin(mut b: Bench, now: u64) needs { Probe } {
 }
 
 fn Bench.type_next(mut b: Bench, mut a: App, now: u64) -> bool needs { Probe, std.sys.Stdio } {
-    let busy = a.tabs[a.at].session.view.moves() || a.strip.moves() || a.tabs[a.at].session.pending is .Some(_) || a.tabs[a.at].session.finder.goal is .Some(_) || a.tabs[a.at].session.notebook.saving || a.tabs[a.at].copies() || a.tabs[a.at].asked is .Some(_) || a.tabs[a.at].asked_beside.len() > 0 || a.tabs[a.at].session.chooser.is_looking()
+    let busy = a.tabs[a.at].session.view.moves() || a.strip.moves() || a.tabs[a.at].session.pending is .Some(_) || a.tabs[a.at].session.finder.goal is .Some(_) || a.tabs[a.at].session.notebook.saving || a.tabs[a.at].copies() || a.tabs[a.at].asked is .Some(_) || a.tabs[a.at].asked_beside.len() > 0 || a.explaining is .None && a.tabs[a.at].session.chooser.is_looking()
     if !busy && b.done == 0 {
         // the frame that shows it comes after this turn
         b.done = now

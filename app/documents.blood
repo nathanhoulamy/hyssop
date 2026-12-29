@@ -10,7 +10,7 @@ shareable extern service Documents {
     fn pick() = "shell_pick_documents";
     fn pick_place(document: [u8], mut out: [u8]) -> u64 = "shell_pick_place";
     fn accept() = "shell_accept_documents";
-    fn find(mut out: [u8]) -> u64 = "shell_find_documents";
+    fn find(asks: bool, mut out: [u8]) -> u64 = "shell_find_documents";
     fn recent(mut out: [u8]) -> u64 = "shell_recent_documents";
     fn open(path: [u8]) = "shell_open_document";
 }
@@ -81,10 +81,10 @@ fn Row.of_document(path: str) -> Row {
     Row { text: path[end..path.len].clone(), aside: path[0..end.saturating_sub(1)].clone(), lead: .Document }
 }
 
-/// The documents that people keep, the last used first.
-fn found_documents(home: str) -> Vec<str> needs { Documents } {
+/// The documents that people keep, the last used first. `asks` has macOS ask for the folders that it keeps from us, and waits for that.
+fn found_documents(home: str, asks: bool) -> Vec<str> needs { Documents } {
     let bytes: Vec<u8> = Vec.filled<u8>(MOST_PATHS, 0)
-    let length = Documents.find(mut bytes)
+    let length = Documents.find(asks, mut bytes)
     [shortened(path, home) for path in paths_in(bytes.view_of()[0..length]) if is_kept_by_people(path, home)]
 }
 

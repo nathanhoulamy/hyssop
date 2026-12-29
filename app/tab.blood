@@ -178,7 +178,7 @@ fn Tab.copies(tab: Tab) -> bool { tab.copying || tab.to_copy is .Some(_) }
 fn Tab.send_errands(mut tab: Tab, work: std.sync.Channel<Work>, lookups: std.sync.Channel<Lookup>) {
     if tab.session.chooser.to_find {
         tab.session.chooser.to_find = false
-        let _ = lookups.try_send(Lookup { tab: tab.id, recent: tab.session.chooser.recent })
+        let _ = lookups.try_send(Lookup { tab: tab.id, recent: tab.session.chooser.recent, asks: tab.session.chooser.asks_macos ?? false })
     }
     if tab.is_empty() { return }
     if !tab.begun {
