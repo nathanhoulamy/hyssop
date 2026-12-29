@@ -155,29 +155,65 @@ void shell_open_document(const uint8_t *path, size_t n) {
     }
 }
 
-// The paths of all PDFs that Spotlight knows, each with a 0 after it: the last used first, and then the newest. Gives their
-// length in `out`; what does not fit is left out. It takes a moment, and may be called from any thread.
+NSInteger recent_since(void);
+NSDictionary<NSString *, NSNumber *> *closed_documents(void);
+
+@interface Found : NSObject
+@property NSString *path;
+// In seconds since 1970, or 0.
+@property NSTimeInterval used, changed;
+@end
+@implementation Found
+@end
+
+// The last used first, and then the newest. Spotlight only knows of those that the Finder has opened, so we add when each was closed
+// here. What was used before the reader has cleared the recent ones counts as never used.
+static NSMutableArray<NSString *> *in_order(NSArray<Found *> *all) {
+    NSDictionary<NSString *, NSNumber *> *closed = closed_documents();
+    NSInteger since = recent_since();
+    for (Found *one in all) {
+        one.used = MAX(one.used, closed[one.path].doubleValue);
+        if (one.used <= since) one.used = 0;
+    }
+    NSArray *sorted = [all sortedArrayWithOptions:NSSortStable usingComparator:^(Found *a, Found *b) {
+        NSTimeInterval by = a.used != b.used ? b.used - a.used : b.changed - a.changed;
+        return by > 0 ? NSOrderedDescending : by < 0 ? NSOrderedAscending : NSOrderedSame;
+    }];
+    return [[sorted valueForKey:@"path"] mutableCopy];
+}
+
+// The paths of all PDFs that Spotlight knows, each with a 0 after it, in that order. Gives their length in `out`; what does not
+// fit is left out. It takes a moment, and may be called from any thread.
 uint64_t shell_find_documents(uint8_t *out, size_t cap) {
     @autoreleasepool {
-        // for pictures and checks: another list than that of whoever works on this Mac, with `:` between the paths
+        NSMutableArray<Found *> *all = [NSMutableArray array];
+        // for pictures and checks: another list than that of whoever works on this Mac, with `:` between the paths, each of which may
+        // have `|` and when it was used after it
         NSString *check = NSProcessInfo.processInfo.environment[@"HYSSOP_CHECK_LIST"];
-        if (check) return take([[check componentsSeparatedByString:@":"] mutableCopy], out, cap);
-        NSArray *order = @[(id)kMDItemLastUsedDate, (id)kMDItemContentModificationDate];
-        MDQueryRef query = MDQueryCreate(NULL, CFSTR("kMDItemContentType == 'com.adobe.pdf'"), NULL, (__bridge CFArrayRef)order);
+        if (check) {
+            for (NSString *said in [check componentsSeparatedByString:@":"]) {
+                NSArray<NSString *> *parts = [said componentsSeparatedByString:@"|"];
+                Found *one = [Found new];
+                one.path = parts[0];
+                if (parts.count > 1) one.used = parts[1].doubleValue;
+                [all addObject:one];
+            }
+            return take(in_order(all), out, cap);
+        }
+        // the dates come with the query, as to ask for them one by one takes long; paths never do
+        NSArray *wanted = @[(id)kMDItemLastUsedDate, (id)kMDItemContentModificationDate];
+        MDQueryRef query = MDQueryCreate(NULL, CFSTR("kMDItemContentType == 'com.adobe.pdf'"), (__bridge CFArrayRef)wanted, NULL);
         if (!query) return 0;
-        for (id name in order) MDQuerySetSortOptionFlagsForAttribute(query, (__bridge CFStringRef)name, kMDQueryReverseSortOrderFlag);
-        size_t used = 0;
         CFIndex count = MDQueryExecute(query, kMDQuerySynchronous) ? MDQueryGetResultCount(query) : 0;
         for (CFIndex i = 0; i < count; i++) {
-            NSString *path = CFBridgingRelease(MDItemCopyAttribute((MDItemRef)MDQueryGetResultAtIndex(query, i), kMDItemPath));
-            const char *bytes = path.UTF8String;
-            if (!bytes) continue;
-            size_t n = strlen(bytes) + 1;
-            if (n > cap - used) break;
-            memcpy(out + used, bytes, n);
-            used += n;
+            Found *one = [Found new];
+            one.path = CFBridgingRelease(MDItemCopyAttribute((MDItemRef)MDQueryGetResultAtIndex(query, i), kMDItemPath));
+            if (!one.path.UTF8String) continue;
+            one.used = ((__bridge NSDate *)MDQueryGetAttributeValueOfResultAtIndex(query, kMDItemLastUsedDate, i)).timeIntervalSince1970;
+            one.changed = ((__bridge NSDate *)MDQueryGetAttributeValueOfResultAtIndex(query, kMDItemContentModificationDate, i)).timeIntervalSince1970;
+            [all addObject:one];
         }
         CFRelease(query);
-        return used;
+        return take(in_order(all), out, cap);
     }
 }

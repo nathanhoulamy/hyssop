@@ -58,8 +58,8 @@ static bool is_pressed(NSMenuItem *item) {
     // while there is a question, it comes first; to close once more answers it
     if (closes_tab(item)) return YES;
     if (has_question()) return NO;
-    if (item.action == @selector(openRecent:)) return YES;
-    if (item.action == @selector(forgetRecent:)) return item.menu.numberOfItems > 1;
+    // also without a document here, as the start page may have some that others have opened
+    if (item.action == @selector(openRecent:) || item.action == @selector(forgetRecent:)) return YES;
     if (!(state & ANYWHERE) && settings_have_keys()) return NO;
     // the system swallows the key of a grey item. It may follow another key that the window has not seen yet, so that one decides, and
     // says why if there is nothing to do.

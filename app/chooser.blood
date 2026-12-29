@@ -121,6 +121,15 @@ fn Chooser.fill(mut c: Chooser, move rows: Vec<Row>, move picker: Picker) {
     c.filling = false
 }
 
+/// The list of documents has another order now. The old one stays until that is there.
+fn Chooser.find_again(mut c: Chooser) {
+    if !(c.listing is .Some(.Documents)) { return }
+    c.to_find = true
+    c.filling = true
+    c.at = 0
+    c.top = 0.0
+}
+
 fn Chooser.look_for(mut c: Chooser, query: str) {
     c.picker.look_for(query)
     c.at = if c.picker.words.len() == 0 { c.start } else { 0 }
@@ -543,6 +552,12 @@ test "chooser: documents that come late are looked through for what has been typ
     assert s.panel(9) == "[0 ~/x/ab.pdf ]|0 ~/ab/y.pdf "
     // signs of the name, and of the folder
     assert s.chooser.shown[0].text == [(0, 2)] && s.chooser.shown[1].aside == [(2, 4)]
+    s.chooser.to_find = false
+    s.chooser.find_again()
+    assert s.chooser.to_find && s.chooser.filling && s.chooser.rows.len() == 3
     s.accept_choice()
     assert s.to_open == .Some("~/x/ab.pdf")
+    let other = Chooser { listing: .Some(.Chapters) }
+    other.find_again()
+    assert !other.to_find && !other.filling
 }

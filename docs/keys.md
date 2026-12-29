@@ -116,6 +116,8 @@ Type a few letters to filter the list, as in fzf. Move with the arrow keys, `Ctr
 
 **Open documents in** in Settings decides where a PDF opens. `Cmd-Enter` does the opposite: it uses the current tab if you chose a new one, and a new tab otherwise.
 
+The PDFs you used last come first, whether you opened them from Finder or read them in Hyssop. `:clearrecent` resets that order.
+
 The list has all PDFs that Spotlight knows, including iCloud Drive. It leaves out hidden folders, caches, the rest of `~/Library`, and files inside apps.
 
 ## Documents and tabs
@@ -133,6 +135,7 @@ The list has all PDFs that Spotlight knows, including iCloud Drive. It leaves ou
 | `Shift-Cmd-t` | reopen the tab you closed last, at the same page |
 | `Cmd-q` `:qa` | quit |
 | `:q!` `:qa!` | close the tab or quit without saving |
+| `:clearrecent` | clear recent documents |
 | `Cmd-,` | settings |
 | `g?` `Cmd-/` `:help` `:keys` | show or hide all keys |
 
@@ -144,7 +147,9 @@ The list has all PDFs that Spotlight knows, including iCloud Drive. It leaves ou
 
 **New tab**: it lists the PDFs on your Mac, like `gf`.
 
-**File > Open Recent**: it lists the last ten documents you closed, if the files are still there. It only adds documents while **Resume where you left off** is on. **Clear Menu** empties the list, but documents still open where you left off.
+**File > Open Recent**: it lists the last ten documents you closed, if the files are still there. It only adds documents while **Resume where you left off** is on.
+
+**Clearing recent documents**: **Clear Menu** in that menu and `:clearrecent` do the same. They empty **Open Recent**, and in a new tab the PDFs you used before no longer come first. You can still find them there, and they still open where you left off.
 
 **Passwords**: if a PDF needs one, Hyssop asks when you go to its tab. Press `Esc` to leave it locked, and `Enter` to be asked again. Hyssop forgets the password when you close the tab.
 

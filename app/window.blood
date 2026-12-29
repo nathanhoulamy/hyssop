@@ -103,6 +103,8 @@ struct App {
     /// The file picker is wanted, or the panel for the place of a copy.
     to_pick: bool = false
     to_place: bool = false
+    /// The recent documents are to be cleared.
+    to_clear: bool = false
     wheel: Wheel = Wheel {}
     /// Where the pointer was last, in the window.
     pointer: Option<(f32, f32)> = .None
@@ -209,7 +211,16 @@ fn App.title(a: App) -> str { if a.tabs[a.at].is_empty() { "Hyssop" } else { a.t
 /// Takes what is chosen in the settings now, which may be in another window.
 fn App.prefer(mut a: App, move now: Preferences) {
     a.changed = a.changed || now != a.preferences
+    if now.recent_since != a.preferences.recent_since { for i in 0..a.tabs.len() { a.tabs[i].session.chooser.find_again() } }
     a.preferences = move now
+}
+
+/// Each document stays where the reader stopped in it.
+fn App.clear_recent(mut a: App) needs { Defaults, std.sys.Clock } {
+    if !a.to_clear { return }
+    a.to_clear = false
+    Defaults.write(std.bytes.of_str(RECENT_SINCE), std.bytes.of_str("${std.sys.Clock.wall().ns.to_u64() / 1_000_000_000}"))
+    a.say("Recent documents cleared")
 }
 
 /// The pages follow the system or the theme that was chosen, unless they are to keep their own colours.
@@ -464,6 +475,7 @@ fn App.obey(mut a: App, move order: Order) {
         }
         .Keys => a.switch_keys()
         .Present => a.present()
+        .ClearRecent => a.to_clear = true
         .Unknown { line } => a.say("Unknown command: $line")
     }
 }
@@ -638,6 +650,7 @@ fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.C
         if word_of_print() is .Some(word) { a.say(word) }
         a.obey_menus(std.u64.MAX)
         a.open_documents(home)
+        a.clear_recent()
         for i in 0..a.tabs.len() { a.tabs[i].take_writing(a.theme.text, a.dark) }
         a.take_password(work)
         a.see_off()

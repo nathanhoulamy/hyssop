@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 shows = "--list" in sys.argv
@@ -167,9 +168,26 @@ try:
     recent = [line.split("|")[1] for where, line in Menu(said).lines if where == "File/Open Recent" and line != "-"]
     check("a file that is gone is not there, and one that is opens", "two.pdf" not in recent and re.search(r"\|(one.pdf)\|", said.rsplit("menu Window", 1)[1]), said)
     said = type_keys(chr(0xE100 + 203) + LIST)
-    check("Clear Menu clears it", re.search(r"File/Open Recent: 0\|Clear Menu\|\|\|grey", said) and "File/Open Recent: 0|one" not in said, said)
+    check("Clear Menu clears it", "File/Open Recent: 0|Clear Menu" in said and "File/Open Recent: 0|one" not in said, said)
     said = type_keys("k", one)
     check("and keeps where the reader stopped", int(re.search(r"page (\d+)", said)[1]) > 1, said)
+
+    def first(keys):
+        """What Enter opens on the start page after these keys: the first document there. None of them is there, so the window says which."""
+        said = type_keys(keys + "\r", HYSSOP_CHECK_LIST=f"/a/unused.pdf:/a/used.pdf|{int(time.time()) - 60}")
+        return "".join(re.findall(r"File not found: /a/(\w+)", said)[-1:]) or said
+
+    forget(True)
+    said = first("")
+    check("a new tab has the last used first", said == "used", said)
+    said = first(":clearrecent\r/")
+    check(":clearrecent puts it back among the others at once", said == "unused", said)
+    forget(True)
+    said = first(chr(0xE100 + 200))
+    check("and so does Clear Menu", said == "unused", said)
+    subprocess.run(["defaults", "write", domain, "stopped /a/used.pdf", f"0 0.0 {int(time.time()) + 1}"], check=True)
+    said = first("")
+    check("what was read here since then comes first again", said == "used", said)
 finally:
     subprocess.run(["defaults", "delete", domain], capture_output=True)
     (Path.home() / f"Library/Preferences/{domain}.plist").unlink(missing_ok=True)

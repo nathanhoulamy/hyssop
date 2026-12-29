@@ -23,6 +23,7 @@ shareable extern service Defaults {
 
 /// Where macOS keeps them, also when the program runs outside of its application.
 const DEFAULTS_DOMAIN: str = "org.hyssop.Hyssop"
+const RECENT_SINCE: str = "recentForgotten"
 /// Bytes of a value. Only the name of a theme can be nearly as long.
 const MOST_VALUE: u64 = 100
 
@@ -200,6 +201,8 @@ struct Preferences {
     highlights_line: bool = false
     /// `h` and `l` go on in the column beside theirs.
     crosses_columns: bool = false
+    /// When the recent documents were cleared, which `settings.m` reads as seconds. It is no setting, but comes from other windows as they do.
+    recent_since: str = ""
 }
 
 /// `stored` gives what is stored under a name, or an empty text. What is not known counts as the default.
@@ -219,6 +222,7 @@ fn Preferences.from(stored: str -> str) -> Preferences {
         seamless: stored("seamlessBackground") == "1"
         highlights_line: stored("highlightLine") == "1"
         crosses_columns: stored("crossColumns") == "1"
+        recent_since: stored(RECENT_SINCE)
     }
 }
 
