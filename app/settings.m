@@ -495,19 +495,25 @@ static NSArray<NSString *> *g_themes;
     ]), group(files)]);
 }
 
+- (NSTabViewItem *)reading {
+    return pane(@"Reading", @"book", @[group(@[
+        row(@"Highlight current line", @"Show a band behind the line at the cursor", [self switchOf:@"highlightLine" otherwise:NO]),
+        row(@"Link style", @"For links with a box around them in the PDF", [self choiceOf:@"links" among:@[@"Original", @"Underlined", @"Hidden"] stored:@[@"boxes", @"underline", @"hidden"]]),
+        row(@"Page spacing", @"0 to 100 points", [self numberOf:@"pageGap" from:0 to:100 otherwise:12]),
+    ])]);
+}
+
 - (NSTabViewItem *)appearance {
-    NSMutableArray<NSView *> *groups = [NSMutableArray arrayWithObject:group(@[
+    NSMutableArray<NSView *> *groups = [NSMutableArray arrayWithArray:@[group(@[
         row(@"Appearance", nil, [self choiceOf:@"theme" among:@[@"System", @"Light", @"Dark"] stored:@[@"system", @"light", @"dark"]]),
         row(@"Light theme", nil, [self themesFor:@"lightTheme"]),
         row(@"Dark theme", nil, [self themesFor:@"darkTheme"]),
         row(@"Custom themes", @"Changes apply when you save a theme file", [NSButton buttonWithTitle:@"Open Folder" target:self action:@selector(openThemes:)]),
+    ]), group(@[
         row(@"Show title bar", @"With close, minimize and zoom buttons", [self switchOf:@"titleBar" otherwise:NO]),
         row(@"Tab bar position", @"Shown when two or more tabs are open", [self choiceOf:@"tabs" among:@[@"Top", @"Bottom", @"Left", @"Right"] stored:@[@"top", @"bottom", @"left", @"right"]]),
-        row(@"Page spacing", @"0 to 100 points", [self numberOf:@"pageGap" from:0 to:100 otherwise:12]),
         row(@"Seamless background", @"Match the background to the page color", [self switchOf:@"seamlessBackground" otherwise:NO]),
-        row(@"Highlight current line", @"Show a faint band behind the line at the cursor", [self switchOf:@"highlightLine" otherwise:NO]),
-        row(@"Link style", @"For links with a box around them in the PDF", [self choiceOf:@"links" among:@[@"Original", @"Underlined", @"Hidden"] stored:@[@"boxes", @"underline", @"hidden"]]),
-    ])];
+    ])]];
     if (NSBundle.mainBundle.bundleIdentifier) {
         NSStackView *icons = column(@[[NSTextField labelWithString:@"App icon"], [self iconGrid]], 6);
         icons.edgeInsets = NSEdgeInsetsMake(ROW_INSET, ROW_INSET, ROW_INSET, ROW_INSET);
@@ -523,7 +529,7 @@ static NSArray<NSString *> *g_themes;
     self.icons = [NSMutableArray array];
     NSTabViewController *tabs = [Panes new];
     tabs.tabStyle = NSTabViewControllerTabStyleToolbar;
-    tabs.tabViewItems = @[[self general], [self appearance]];
+    tabs.tabViewItems = @[[self general], [self reading], [self appearance]];
     // `shell_hide_buttons` knows it by its class, and leaves it its buttons
     self.window = [SettingsWindow windowWithContentViewController:tabs];
     self.window.styleMask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;

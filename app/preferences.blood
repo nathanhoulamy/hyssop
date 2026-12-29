@@ -85,7 +85,7 @@ fn all_settings() -> Vec<Setting> {
         ] }
         Setting { key: "highlight-line", stored: "highlightLine", takes: .Choices, about: "Highlight the line of text at the cursor", choices: [
             SettingValue { word: "no", stored: "0", does: "only the cursor is shown" }
-            SettingValue { word: "yes", stored: "1", does: "a faint band behind the line" }
+            SettingValue { word: "yes", stored: "1", does: "a band behind the line" }
         ] }
         Setting { key: "links", stored: "links", takes: .Choices, about: "The style of links with a box around them in the PDF", choices: [
             SettingValue { word: "boxes", stored: "boxes", does: "the original box" }

@@ -1,4 +1,4 @@
-/// The cursor as it is seen on a page: a solid block with its letter in another colour, as in a terminal, a faint band behind its line
+/// The cursor as it is seen on a page: a solid block with its letter in another colour, as in a terminal, a band behind its line
 /// for who wants that, and the glow around it after a jump. What it does is in `session`.
 namespace reader
 
@@ -7,12 +7,12 @@ const LEAST_WIDE: f32 = 0.45
 /// How much of the light between paper and ink a letter has to be away from its ground to count as one.
 const FAINTEST: f32 = 0.08
 
-/// Contrast of the band behind the line to the paper, which is less than any selection has, and how far it goes beyond the line at both
-/// sides, of the height of the line.
-const BAND_CONTRAST: f64 = 1.1
+/// Contrast of the band behind the line to the paper, on light paper and on dark, where less of it is seen: less than any selection has.
+/// And how far it goes beyond the line at both sides, of the height of the line.
+const BAND_CONTRAST: (f64, f64) = (1.22, 1.28)
 const BAND_BESIDE: f32 = 0.2
 /// The same over a scan, which is light or dark whatever the theme is.
-const BAND_OVER_PICTURE: Tint = Tint { rgb: 0x808080, alpha: 0.12 }
+const BAND_OVER_PICTURE: Tint = Tint { rgb: 0x808080, alpha: 0.22 }
 
 /// The glow after a jump, all of which is to be tried out: how long it takes to fade, how far it goes around the block, of the height of
 /// the letter, how strong it is at first, as a contrast to the paper, and of how many layers its soft edge is made.
@@ -124,7 +124,7 @@ fn draw_cursor(tab: Tab, mut v: ui.View<Msg>, styles: Styles, page: u64, width: 
 }
 
 /// Of the paper of a page, and so as warm as that is.
-fn Look.band(l: Look) -> u32 { mixed_away(l.paper, l.text, BAND_CONTRAST) }
+fn Look.band(l: Look) -> u32 { mixed_away(l.paper, l.text, if luminance(l.paper) < luminance(l.text) { BAND_CONTRAST.1 } else { BAND_CONTRAST.0 }) }
 
 /// The line of the cursor, as wide as it is in its column.
 fn draw_band(tab: Tab, mut v: ui.View<Msg>, page: u64, look: Look, covered: bool, scale: f32) {

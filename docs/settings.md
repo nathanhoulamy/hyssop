@@ -18,6 +18,12 @@ General:
 - **Default PDF reader**: opens all PDFs in Hyssop
 - **Command-line tool**: installs the [`hyssop` command](#the-command-line)
 
+Reading:
+
+- **Highlight current line**: shows a band behind the line of text at the cursor. Off by default
+- **Link style**: for links with a box around them in the PDF, as LaTeX makes them: the original box (the default), a thin underline, or hidden. The pointer still becomes a hand over a link, and without the box the link under the pointer is tinted
+- **Page spacing**: 0 to 100 points, 12 by default. The space above the first page does not change
+
 Appearance:
 
 - **Appearance**: light, dark, or the same as the system
@@ -25,10 +31,7 @@ Appearance:
 - **Custom themes**: `Open Folder` shows the folder with your theme files
 - **Show title bar**: a title bar with the close, minimize and zoom buttons, off by default. With the tab bar at the top, the buttons are in the tab bar
 - **Tab bar position**: top (the default), bottom, left or right. The tab bar is shown when two or more tabs are open
-- **Page spacing**: 0 to 100 points, 12 by default. The space above the first page does not change
 - **Seamless background**: matches the background to the page color of the theme, or to white without one, so that the pages have no visible edges. Off by default. Scans and pages with their own background color keep a visible edge
-- **Highlight current line**: shows a faint band behind the line of text at the cursor. Off by default
-- **Link style**: for links with a box around them in the PDF, as LaTeX makes them: the original box (the default), a thin underline, or hidden. The pointer still becomes a hand over a link, and without the box the link under the pointer is tinted
 - **App icon**: the icon in Finder and the Dock. It stays when you update Hyssop
 
 By default, PDFs keep their original colors. If you choose a theme, it colors the pages and the window, but photographs stay as they are. Press `F8` to switch between the original colors and your theme.

@@ -253,7 +253,7 @@ int main(int argc, const char **argv) {
         NSTabViewController *tabs = (NSTabViewController *)window.contentViewController;
         for (NSString *theme in @[@"light", @"dark"]) {
             NSApp.appearance = [NSAppearance appearanceNamed:[theme isEqualToString:@"dark"] ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
-            for (NSInteger i = 0; i < 2; i++) {
+            for (NSInteger i = 0; i < (NSInteger)tabs.tabViewItems.count; i++) {
                 tabs.selectedTabViewItemIndex = i;
                 NSString *title = tabs.tabViewItems[i].viewController.title;
                 draw(window, [NSString stringWithFormat:@"%@/%@-%@.png", folder, title.lowercaseString, theme]);
