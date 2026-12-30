@@ -27,7 +27,7 @@ Two processes run from one binary, and a third while something is printed. The *
 | `chooser` | the lists to choose from (contents, highlights and notes, documents): their rows, which are shown, where a choice leads | `session`, `notebook`, `fuzzy` |
 | `session` | cursor and selection, and what each command does | all above but `prompt` |
 | `preferences` | the table of all settings, what is chosen for all documents, and the store that it is in | nothing else |
-| `bookmark` | where the reader stopped in each document, for the last thousand | `viewport`, `preferences` |
+| `bookmark` | where the reader stopped in each document, for the last thousand, and which were open last | `viewport`, `preferences` |
 | `theme` | every colour by what it is for, how the others are mixed of three, and the look a page is drawn in | `annotation` |
 | `themes` | the themes to choose from: those that come with the application, and the reader's own files | `theme`, `keyfile` for lines that are wrong and for the folder |
 | `recolour` | the colours of a drawn page turned into those of a theme, as ink over clear paper | nothing else |
@@ -54,7 +54,7 @@ Two processes run from one binary, and a third while something is printed. The *
 | `password` | the question for the password of a document: when a tab asks, how that looks, and the way of the answer to its engine | `surface`, `editor` for the field, `errands`, `App` in `window` |
 | `panel` | the list to choose from, over the pages and in the start page: the field, the rows and which part of them is seen | `surface`, `view`, and everything above |
 | `keysheet` | the sheet with all the keys over the pages: what is looked for in it, its columns, opening and closing, and telling of it once | `help`, `fuzzy`, `view`, `App` in `window` |
-| `tabs` | the row of tabs: which is seen, where a document opens, closing with the question to save, opening again | `tab`, `documents`, `App` in `window` |
+| `tabs` | the row of tabs: which is seen, where a document opens, closing with the question to save, opening again, and coming back with the next start | `tab`, `documents`, `App` in `window` |
 | `strip` | the strip that shows them at any side of the window, said once along the strip and across it, the title bar that one at the top takes the place of, how it follows them when they change, what the mouse does on it, and the keys that it shows with Cmd | `glide`, `tabs`, `view` |
 | `start` | the start page of an empty tab around that list, and how many rows it has, there and elsewhere | `panel`, `tabs`, `strip` |
 | `present` | giving a talk: when it begins and ends, its own keys, clicks and gestures, and drawing one slide on black | `tabs`, `strip`, `view`, `viewport` |
@@ -93,7 +93,7 @@ These use the real window with real events, never show it, and leave a picture o
 
 `FILES` is `a.pdf:b.pdf`, or empty for the start page. How keys and gestures are written is said at `shell_press` and `shell_point` in `shell.m`, and in `swipes` and `flicker`. With two tabs or more, each line ends with their row. A window of its own is only told of. The environment gives such a run what belongs to it:
 
-- `HYSSOP_DEFAULTS`: a domain for its settings
+- `HYSSOP_DEFAULTS`: a domain for its settings. A run without `FILES` then begins with the tabs that the one before ended with, unless `reopensTabs` is 0 in there
 - `XDG_CONFIG_HOME`: a folder for its keys and themes
 - `HYSSOP_CHECK_SIZE='{1000,800}'`: the size of the window, which is otherwise that of the screen
 - `HYSSOP_CHECK_FILES`: what the file picker chooses and what `f` drops, and the first of them is where a copy is saved
@@ -158,7 +158,7 @@ The programs in `tools/` can also be run alone, each with its use on top. None o
 | `check_flicker.sh` | that no page is missing or partly there in any frame, while zooming, jumping, changing tabs, colours and width as fast as a person can | in `check.sh` |
 | `check_scrolling.py` | where the page, or a list, is in every frame, against the events sent of a trackpad and of wheels, also with the tabs at each side of the window, and what the mouse selects beside them | in `check.sh` |
 | `check_copies.py` | saving copies, the question before a save into a signed document, the one for a password, and printing in the window, with "Save as PDF" as the printer | in `check.sh` |
-| `check_menus.py` | what the menus have, show and allow in ten situations, choosing from them, their keys with Cmd, and Open Recent. `--list` prints them all | in `check.sh` |
+| `check_menus.py` | what the menus have, show and allow in ten situations, choosing from them, their keys with Cmd, and Open Recent. And which tabs come back after closing, quitting and a crash, also with two windows. `--list` prints all menus | in `check.sh` |
 | `check_speed.py` | the size of the program, the memory of the window and its engines at rest, the instructions for a picture, and that at rest the loop stands still and draws nothing: with a document, an open search, a list and two tabs. Its limits are some way above what was measured on 29 December 2026 | in `check.sh` |
 | `check_annotations.py` | adding, changing and deleting on copies of PDFs, and copies with what is not saved, with MuPDF, PDFium and qpdf as judges, and kills the reader in the middle of both | after a change to saving or to annotations |
 | `check_references.py` | where references lead, against the links of the files, with PyMuPDF as judge: a measurement, to be compared with the one of before | after a change to `mention`, `target` or `reference` |

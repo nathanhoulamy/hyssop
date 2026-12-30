@@ -80,6 +80,10 @@ struct App {
     quit: bool = false
     /// All tabs are to go, together.
     quitting: bool = false
+    /// The tab that was seen before that.
+    quit_from: u64 = 0
+    /// What is stored of this window for the next start, or none if that is nothing or of another one.
+    kept: Option<OpenTabs> = .None
     /// The tab that the reader is asked about, whether that is about writing into what is signed, and whether the question has to be
     /// put, or answered with its first button if it is there.
     asking: Option<u64> = .None
@@ -624,6 +628,10 @@ fn open(paths: Vec<str>, move bench: Bench) -> u8 needs { ui.WindowHost, ui.desk
     let a = App { tabs: [Tab.blank()] }
     a.arrive()
     a.open_all([file_at(path, home) ?? path.clone() for path in paths], .Tab)
+    if paths.len() == 0 && defaults_domain(bench.on) is .Some(domain) {
+        Defaults.use_store(std.bytes.of_str(domain))
+        a.bring_back()
+    }
     let opened = false
     scope {
         let engines = fork { run_engines(exe, work, replies) }
@@ -682,7 +690,7 @@ fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.C
     let (bindings, complaint) = read_bindings()
     a.keymap = Keymap { bindings }
     a.build_menus()
-    a.tabs[0].session.message = complaint
+    a.tabs[a.at].session.message = complaint
     a.key_sheet.file = shortened(keys_path() ?? "", home)
     a.key_sheet.unknown = defaults_domain(bench.on) is .Some(_) && read_stored(KNOWS_KEYS).len() == 0
     let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(EVENTS_AT_ONCE, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
@@ -702,6 +710,7 @@ fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.C
         a.end_talk_for_others()
         a.ask_to_save()
         a.bury(mut sh, work)
+        a.keep_tabs(false)
         if a.shown != seen {
             seen = a.shown
             a.rest_tabs(mut sh)
@@ -829,6 +838,7 @@ fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.C
         }
     }
     Mac.keep_awake(false)
+    a.keep_tabs(true)
     for tab in a.tabs { tab.leave_bookmark() }
 }
 

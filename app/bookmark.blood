@@ -1,5 +1,5 @@
 /// Where the reader stopped in each document, to go on from there when it is opened again. Each document has an entry of its own
-/// in the store, so two that are closed at the same time cannot lose the place of the other.
+/// in the store, so two that are closed at the same time cannot lose the place of the other. And which documents were open last.
 namespace reader
 
 const MOST_BOOKMARKS: u64 = 1000
@@ -68,6 +68,43 @@ fn take_page_asked(path: str, now: u64) -> Option<Bookmark> needs { Defaults } {
     let asked = Bookmark.of_line(line) ?? return .None
     if asked.at + ASKED_FOR < now { return .None }
     .Some(asked)
+}
+
+/// The documents in the tabs of a window, and which one is seen.
+@derive(Eq, std.Json)
+struct OpenTabs { paths: Vec<str> = [], seen: u64 = 0 }
+
+/// Without those that do not stay. If the one that is seen goes, the one before it is seen, or the first.
+fn OpenTabs.only(o: OpenTabs, stays: str -> bool) -> OpenTabs {
+    let left = OpenTabs {}
+    for i in 0..o.paths.len() { if stays(o.paths[i]) {
+        if i <= o.seen { left.seen = left.paths.len() }
+        left.paths.push(o.paths[i].clone())
+    } }
+    left
+}
+
+/// What is stored, which begins with the window if that has not closed. No tabs if it cannot be read.
+fn OpenTabs.of_line(line: str) -> OpenTabs { std.json.decode<OpenTabs>(line[line.find("{") ?? line.len..line.len]) ?? OpenTabs {} }
+
+fn stored_tabs() -> OpenTabs needs { Defaults } {
+    let bytes: Vec<u8> = Vec.filled<u8>(MOST_NAMES, 0)
+    let length = Defaults.read(b"openTabs", mut bytes)
+    OpenTabs.of_line(std.text.from_utf8_slice(bytes.view_of()[0..length]) ?? "")
+}
+
+priv fn without(gone: str, seen: u64) -> str {
+    let left = (OpenTabs { paths: ["/a", "/b", "/c"], seen }).only { path => !gone.contains(path) }
+    "${std.text.join(left.paths, "")} ${left.seen}"
+}
+
+test "bookmark: of the tabs those stay that are there, and the one that is seen, or else the one before it" {
+    assert without("", 1) == "/a/b/c 1" && without("/a", 1) == "/b/c 0" && without("/b", 1) == "/a/c 0" && without("/c", 1) == "/a/b 1"
+    assert without("/a", 0) == "/b/c 0" && without("/a/b/c", 1) == " 0" && without("", 99) == "/a/b/c 2"
+    let odd = OpenTabs { paths: ["/a\nb/\"c\"\\, ü 🌿.pdf", "/\u{1}"], seen: 1 }
+    let line = std.json.encode(odd)
+    assert OpenTabs.of_line(line) == odd && OpenTabs.of_line("612 1798617819.648135 $line") == odd
+    for wrong in ["", "612 1.5 ", "{\"paths\":[1],\"seen\":0}", "{\"paths\":[\"/a\"],\"seen\":-1}", line[0..line.len - 1].clone()] { assert OpenTabs.of_line(wrong) == OpenTabs {} }
 }
 
 test "bookmark: what is stored comes back, and nothing else counts" {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lists and uses the menus of the real window, which is not shown: python3 -I tools/check_menus.py FILE.pdf, with HYSSOP=PROGRAM for
+"""Lists and uses the menus of the real window, which is not shown, and brings its tabs back after the end: python3 -I tools/check_menus.py FILE.pdf, with HYSSOP=PROGRAM for
 another one than build/hyssop, and --list to see all of them in each situation. FILE is a document with "some words"
 in many lines of its first page, some pages more and no annotations, as `check.sh` makes it; it is only read. The last line says how it ended."""
 import os
@@ -39,17 +39,23 @@ def check(name, good, told=""):
     print(f"{'right' if good else 'WRONG'}: {name}{'' if good else ': ' + str(told)}", flush=True)
 
 
-def type_keys(keys, *documents, **more):
+def line(keys, documents, **more):
     env = {**os.environ, "HYSSOP_DEFAULTS": domain, "XDG_CONFIG_HOME": str(folder), "HYSSOP_CHECK_SIZE": "{600,500}", **more}
-    run = subprocess.run([hyssop, "--keys", ":".join(map(str, documents)), f"{work.name}/last.png", keys], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120, cwd=folder)
+    return {"args": [hyssop, "--keys", ":".join(map(str, documents)), f"{work.name}/last.png", keys], "env": env, "text": True, "stdin": subprocess.DEVNULL, "cwd": folder}
+
+
+def type_keys(keys, *documents, **more):
+    run = subprocess.run(**line(keys, documents, **more), capture_output=True, timeout=120)
     if run.returncode != 0:
         raise RuntimeError(f"hyssop ended with {run.returncode}: {run.stderr[-300:]}")
     return run.stderr
 
 
-def forget(stops):
-    """Default settings, and whether documents open where they were closed."""
+def forget(stops, tabs=False):
+    """Default settings, whether documents open where they were closed, and whether tabs come back."""
     subprocess.run(["defaults", "delete", domain], capture_output=True)
+    if not tabs:
+        subprocess.run(["defaults", "write", domain, "reopensTabs", "0"], check=True)
     if not stops:
         subprocess.run(["defaults", "write", domain, "opensWhereStopped", "0"], check=True)
 
@@ -72,6 +78,56 @@ class Menu(dict):
 
     def on(self):
         return [t for t, item in self.items() if item[5]]
+
+
+def seen(said):
+    """The tabs after the last key, with a star at the one that is seen, or what a window with one document is called."""
+    row = re.findall(r"tabs: (.*?)(?:; says: .*)? \(after", said)
+    return (row or re.findall(r"^menu Window: \d+\|(.*?)\|", said, re.M) or [""])[-1]
+
+
+def check_tabs():
+    """What a window that starts without a document brings back. A run ends as if its window was closed."""
+    forget(True, tabs=True)
+    odd = folder / 'other/ü "q" \\ %s, 🌿.pdf'
+    for path in (odd, two):
+        shutil.copyfile(files[0], path)
+    type_keys("gtG", one, odd, two)
+    said = type_keys("k")
+    check("the tabs come back in their order, with the same one in front where it was", seen(said) == 'one *ü "q" \\ %s, 🌿 two' and int(re.findall(r"page (\d+)", said)[-1]) > 1, said)
+    odd.unlink()
+    check("without a file that is gone", seen(type_keys("k")) == "*one two")
+    type_keys("k", two)
+    check("a window with a document has only that, and is the last one then", seen(type_keys(LIST)) == "two.pdf")
+    type_keys("gt" + cmd("t"), one, two)
+    check("an empty tab does not come back", seen(type_keys("k")) == "one *two")
+    recent = [line for where, line in Menu(type_keys(LIST)).lines if where == "File/Open Recent"]
+    said = type_keys(chr(0xE100 + 200 + len(recent) - 1) + LIST)
+    check("Clear Menu does not touch them", "File/Open Recent: 0|Clear Menu|||grey" in said and seen(type_keys("k")) == "one *two", said)
+    for name, keys, left in [(":q", "gt:q\r" + LIST, "one.pdf"), ("Cmd-W on the last one", cmd("w") * 2 + "kk", "Hyssop")]:
+        forget(True, tabs=True)
+        type_keys(keys, one, two)
+        check(f"what was closed stays closed, by {name}", seen(type_keys(LIST)) == left)
+    # the second document has changes, and the first is seen
+    for name, answer, front in [("quitting without saving", cmd("d"), "*one two"), ("cancelling that", "\x1b", "one *two")]:
+        forget(True, tabs=True)
+        type_keys("gtwvesgT" + cmd("q") + answer + "k", one, two)
+        check(f"all are there after {name}", seen(type_keys("k")) == front)
+
+    forget(True, tabs=True)
+    # it goes on for some seconds, unless it is ended before
+    first = subprocess.Popen(**line("gt" + "k" * 80, (one, two)), stderr=subprocess.PIPE)
+    try:
+        while "*two" not in first.stderr.readline():
+            pass
+        check("a second window does not bring back the tabs of the first", seen(type_keys(LIST)) == "Hyssop")
+        type_keys("k" + cmd("w") + "k", same)
+    finally:
+        first.kill()
+        first.communicate()
+    check("those of a window that was killed come back, and not those of one that closed before", seen(type_keys("k")) == "one *two")
+    subprocess.run(["defaults", "write", domain, "reopensTabs", "0"], check=True)
+    check("nothing comes back if that is turned off", seen(type_keys(LIST)) == "Hyssop")
 
 
 numbers = {}
@@ -195,6 +251,7 @@ try:
 
     said = type_keys("k", one)
     check("and keeps where the reader stopped", int(re.search(r"page (\d+)", said)[1]) > 1, said)
+    check_tabs()
 finally:
     subprocess.run(["defaults", "delete", domain], capture_output=True)
     (Path.home() / f"Library/Preferences/{domain}.plist").unlink(missing_ok=True)

@@ -14,6 +14,9 @@ shareable extern service Defaults {
     fn take_wish_for_keys() -> bool = "shell_take_wish_for_keys";
     fn take_wish_for_themes() -> bool = "shell_take_wish_for_themes";
     fn offer_themes(lines: [u8]) = "shell_offer_themes";
+    fn store_tabs(tabs: [u8], open: bool) = "shell_store_tabs";
+    fn tabs_are_open() -> bool = "shell_tabs_are_open";
+    fn tabs_are_left() -> bool = "shell_tabs_are_left";
     fn show_folder(path: [u8]) = "shell_show_folder";
     fn ask_to_save(document: [u8]) = "shell_ask_to_save";
     fn ask_about_seal(certified: bool) = "shell_ask_about_seal";
@@ -62,6 +65,10 @@ fn all_settings() -> Vec<Setting> {
         Setting { key: "open-where-stopped", stored: "opensWhereStopped", takes: .Choices, about: "Resume where you left off", choices: [
             SettingValue { word: "yes", stored: "1", does: "reopens documents at the last page you read" }
             SettingValue { word: "no", stored: "0", does: "opens documents at the first page" }
+        ] }
+        Setting { key: "reopen-tabs", stored: "reopensTabs", takes: .Choices, about: "Reopen tabs", choices: [
+            SettingValue { word: "yes", stored: "1", does: "brings back your open tabs when you start Hyssop" }
+            SettingValue { word: "no", stored: "0", does: "starts with a new tab" }
         ] }
         Setting { key: "appearance", stored: "theme", takes: .Choices, about: "Use the light or the dark theme", choices: [
             SettingValue { word: "system", stored: "system", does: "follows macOS" }
@@ -189,6 +196,8 @@ struct Preferences {
     opening: Opening = .Tab
     /// A document opens where it was when it was closed.
     opens_where_stopped: bool = true
+    /// Without a document, the window opens with the tabs of the last one.
+    reopens_tabs: bool = true
     appearance: Appearance = .System
     /// The names of the themes for each appearance. An empty one is none.
     light_theme: str = ""
@@ -216,6 +225,7 @@ fn Preferences.from(stored: str -> str) -> Preferences {
         closing: if closing == "save" { .Save } else if closing == "discard" { .Discard } else { .Ask }
         opening: if opening == "replace" { .Replace } else if opening == "window" { .Window } else { .Tab }
         opens_where_stopped: stored("opensWhereStopped") != "0"
+        reopens_tabs: stored("reopensTabs") != "0"
         appearance: if theme == "light" { .Light } else if theme == "dark" { .Dark } else { .System }
         light_theme: stored("lightTheme")
         dark_theme: stored("darkTheme")
