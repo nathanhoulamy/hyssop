@@ -649,11 +649,11 @@ fn open(paths: Vec<str>, move bench: Bench) -> u8 needs { ui.WindowHost, ui.desk
     let (lookups, recents) = (std.sync.Channel.unbounded<Lookup>(), std.sync.Channel.unbounded<Lookup>())
     let a = App { tabs: [Tab.blank()] }
     a.arrive()
-    a.open_all([file_at(path, home) ?? path.clone() for path in paths], .Tab)
-    if paths.len() == 0 && defaults_domain(bench.on) is .Some(domain) {
+    if defaults_domain(bench.on) is .Some(domain) {
         Defaults.use_store(std.bytes.of_str(domain))
-        a.bring_back()
+        a.bring_back(paths.len() > 0)
     }
+    a.open_all([file_at(path, home) ?? path.clone() for path in paths], .Tab)
     let opened = false
     scope {
         let engines = fork { run_engines(exe, work, replies) }

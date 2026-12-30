@@ -20,6 +20,8 @@ trap clean EXIT
 defaults write "$HYSSOP_DEFAULTS" darkTheme Gruvbox
 # every script begins on the first page
 defaults write "$HYSSOP_DEFAULTS" opensWhereStopped 0
+# and without the tabs of the run before
+defaults write "$HYSSOP_DEFAULTS" reopensTabs 0
 tab=$(printf '\356\200\211')
 half_down=$(printf '\004')
 f8=$(printf '\357\234\213')

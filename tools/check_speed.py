@@ -18,6 +18,8 @@ domain = f"org.hyssop.check.speed{os.getpid()}"
 work = tempfile.TemporaryDirectory()
 # from the first page in every run
 subprocess.run(["defaults", "write", domain, "opensWhereStopped", "0"], check=True)
+# and without the tabs of the run before
+subprocess.run(["defaults", "write", domain, "reopensTabs", "0"], check=True)
 env = {**os.environ, "HYSSOP_DEFAULTS": domain, "XDG_CONFIG_HOME": work.name, "HYSSOP_CHECK_SIZE": "{1000,800}"}
 MOST_MEMORY = 85  # MB, of the window and its engines at rest
 wrong = 0

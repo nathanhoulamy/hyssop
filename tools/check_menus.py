@@ -87,7 +87,7 @@ def seen(said):
 
 
 def check_tabs():
-    """What a window that starts without a document brings back. A run ends as if its window was closed."""
+    """What a window that starts brings back. A run ends as if its window was closed."""
     forget(True, tabs=True)
     odd = folder / 'other/ü "q" \\ %s, 🌿.pdf'
     for path in (odd, two):
@@ -97,8 +97,12 @@ def check_tabs():
     check("the tabs come back in their order, with the same one in front where it was", seen(said) == 'one *ü "q" \\ %s, 🌿 two' and int(re.findall(r"page (\d+)", said)[-1]) > 1, said)
     odd.unlink()
     check("without a file that is gone", seen(type_keys("k")) == "*one two")
+    check("a document that Hyssop is started with comes beside them, and is seen", seen(type_keys("k", same)) == f"one *{same.stem} two")
+    check("and is not there twice", seen(type_keys("k", two)) == f"one {same.stem} *two")
+    subprocess.run(["defaults", "write", domain, "opening", "window"], check=True)
     type_keys("k", two)
-    check("a window with a document has only that, and is the last one then", seen(type_keys(LIST)) == "two.pdf")
+    check("it has a window of its own if the reader wants that", seen(type_keys(LIST)) == "two.pdf")
+    forget(True, tabs=True)
     type_keys("gt" + cmd("t"), one, two)
     check("an empty tab does not come back", seen(type_keys("k")) == "one *two")
     recent = [line for where, line in Menu(type_keys(LIST)).lines if where == "File/Open Recent"]

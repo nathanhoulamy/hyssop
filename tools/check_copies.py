@@ -36,6 +36,10 @@ def check(name, good, told=""):
     print(f"{'right' if good else 'WRONG'}: {name}{'' if good else ': ' + str(told)}", flush=True)
 
 
+# every run has only its own document
+subprocess.run(["defaults", "write", domain, "reopensTabs", "0"], check=True)
+
+
 def type_keys(keys, file=paper, **more):
     env = {**os.environ, "HYSSOP_DEFAULTS": domain, "XDG_CONFIG_HOME": work.name, "HYSSOP_CHECK_SIZE": "{600,500}", **more}
     run = subprocess.run([hyssop, "--keys", str(file), f"{work.name}/last.png", keys], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120, cwd=folder)
@@ -139,7 +143,9 @@ def check_locked():
     said = type_keys(f"du{CTRL_TAB}w{CTRL_TAB}dueño\rw{CTRL_TAB}w", f"{locked}:{paper}:{forbids}")
     check("each tab asks when it is seen, and the others can be used", said.count("cursor on page 1") >= 2 and "paper *forbids" in said and "tabs: *locked" in said and "tabs: locked *paper" in said, said)
     type_keys(CTRL_TAB, f"{locked}:{paper}")
+    subprocess.run(["defaults", "write", domain, "reopensTabs", "1"], check=True)
     said = type_keys(f"w{CTRL_TAB}dueño\rww", "")
+    subprocess.run(["defaults", "write", domain, "reopensTabs", "0"], check=True)
     check("among the tabs of last time it asks only when it is seen", "tabs: locked *paper" in said.split("\n57353")[0] and "words, page 1" in said and "tabs: *locked paper" in said, said)
     said = type_keys("dueño\ra:w\r:w open.pdf\r", locked)
     check("nothing is written into it, and a copy is as it is", "is encrypted" in said and locked.read_bytes() == was and (folder / "open.pdf").read_bytes() == was, said)

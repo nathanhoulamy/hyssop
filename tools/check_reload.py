@@ -104,7 +104,8 @@ def run(keys, *steps, files=(paper,), **more):
             if steps:
                 steps.pop(0)()
         else:
-            told.append(line.strip())
+            # without how long it took, as that has numbers like those of the versions
+            told.append(line.strip().split(" (after")[0])
     stop.cancel()
     if program.wait() != 0:
         raise RuntimeError(f"hyssop ended with {program.returncode}: {told[-3:]}")
@@ -116,7 +117,7 @@ def after_waits(told):
 
 
 def state(line):
-    return line.split(" -> ")[1].split(" (after")[0]
+    return line.split(" -> ")[1]
 
 
 def renewed(line):
@@ -256,7 +257,8 @@ def check_odd_moments():
             engines = subprocess.run(["pgrep", "-P", ",".join(me), "-f", "--", "--engine"], capture_output=True, text=True).stdout.split()
             most = max(most, len(engines))
         replace(document("44"))
-    told = run(f"w{WAIT}w{WAIT}", keep_writing)
+    # the last version comes after three seconds and more
+    told = run(f"w{WAIT}w{chr(0xE200 + 60)}w", keep_writing)
     check("a file that changes all the time does not pile up engines, and ends with the last version", 0 < most <= 2 and "44" in told[-1], (most, told))
 
 

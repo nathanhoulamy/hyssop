@@ -209,10 +209,11 @@ fn App.keep_tabs(mut a: App, at_end: bool, clock: u64) needs { Defaults } {
     a.kept_at = clock
 }
 
-/// Opens the documents that were open last, unless the reader does not want that or their window is still there.
-fn App.bring_back(mut a: App) needs { Defaults, Documents } {
+/// Opens the documents that were open last, unless the reader does not want that or their window is still there. Others that Hyssop
+/// was started with come beside them then, but not if the reader wants each in a window of its own.
+fn App.bring_back(mut a: App, for_others: bool) needs { Defaults, Documents } {
     let wished = Preferences.from { name => read_stored(name) }
-    if !wished.reopens_tabs || Defaults.tabs_are_open() { return }
+    if !wished.reopens_tabs || for_others && wished.opening is .Window || Defaults.tabs_are_open() { return }
     let last = stored_tabs()
     let gone = documents_gone(last.paths)
     let left = last.only { path => !gone.contains(path) }
