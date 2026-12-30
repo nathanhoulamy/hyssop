@@ -1,7 +1,8 @@
 #!/bin/sh
 # Checks all that has to be right before a merge, one after the other: tools/check.sh
-# It says one line for each check, and what a check said only if it failed. The tests of vendor/ are left out while it is as in the
-# branch main; with --all, before a release, they run too. No window is shown. It needs Blood, Xcode's command line tools and python3.
+# It says one line for each check, and what a check said only if it failed. The tests of vendor/ and those of updating are left out
+# while these are as in the branch main; with --all, before a release, they run too. No window is shown. It needs Blood, Xcode's
+# command line tools and python3.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 case ${1:-} in '' | --all) ;; *) echo "usage: tools/check.sh [--all]" >&2; exit 2 ;; esac
@@ -46,6 +47,8 @@ END
 
 tests=app
 if [ "${1:-}" = --all ] || ! git diff --quiet main -- vendor; then tests=; fi
+updates=
+if [ "${1:-}" = --all ] || ! git diff --quiet main -- app/updates.m app/updates_from.h app/updates.blood tools/check_updates.py tools/trial.py; then updates=1; fi
 
 try "types and ownership" blood check --all-errors
 try "lint" blood lint app
@@ -57,6 +60,7 @@ try "the program" blood build reader.main -o build/hyssop && make_documents && {
     try "copies and printing" python3 -I tools/check_copies.py "$work/two.pdf"
     try "files that change" python3 -I tools/check_reload.py
     try "menus" python3 -I tools/check_menus.py "$work/two.pdf"
+    [ -z "$updates" ] || try "updates" python3 tools/check_updates.py "$work/two.pdf"
     try "flicker" tools/check_flicker.sh "$work/one.pdf" "$work/two.pdf"
     try "scrolling" python3 tools/check_scrolling.py "$work/one.pdf" "$work/two.pdf"
     try "size, speed and rest" python3 -I tools/check_speed.py "$work/one.pdf" "$work/two.pdf"
