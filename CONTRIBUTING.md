@@ -132,11 +132,11 @@ These print and open no window: `--annotations FILE PAGE` the highlights and not
 
 `codesign` uses the private key for the application and for the image, and macOS may ask whether it can: Allow, each time. With Always Allow, whatever runs on this Mac could sign a release without anybody knowing. The link **What’s New** in Hyssop opens the page of the release.
 
-The image is downloaded from the draft with a browser and started once, as a stranger would. If all is well, it goes out, and the cask that belongs to this image into `Casks` of [homebrew-tap](https://github.com/nathanhoulamy/homebrew-tap), which is beside this folder:
+The image is downloaded from the draft with a browser and started once, as a stranger would. If all is well, it goes out, and the cask that belongs to this image into `Casks` of [homebrew-tap](https://github.com/nathanhoulamy/homebrew-tap), where `TAP` is the folder of its checkout:
 
     gh release edit v0.1.3 --draft=false
-    cp build/hyssop.rb ../homebrew-tap/Casks/hyssop.rb
-    git -C ../homebrew-tap add Casks && git -C ../homebrew-tap commit -m "hyssop 0.1.3" && git -C ../homebrew-tap push
+    cp build/hyssop.rb "$TAP/Casks/hyssop.rb"
+    git -C "$TAP" add Casks && git -C "$TAP" commit -m "hyssop 0.1.3" && git -C "$TAP" push
     brew tap nathanhoulamy/tap && brew update && brew trust --cask nathanhoulamy/tap/hyssop && brew audit --cask --online nathanhoulamy/tap/hyssop
 
 For the maintainer, who has the private folder of the website beside this one: `git fetch --tags && python3 ../hyssop-site/tools/check_facts.py` then says whether the website still has the right keys, themes and brew commands.
