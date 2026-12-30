@@ -692,11 +692,12 @@ uint32_t shell_take_answer(void) {
     return answer;
 }
 
-// Asked again while it is open, as by a second Cmd-Q, it is answered with its first button. A key that is held down says nothing.
+// Asked again while it is open, as by a second Cmd-Q, it is answered with its first button. A key that is held down says nothing, nor does
+// one that comes while the question waits behind another sheet.
 static bool is_asked_again(void) {
     if (!g_question) return false;
     NSEvent *e = NSApp.currentEvent;
-    if (e.type != NSEventTypeKeyDown || !e.isARepeat) [g_question.buttons[0] performClick:nil];
+    if (g_question.window.visible && (e.type != NSEventTypeKeyDown || !e.isARepeat)) [g_question.buttons[0] performClick:nil];
     return true;
 }
 
