@@ -661,6 +661,24 @@ test "annotation writer: a deleted annotation takes its popup and the answers to
     assert items.len() == 1 && items[0].a == 9
 }
 
+test "annotation writer: an object keeps its generation" {
+    let plain = str.from_utf8(sample_pages("/Annots[5 0 R]", ["<</Subtype/Text/Rect[0 0 9 9]>>"], false)) ?? ""
+    // the second page and the annotation of the first are the second generation of themselves
+    for number in [4u64, 5] {
+        let entry = padded(plain.find("$number 0 obj") ?? 0, 10)
+        plain = plain.replace("$number 0 obj", "$number 2 obj").replace("$number 0 R", "$number 2 R").replace("$entry 00000", "$entry 00002")
+    }
+    let file = std.bytes.of_str(plain)
+    let c = reader.Changes {}
+    c.replace(0, reader.Annotation { contents: "b", ..listed(file, 0)[0].clone() })
+    let _ = c.add(1, reader.Annotation.note(reader.PagePoint { x: 1.0, y: 5.0 }, "", RED, "", 0))
+    let new = updated(file, c)?
+    let added = str.from_utf8(new.view_of()[file.len()..].to_vec()) ?? ""
+    for number in [4u64, 5] { assert added.contains("$number 2 obj") }
+    assert added.split(" 00002 n").len() == 3
+    assert listed(new, 0)[0].contents == "b" && listed(new, 1).len() == 1
+}
+
 test "annotation writer: what leads to no object still does so" {
     for as_stream in [false, true] {
         // of eight numbers two are named that no object has, in what the page has and in an object by itself
@@ -706,6 +724,10 @@ test "annotation writer: what cannot be saved is refused, and says why" {
     let line = reader.Changes {}
     let _ = line.add(0, reader.Annotation { kind: .Underline, ..reader.Annotation.highlight([[0.0, 0.0, 9.0, 9.0]], RED, "", 0) })
     assert refused(file, line) == .Some(.Unsupported)
+    // what does not read back as it was meant
+    let nowhere = reader.Changes {}
+    let _ = nowhere.add(0, reader.Annotation.note(reader.PagePoint { x: std.f32.NAN, y: 5.0 }, "", RED, "", 0))
+    assert refused(file, nowhere) == .Some(.Unsound)
     assert updated(file, reader.Changes {})?.len() == file.len()
 }
 

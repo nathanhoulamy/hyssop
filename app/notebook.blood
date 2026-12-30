@@ -467,8 +467,12 @@ test "notebook: from one to the next in the order of the text, and it waits for 
     assert s.pending is .None && s.cursor != first
 }
 
-test "notebook: nothing changes in a document that cannot be saved, and after a save the numbers are new" {
+test "notebook: nothing changes during a save or in a document that cannot be saved, and after a save the numbers are new" {
     let s = noting()
+    s.notebook.saving = true
+    let _ = s.type_keys("wse")
+    assert !s.notebook.unsaved()
+    s.notebook.saving = false
     let _ = s.type_keys("wse")
     s.notebook.forget_changes()
     assert !s.notebook.unsaved() && s.notebook.on_page(0).len() == 1

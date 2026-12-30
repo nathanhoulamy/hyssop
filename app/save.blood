@@ -350,6 +350,7 @@ test "save: any failure of the disk leaves the file as it was and nothing beside
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: if eio { at } else { 0 }, space: if eio { 0 } else { OLD.len() + space } })
                 let said = try save_update("/d/a.pdf", opened, MORE)
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                assert !std.sys.Fs.exists(copy_name("/d/a.pdf"))?
                 let now = std.sys.Fs.read("/d/a.pdf")?
                 match said {
                     .Ok(_) => {
@@ -397,6 +398,24 @@ test "save: only the file that was opened, and only one save at a time" {
     }
 }
 
+/// Another program writes the file while it is copied.
+layer LateCopier: FileCopier needs { std.sys.Fs } {
+    fn copy(from: str, to: str, _as_new: bool) fails { std.sys.IoError } {
+        std.sys.Fs.write(to, std.sys.Fs.read(from)?)?
+        std.sys.Fs.write(from, b"by others".to_vec())?
+    }
+    fn set_aside(_path: str) -> Option<str> { .None }
+}
+
+test "save: what another program has written meanwhile is not written over" {
+    provide { std.sim.SimDisk, std.sys.SimFs, LateCopier } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write_durable("/d/a.pdf", OLD, .Stable)?
+        assert match try save_update("/d/a.pdf", FileStamp.of("/d/a.pdf")?, MORE) { .Err(.Changed) => true, _ => false }
+        assert std.sys.Fs.read("/d/a.pdf")?.view_of().eq(b"by others") && !std.sys.Fs.exists(copy_name("/d/a.pdf"))?
+    }
+}
+
 /// Where a copy with the update goes, or why it goes nowhere. The document is as it was, and nothing is left over.
 priv fn copy_result(to: str, kind: CopyKind) -> (str, Option<SaveError>) needs { std.sys.Fs, FileCopier } fails { std.sys.IoError } {
     let opened = FileStamp.of("/d/a.pdf")?
@@ -434,6 +453,7 @@ test "save: any failure of the disk leaves no half copy, nor harms the file that
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: if eio { at } else { 0 }, space: if eio { 0 } else { OLD.len() + 7 + space } })
                 let said = try copy_update("/d/a.pdf", "/d/a.pdf", opened, MORE, "/d/b.pdf", .Over)
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                assert !std.sys.Fs.exists(copy_name("/d/b.pdf"))?
                 let now = std.sys.Fs.read("/d/b.pdf")?
                 if said is .Err(e) {
                     if e == .DiskFull { full += 1 }

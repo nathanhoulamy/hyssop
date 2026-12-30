@@ -204,36 +204,66 @@ fn start_engine(exe: str, path: str) -> std.sys.IoChild needs { std.sys.Process 
     std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Inherit, ..std.sys.SpawnOptions.piped() })?
 }
 
-test "pipe: an answer that does not fit the question is refused" {
+/// The header of an answer about page 7.
+priv fn head_of(what: u32, said: (u64, u64, u64)) -> Vec<u8> {
     let head = std.bytes.Bytes.new()
-    for v in [2u32, 7, 100, 50, most_packed(100, 50).to_u32(), 0xffffff, 0] { head.push_u32_le(v) }
-    let ask = Ask { what: 2, page: 7, side: 100 }
-    assert sound(ask, head.view_of())
-    assert !sound(Ask { what: 2, page: 8, side: 100 }, head.view_of())
-    assert !sound(Ask { what: 2, page: 7, side: 99 }, head.view_of())
-    assert !sound(Ask { what: 3, page: 7 }, head.view_of())
-    // the same page in other colours
-    assert !sound(Ask { what: 2, page: 7, side: 100, look: Look { kept: false } }, head.view_of())
-    head.put_u32_le(16, most_packed(100, 50).to_u32() + 1)
-    assert !sound(ask, head.view_of())
-    // a refusal comes alone, and there are only so many
-    for (refusal, bytes, good) in [(0u32, 500u32, true), (6, 0, true), (6, 500, false), (7, 0, false)] {
-        head.clear()
-        for v in [reader.engine.UPDATE, 0, refusal, 0, bytes, 0xffffff, 0] { head.push_u32_le(v) }
-        assert sound(Ask { what: reader.engine.UPDATE }, head.view_of()) == good
+    for v in [what, 7, said.0.to_u32(), said.1.to_u32(), said.2.to_u32(), 0xffffff, 0] { head.push_u32_le(v) }
+    head.view_of().to_vec()
+}
+
+test "pipe: an answer that does not fit the question is refused" {
+    let picture = most_packed(100, 50)
+    let locked = reader.engine.LOCKED
+    // for each question the most that is taken, as two numbers and the bytes, and what is more or does not agree
+    let answers: Vec<(u32, (u64, u64, u64), Vec<(u64, u64, u64)>)> = [
+        (reader.engine.DRAW, (100, 50, picture), [(101, 50, picture), (50, 101, picture), (100, 50, picture + 1)])
+        // beside a refusal there may be one of two seals
+        (reader.engine.PAGES, (1, 518, 16), [(1, 7, 16), (1, 519, 16), (1, 768, 16), (1, 0, 15), (MOST_PAGES + 1, 0, (MOST_PAGES + 1) * 16)])
+        // one that is locked has no pages
+        (reader.engine.PAGES, (0, locked, 0), [(1, locked, 16), (0, locked, 16), (0, locked + 1, 0)])
+        (reader.engine.TEXT, (2, 0, 48), [(2, 0, 47), (2, 1, 48), (MOST_LETTERS + 1, 0, (MOST_LETTERS + 1) * 24)])
+        (reader.engine.NOTED, (2, 0, 8), [(2, 0, 7), (MOST_PAGES + 1, 0, (MOST_PAGES + 1) * 4)])
+        (reader.engine.LINKS, (MOST_LINKS, 0, MOST_ANSWER), [(MOST_LINKS + 1, 0, 9), (1, 0, MOST_ANSWER + 1)])
+        (reader.engine.CHAPTERS, (MOST_CHAPTERS, 0, MOST_ANSWER), [(MOST_CHAPTERS + 1, 0, 9), (1, 0, MOST_ANSWER + 1)])
+        (reader.engine.LABELS, (MOST_PAGES, 0, MOST_ANSWER), [(MOST_PAGES + 1, 0, 9), (1, 0, MOST_ANSWER + 1)])
+        (reader.engine.ANNOTATIONS, (100_000, 0, MOST_ANSWER), [(100_001, 0, 9), (1, 1, 9), (1, 0, MOST_ANSWER + 1)])
+        // a refusal comes alone, and there are only so many
+        (reader.engine.UPDATE, (0, 500, MOST_ANSWER), [(0, 500, MOST_ANSWER + 1), (6, 0, 500), (7, 0, 0)])
+        (reader.engine.UPDATE, (6, 0, 0), [])
+        (reader.engine.UNLOCK, (1, 0, 0), [(2, 0, 0), (1, 1, 0), (1, 0, 9)])
+    ]
+    for (what, most, wrong) in answers {
+        let ask = Ask { what, page: 7, side: 100 }
+        assert sound(ask, head_of(what, most))
+        for w in wrong { assert !sound(ask, head_of(what, w)) }
+        // about another page, in other colours, or to another question
+        for other in [Ask { page: 8, ..ask }, Ask { look: Look { kept: false }, ..ask }, Ask { what: 99, ..ask }] { assert !sound(other, head_of(what, most)) }
     }
-    // beside a refusal there may be one of two seals
-    for (said, good) in [(0u32, true), (6, true), (7, false), (256, true), (518, true), (519, false), (768, false), (std.u32.MAX, false)] {
-        head.clear()
-        for v in [reader.engine.PAGES, 0, 1, said, 16, 0xffffff, 0] { head.push_u32_le(v) }
-        assert sound(Ask { what: reader.engine.PAGES }, head.view_of()) == good
+}
+
+test "pipe: numbers and letters that make no sense are left out" {
+    let o = std.bytes.Bytes.new()
+    for _i in 0..HEAD { o.push_byte(0) }
+    for (w, h) in [(300.0f64, 400.0f64), (std.f64.NAN, 400.0), (0.0, 400.0), (300.0, std.f64.INFINITY), (1.0, 101.0)] {
+        o.push_u64_le(w.to_bits())
+        o.push_u64_le(h.to_bits())
     }
-    // one that is locked has no pages, and a password opens or does not
-    for (what, a, b, bytes, good) in [(reader.engine.PAGES, 0u32, 65536u32, 0u32, true), (reader.engine.PAGES, 1, 65536, 16, false), (reader.engine.PAGES, 0, 65536, 16, false), (reader.engine.PAGES, 0, 65537, 0, false), (reader.engine.UNLOCK, 0, 0, 0, true), (reader.engine.UNLOCK, 1, 0, 0, true), (reader.engine.UNLOCK, 2, 0, 0, false), (reader.engine.UNLOCK, 1, 0, 9, false)] {
-        head.clear()
-        for v in [what, 0, a, b, bytes, 0xffffff, 0] { head.push_u32_le(v) }
-        assert sound(Ask { what }, head.view_of()) == good
+    assert page_sizes(Got { a: 5, bytes: move o }) == [(300.0, 400.0), USUAL_PAGE, USUAL_PAGE, USUAL_PAGE, USUAL_PAGE]
+    let p = std.bytes.Bytes.new()
+    for _i in 0..HEAD { p.push_byte(0) }
+    // the second stands nowhere, and the third is no letter
+    for (u, x) in [(97u32, 1.0f32), (98, std.f32.NAN), (0xd800, 1.0)] {
+        p.push_u32_le(u)
+        for v in [x, 2.0, 9.0, 9.0] { p.push_u32_le(v.to_bits()) }
+        p.push_u32_le(0)
     }
+    let text = text_of(Got { a: 3, bytes: move p }, true)
+    assert text.letters.len() == 1 && text.letters[0].u == 97
+    let q = std.bytes.Bytes.new()
+    for _i in 0..HEAD { q.push_byte(0) }
+    q.push_bytes(b"[]")
+    // as many as it says
+    assert annotations_of(Got { a: 0, bytes: q.clone() }) is .Some(_) && annotations_of(Got { a: 1, bytes: move q }) is .None
 }
 
 /// The bytes of a link as the engine writes them.
