@@ -220,11 +220,13 @@ fn App.holds(mut a: App, now: u64) -> bool {
     let (first, end) = a.tabs[a.at].in_view()
     let slides = a.presents()
     // a slide that was seen just now may have gone meanwhile, and never comes back empty
-    let goes_on = !slides && !a.tabs[a.at].renewed && !a.on_screen.slides && a.on_screen.tab == a.tabs[a.at].id && first < a.on_screen.end && a.on_screen.first < end
+    let goes_on = !slides && !a.tabs[a.at].renewed && !a.on_screen.slides && a.on_screen.tab == a.tabs[a.at].id && (a.tabs[a.at].is_empty() || first < a.on_screen.end && a.on_screen.first < end)
     if a.on_screen.tab != NO_TAB && !goes_on && !(slides && a.talk.black) && !a.tabs[a.at].is_there() {
         if a.held_since == 0 { a.held_since = now }
+        // no longer for the start page than between two keys, as what is typed needs its field
+        let longest = if a.tabs[a.at].is_empty() { FIRST_PAGE_NS } else { LONGEST_HOLD_NS }
         // a slide stays until the next one is there, however long that takes
-        if slides || now - a.held_since < LONGEST_HOLD_NS { return true }
+        if slides || now - a.held_since < longest { return true }
     }
     // what moves goes on from here
     if a.held_since > 0 { a.tabs[a.at].session.view.last_tick = 0 }
@@ -1115,6 +1117,12 @@ test "window: the last frame stays until there is something of the new place, bu
     a.on_screen.tab = 8
     a.tabs[0].sheets.all.push(Sheet { small: true, ..blank_sheet(1, 1) })
     assert !a.holds(1) && a.on_screen.tab == 7
+    // a new tab waits for its recent documents
+    a.open_empty()
+    assert a.holds(1) && !a.holds(1 + FIRST_PAGE_NS) && !a.holds(2 + FIRST_PAGE_NS)
+    a.on_screen.tab = 7
+    a.tabs[a.at].session.chooser.fill([], Picker.new([], MOST_MATCHES))
+    assert !a.holds(1)
 }
 
 test "window: the last frame stays until all that is seen of another version of the document is there" {

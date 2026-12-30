@@ -436,8 +436,10 @@ fn Tab.awaits_what_is_seen(tab: Tab) -> bool {
 /// room would see it get sharp.
 fn Tab.is_there(tab: Tab) -> bool {
     let view = tab.session.view
+    // the start page is as high as the list of recent documents, which comes a moment later
+    if tab.is_empty() { return !(tab.session.chooser.recent && tab.session.chooser.filling) }
     // a window has to be drawn once to know how large it is
-    if tab.is_empty() || view.width < SMALLEST_SIDE { return true }
+    if view.width < SMALLEST_SIDE { return true }
     if view.pages.len() == 0 { return tab.session.message is .Some(_) || tab.lock != .Open }
     let (first, end) = view.visible()
     for n in first..end { if !(tab.sheets.is_there(n) && (!view.fitted || tab.sheets.has_large(n))) && tab.first_drawing(n) is .Some(_) { return false } }
