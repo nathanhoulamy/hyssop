@@ -20,8 +20,8 @@ shareable extern service Probe {
     fn wake_later(ms: u32) = "shell_wake_later";
 }
 
-const SETTLING_NS: u64 = 500_000_000
-const BETWEEN_KEYS_NS: u64 = 150_000_000
+const SETTLING_NS: u64 = 100_000_000
+const BETWEEN_KEYS_NS: u64 = 50_000_000
 /// Keys go on after so long, whether the documents are found or not.
 const LONGEST_LOOK_NS: u64 = 2_000_000_000
 const MOST_FRAMES: u64 = 65536
