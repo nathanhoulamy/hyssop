@@ -13,7 +13,7 @@ General:
 
 - **Unsaved changes**: when you close a document with unsaved highlights or notes, Hyssop asks whether to save them (the default), saves them or discards them. Before the first save into a signed PDF it always asks, and if saving fails, the document stays open
 - **Open documents in**: a new tab (the default), the current tab or a new window, which has a process of its own. A document that is already open is shown, and an empty tab is always used first
-- **Resume where you left off**: documents reopen at the last page you read. On by default. Hyssop remembers the last 1000 documents
+- **Resume where you left off**: documents reopen at the last page you read. On by default. Hyssop remembers the last 1000 documents. If you turn this off, they open at the first page, but still appear in a new tab and in **File > Open Recent**
 - **Keyboard shortcuts**: `Edit…` opens the file with your own keys, see [keys.md](keys.md#your-own-keys)
 - **Default PDF reader**: opens all PDFs in Hyssop
 - **Command-line tool**: installs the [`hyssop` command](#the-command-line)

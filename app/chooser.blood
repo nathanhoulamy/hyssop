@@ -143,6 +143,12 @@ priv fn Chooser.look_up(mut c: Chooser) {
     c.top = 0.0
 }
 
+/// Nothing to choose from until the rows come, which may take the reader a while.
+fn Chooser.empty(mut c: Chooser) {
+    c.fill([], Picker.new([], MOST_MATCHES))
+    c.filling = true
+}
+
 fn Chooser.look_for(mut c: Chooser, query: str) {
     c.picker.look_for(query)
     c.at = if c.picker.words.len() == 0 { c.start } else { 0 }
@@ -345,7 +351,8 @@ fn Session.wanted_for_notes(s: Session, asked: Vec<Need>, most: u64) -> Vec<Need
     out
 }
 
-priv fn Session.is_listing_notes(s: Session) -> bool { s.chooser.filling && s.chooser.listing is .Some(.Notes) }
+/// The list of notes grows with the answers of the engine. That of documents comes at once, and wakes the window.
+fn Session.is_listing_notes(s: Session) -> bool { s.chooser.filling && s.chooser.listing is .Some(.Notes) }
 
 /// Lists the notes of the pages that are here, up to the first one that is not.
 fn Session.list_notes(mut s: Session) {

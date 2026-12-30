@@ -12,6 +12,7 @@ shareable extern service Documents {
     fn accept() = "shell_accept_documents";
     fn find(asks: bool, mut out: [u8]) -> u64 = "shell_find_documents";
     fn recent(mut out: [u8]) -> u64 = "shell_recent_documents";
+    fn wake() = "shell_wake";
     fn open(path: [u8]) = "shell_open_document";
 }
 

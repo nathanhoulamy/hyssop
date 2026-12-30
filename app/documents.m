@@ -52,6 +52,9 @@ void wake_window(void) {
         windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:YES];
 }
 
+// From any thread.
+void shell_wake(void) { @autoreleasepool { wake_window(); } }
+
 void bring_documents(NSArray<NSURL *> *files) {
     if (!g_arrived) g_arrived = [NSMutableArray array];
     for (NSURL *file in files) if (file.fileURL) [g_arrived addObject:file.path];
@@ -186,7 +189,11 @@ static void ask_for_folders(void) {
 uint64_t shell_find_documents(bool asks, uint8_t *out, size_t cap) {
     @autoreleasepool {
         NSMutableArray<NSString *> *check = list_of_check();
-        if (check) return take(check, out, cap);
+        if (check) {
+            // as if macOS asked the reader for so long
+            if (asks) sleep((unsigned)[NSProcessInfo.processInfo.environment[@"HYSSOP_CHECK_ACCESS"] intValue]);
+            return take(check, out, cap);
+        }
         if (asks) ask_for_folders();
         NSArray *order = @[(id)kMDItemLastUsedDate, (id)kMDItemContentModificationDate];
         MDQueryRef query = MDQueryCreate(NULL, CFSTR("kMDItemContentType == 'com.adobe.pdf'"), NULL, (__bridge CFArrayRef)order);

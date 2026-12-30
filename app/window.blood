@@ -2,6 +2,7 @@
 namespace reader
 
 shareable extern service Mac {
+    fn leave() = "shell_leave";
     fn return_memory() = "shell_return_memory";
     fn hide_buttons() = "shell_hide_buttons";
     fn show_buttons(on: bool, lower: f64) = "shell_show_buttons";
@@ -147,8 +148,9 @@ fn App.take_reply(mut a: App, mut sh: ui.Window, home: str, move told: Told) nee
             let there = shortened(to, home)
             a.fail_to_write(i, if why == .There { "$there already exists. Use :w! $there to replace it" } else if kind == .Print { why.told().replace("Not saved:", "Not printed:") } else { why.told() })
         }
-        .Documents { rows, picker } => {
-            if a.tabs[i].session.chooser.listing is .Some(.Documents) { a.tabs[i].session.chooser.fill(move rows, move picker) }
+        .Documents { rows, picker, recent } => {
+            // the reader may have gone to the other list meanwhile
+            if a.tabs[i].session.chooser.listing is .Some(.Documents) && a.tabs[i].session.chooser.recent == recent { a.tabs[i].session.chooser.fill(move rows, move picker) }
             a.tabs[i].changed = true
         }
     }
@@ -530,8 +532,7 @@ fn App.copy_seen(mut a: App, move path: str) {
 /// Asks whether to save before a document is closed, or whether to do so in a signed one, and does what the reader has answered.
 fn App.ask_to_save(mut a: App) needs { Defaults } {
     let answer = Defaults.take_answer()
-    a.go_on_with_list(answer)
-    a.take_answer(answer)
+    if answer == ANSWER_CONTINUE || answer == ANSWER_NOT_NOW { a.go_on_with_list(answer == ANSWER_CONTINUE) } else { a.take_answer(answer) }
     // one question after the other
     if a.to_ask && a.explaining is .None {
         a.to_ask = false
@@ -546,20 +547,20 @@ fn App.explain_access(mut a: App) needs { Defaults } {
         a.tabs[a.at].session.chooser.asks_macos = .Some(true)
         return
     }
-    a.tabs[a.at].session.chooser.to_find = false
-    if a.explaining is .None { Defaults.explain_access() }
+    // another question may be there, and then this one comes after it
+    if a.explaining is .Some(_) || !Defaults.explain_access() { return }
     a.explaining = .Some(a.tabs[a.at].id)
+    a.tabs[a.at].session.chooser.empty()
+    a.changed = true
 }
 
 /// Without the folders the list has what can be seen anyway.
-fn App.go_on_with_list(mut a: App, answer: u32) {
-    if answer != ANSWER_CONTINUE && answer != ANSWER_NOT_NOW { return }
+fn App.go_on_with_list(mut a: App, may_ask: bool) {
     let id = a.explaining ?? return
     a.explaining = .None
     let i = tab_with(a.tabs, id) ?? return
     if !(a.tabs[i].session.chooser.listing is .Some(.Documents)) || a.tabs[i].session.chooser.recent { return }
-    a.tabs[i].session.chooser.asks_macos = .Some(answer == ANSWER_CONTINUE)
-    a.tabs[i].session.chooser.to_find = true
+    a.tabs[i].session.chooser.asks_macos = .Some(may_ask)
 }
 
 /// Lets go of the tabs that were closed.
@@ -619,30 +620,36 @@ fn open(paths: Vec<str>, move bench: Bench) -> u8 needs { ui.WindowHost, ui.desk
     let home = std.sys.Env.var("HOME") ?? ""
     let work = std.sync.Channel.unbounded<Work>()
     let replies = std.sync.Channel.unbounded<Told>()
-    let lookups = std.sync.Channel.unbounded<Lookup>()
+    let (lookups, recents) = (std.sync.Channel.unbounded<Lookup>(), std.sync.Channel.unbounded<Lookup>())
     let a = App { tabs: [Tab.blank()] }
     a.arrive()
     a.open_all([file_at(path, home) ?? path.clone() for path in paths], .Tab)
     let opened = false
     scope {
         let engines = fork { run_engines(exe, work, replies) }
-        let finding = fork { find_documents(home, lookups, replies) }
+        let finding = fork { find_documents(home, false, lookups, replies) }
+        let recalling = fork { find_documents(home, true, recents, replies) }
         // the engine has read the document by the time there is a window
         if !a.tabs[a.at].is_empty() { a.tabs[a.at].ask(work, Ask { what: reader.engine.PAGES }) }
-        opened = show(move a, home, work, lookups, replies, move bench)
+        opened = show(move a, home, work, lookups, recents, replies, move bench)
         work.close()
         lookups.close()
+        recents.close()
         std.tasks.Task.join_ok(move engines)
+        // the others may be waiting for a question of macOS or for a server, and have nothing to finish
+        if opened { Mac.leave() }
+        std.tasks.Task.join_ok(move recalling)
         std.tasks.Task.join_ok(move finding)
     }
     std.sync.Channel.release(move lookups)
+    std.sync.Channel.release(move recents)
     std.sync.Channel.release(move work)
     std.sync.Channel.release(move replies)
     if opened { 0 } else { 1 }
 }
 
 /// Opens the window and stays in it. False if there is none.
-priv fn show(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.Channel<Lookup>, replies: std.sync.Channel<Told>, move bench: Bench) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock, Mac, Probe, Documents, Menus, Printing, Editor, Defaults } {
+priv fn show(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.Channel<Lookup>, recents: std.sync.Channel<Lookup>, replies: std.sync.Channel<Told>, move bench: Bench) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock, Mac, Probe, Documents, Menus, Printing, Editor, Defaults } {
     bench.prepare()
     Documents.accept()
     Mac.need_no_autofill()
@@ -659,7 +666,7 @@ priv fn show(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.
     if keys_path() is .Some(path) { Mac.watch_files(std.bytes.of_str(std.path.parent(path) ?? "/")) }
     if defaults_domain(bench.on) is .Some(domain) { Defaults.offer(std.bytes.of_str(domain)) }
     let w = ui.Scene.open<Msg>(64, WINDOW_WIDTH, WINDOW_HEIGHT)
-    run(move a, home, work, lookups, replies, mut sh, mut w, move bench)
+    run(move a, home, work, lookups, recents, replies, mut sh, mut w, move bench)
     sh.close()
     true
 }
@@ -671,7 +678,7 @@ priv fn size_at_first(sh: ui.Window) -> Option<ui.Rect> needs { ui.WindowHost } 
     if size.w == 0 { .None } else { .Some(ui.Rect { x: 0.0, y: 0.0, w: size.w.to_f32() / scale, h: size.h.to_f32() / scale }) }
 }
 
-fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.Channel<Lookup>, replies: std.sync.Channel<Told>, mut sh: ui.Window, mut w: ui.Scene<Msg>, move bench: Bench) needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock, Mac, Probe, Documents, Menus, Printing, Editor, Defaults } {
+fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.Channel<Lookup>, recents: std.sync.Channel<Lookup>, replies: std.sync.Channel<Told>, mut sh: ui.Window, mut w: ui.Scene<Msg>, move bench: Bench) needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock, Mac, Probe, Documents, Menus, Printing, Editor, Defaults } {
     let (bindings, complaint) = read_bindings()
     a.keymap = Keymap { bindings }
     a.build_menus()
@@ -736,12 +743,12 @@ fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.C
             a.tabs[i].send_copy(work, home)
         }
         a.explain_access()
-        a.tabs[a.at].send_errands(work, lookups)
+        a.tabs[a.at].send_errands(work, lookups, recents)
         let until = std.perf.now_ns() + FIRST_PAGE_NS
         while a.on_screen.tab == NO_TAB && a.tabs[a.at].awaits_what_is_seen() {
             let told = replies.recv_timeout(until.saturating_sub(std.perf.now_ns())).ok() ?? break
             a.take_reply(mut sh, home, move told)
-            a.tabs[a.at].send_errands(work, lookups)
+            a.tabs[a.at].send_errands(work, lookups, recents)
         }
         a.open_prompt()
         a.tabs[a.at].scroll_to_pointer()
@@ -794,7 +801,7 @@ fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.C
         // ponytail: the answers of the engine are looked for, not announced; an event from its thread would save those turns
         let saving = false
         for tab in a.tabs { saving = saving || tab.session.notebook.saving || tab.copies() || tab.asked is .Some(_) }
-        let wait: u64 = if scrolls { 20 } else if uploading || searching || choosing || a.to_pick || a.to_place { 0 } else if held || a.tabs[a.at].asked_beside.len() > 0 { 1 } else if a.explaining is .None && a.tabs[a.at].session.chooser.filling || saving || bench.on && !bench.pace.still { 4 } else if moving || sh.has_pending_submit() { 20 } else if drew { 4 } else { a.rests_for() }
+        let wait: u64 = if scrolls { 20 } else if uploading || searching || choosing || a.to_pick || a.to_place { 0 } else if held || a.tabs[a.at].asked_beside.len() > 0 { 1 } else if a.tabs[a.at].session.is_listing_notes() || saving || bench.on && !bench.pace.still { 4 } else if moving || sh.has_pending_submit() { 20 } else if drew { 4 } else { a.rests_for() }
         a.show_menus()
         let more = true
         while more {

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 shows = "--list" in sys.argv
@@ -144,6 +145,10 @@ try:
     said = type_keys(LIST, one)
     check("Appearance and Tab Bar Position are kept, and what is on moves with them", Menu(said).on() == ["Dark", "Left"], said)
     forget(False)
+    type_keys("G", one)
+    said = type_keys("\r" + LIST)
+    check("documents are remembered without going on where they were left", "|one.pdf|" in said.rsplit("menu Window", 1)[1] and re.findall(r"page (\d+)", said)[-1] == "1", said)
+    forget(False)
 
     said = type_keys(cmd("f") + "some words\r" + cmd("g") * 2 + cmd("G"), one)
     check("Cmd-F opens the field, and Cmd-G and Shift-Cmd-G go from match to match", re.findall(r"^(?:13|57\d+) -> .*?: (\d+) of", said, re.M) == ["1", "2", "3", "2"], said)
@@ -180,6 +185,13 @@ try:
     subprocess.run(["defaults", "delete", domain, "accessExplained"], capture_output=True)
     opened = [len(re.findall("says: File not found: /a/first.pdf", type_keys(keys, **access))) for keys in ("first\r", "first\u21e5\r", "first\u21e5\u21e5\r")]
     check("Tab goes from the recent documents to all, and back, with what was typed", opened == [1, 0, 1], opened)
+
+    # macOS asks for half a minute: meanwhile there are the recent ones, and the end
+    subprocess.run(["defaults", "delete", domain, "accessExplained"], capture_output=True)
+    type_keys("G", one)
+    slow, began = {"HYSSOP_CHECK_ACCESS": "30", "HYSSOP_CHECK_LIST": "/a/first.pdf"}, time.time()
+    said = type_keys("\u21e5\r\u21e5\r", **slow)
+    check("the recent documents are there while macOS asks, and it quits then", "File not found: /a/first.pdf" in said and time.time() - began < 15, (time.time() - began, said))
 
     said = type_keys("k", one)
     check("and keeps where the reader stopped", int(re.search(r"page (\d+)", said)[1]) > 1, said)

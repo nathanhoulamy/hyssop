@@ -19,7 +19,7 @@ enum Reply {
     /// Where the copy is, or where it was to go. One that is to be printed comes with the password of the document.
     Copied { to: str, kind: CopyKind, password: Vec<u8> }
     NotCopied { to: str, kind: CopyKind, why: SaveError }
-    Documents { rows: Vec<Row>, picker: Picker }
+    Documents { rows: Vec<Row>, picker: Picker, recent: bool }
 }
 
 /// To one tab, which may be gone by then.
@@ -113,16 +113,18 @@ fn run_errands(exe: str, tab: u64, paths: std.sync.Channel<str>, doors: std.sync
     std.sync.Channel.release(move errands)
 }
 
-/// The documents that a tab wants to list: all of this Mac, for which macOS may ask the reader if `asks`, or those that were read here.
+/// A tab wants to list documents. macOS may ask the reader for the folders of all of them if `asks`.
 @derive(Copy)
-struct Lookup { tab: u64, recent: bool, asks: bool }
+struct Lookup { tab: u64, asks: bool }
 
-/// Looks for the documents each time a tab asks, until nobody can ask any more. The rows are made ready here, as there may be
-/// tens of thousands.
-fn find_documents(home: str, asks: std.sync.Channel<Lookup>, replies: std.sync.Channel<Told>) needs { Documents } {
+/// Looks for the documents each time a tab asks, until nobody can ask any more: for the `recent` ones, that were read here, on another
+/// thread than for all of this Mac, which waits while macOS asks the reader. The rows are made ready here, as there may be tens of
+/// thousands.
+fn find_documents(home: str, recent: bool, asks: std.sync.Channel<Lookup>, replies: std.sync.Channel<Told>) needs { Documents } {
     while (try asks.recv()) is .Ok(ask) {
-        let paths = if ask.recent { recent_documents(home) } else { found_documents(home, ask.asks) }
-        let _ = replies.try_send(Told { tab: ask.tab, reply: Reply.Documents { rows: [Row.of_document(path) for path in paths], picker: Picker.new(paths, MOST_MATCHES) } })
+        let paths = if recent { recent_documents(home) } else { found_documents(home, ask.asks) }
+        let _ = replies.try_send(Told { tab: ask.tab, reply: Reply.Documents { rows: [Row.of_document(path) for path in paths], picker: Picker.new(paths, MOST_MATCHES), recent } })
+        Documents.wake()
     }
 }
 

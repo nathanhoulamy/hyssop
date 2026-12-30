@@ -175,10 +175,14 @@ fn Tab.send_copy(mut tab: Tab, work: std.sync.Channel<Work>, home: str) needs { 
 fn Tab.copies(tab: Tab) -> bool { tab.copying || tab.to_copy is .Some(_) }
 
 /// Hands over what has to be done elsewhere for the tab that is seen. The first errand starts its engine.
-fn Tab.send_errands(mut tab: Tab, work: std.sync.Channel<Work>, lookups: std.sync.Channel<Lookup>) {
+fn Tab.send_errands(mut tab: Tab, work: std.sync.Channel<Work>, lookups: std.sync.Channel<Lookup>, recents: std.sync.Channel<Lookup>) {
     if tab.session.chooser.to_find {
-        tab.session.chooser.to_find = false
-        let _ = lookups.try_send(Lookup { tab: tab.id, recent: tab.session.chooser.recent, asks: tab.session.chooser.asks_macos ?? false })
+        // that of all documents waits until the reader knows what macOS will ask
+        let asks: Option<bool> = if tab.session.chooser.recent { .Some(false) } else { tab.session.chooser.asks_macos }
+        if asks is .Some(asks) {
+            tab.session.chooser.to_find = false
+            let _ = if tab.session.chooser.recent { recents.try_send(Lookup { tab: tab.id, asks }) } else { lookups.try_send(Lookup { tab: tab.id, asks }) }
+        }
     }
     if tab.is_empty() { return }
     if !tab.begun {

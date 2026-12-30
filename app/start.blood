@@ -114,23 +114,36 @@ test "start: it lists what was read here, and all of this Mac when that is asked
 }
 
 test "start: the list of all documents waits for the answer to the word on access" {
-    for (answer, asks) in [(ANSWER_CONTINUE, true), (ANSWER_NOT_NOW, false)] {
+    for may_ask in [true, false] {
         let a = App { tabs: [Tab.blank()] }
+        let (lookups, recents) = (std.sync.Channel.unbounded<Lookup>(), std.sync.Channel.unbounded<Lookup>())
+        let work = std.sync.Channel.unbounded<Work>()
+        a.tabs[0].send_errands(work, lookups, recents)
+        assert recents.try_recv().ok() is .Some(_) && lookups.try_recv().ok() is .None
         a.obey(.Documents)
-        a.tabs[0].session.chooser.to_find = false
         a.explaining = .Some(a.tabs[0].id)
-        for other in [0u32, ANSWER_SAVE, ANSWER_CANCEL] {
-            a.go_on_with_list(other)
-            assert a.explaining is .Some(_) && !a.tabs[0].session.chooser.to_find
+        a.tabs[0].send_errands(work, lookups, recents)
+        assert lookups.try_recv().ok() is .None && a.tabs[0].session.chooser.to_find
+        // the answer to another question says nothing about it, and this one nothing about the others
+        a.take_answer(ANSWER_CANCEL)
+        assert a.explaining is .Some(_)
+        a.go_on_with_list(may_ask)
+        a.tabs[0].send_errands(work, lookups, recents)
+        assert a.explaining is .None && lookups.try_recv().ok() is .Some(lookup) && lookup.asks == may_ask
+        assert recents.try_recv().ok() is .None && a.tabs[0].session.chooser.filling
+        std.sync.Channel.release(move lookups)
+        std.sync.Channel.release(move recents)
+        std.sync.Channel.release(move work)
+    }
+}
+
+test "start: rows for the list that was left are not taken" {
+    provide { Printing, ui.WindowHost } {
+        let (a, sh) = (App { tabs: [Tab.blank()] }, ui.Window.headless(.Dark))
+        for (recent, rows) in [(false, 0u64), (true, 1)] {
+            a.take_reply(mut sh, "", Told { tab: a.tabs[0].id, reply: Reply.Documents { rows: [Row.of_document("/a.pdf")], picker: Picker.new(["/a.pdf"], MOST_MATCHES), recent } })
+            assert a.tabs[0].session.chooser.rows.len() == rows && a.tabs[0].session.chooser.filling == !recent
         }
-        a.go_on_with_list(answer)
-        assert a.explaining is .None && a.tabs[0].session.chooser.to_find && a.tabs[0].session.chooser.asks_macos == .Some(asks)
-        // a list that has gone meanwhile stays away
-        a.tabs[0].session.choose_recent()
-        a.tabs[0].session.chooser.to_find = false
-        a.explaining = .Some(a.tabs[0].id)
-        a.go_on_with_list(answer)
-        assert !a.tabs[0].session.chooser.to_find
     }
 }
 

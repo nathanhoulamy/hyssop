@@ -110,7 +110,7 @@ The search bar shows the number of the match and how many there are. Search igno
 |---|---|
 | `gO` | table of contents, or the headings if the PDF has none |
 | `gh` | highlights and notes |
-| `gf` `:e` | PDFs on your Mac, the last used first |
+| `gf` `:e` | PDFs on your Mac, the last used first; `Tab` for the recent ones |
 
 Type a few letters to filter the list, as in fzf. Move with the arrow keys, `Ctrl-n` `Ctrl-p`, `Ctrl-j` `Ctrl-k` or the pointer. Press `Enter` or click to choose, or `Esc` to close the list and stay where you were.
 

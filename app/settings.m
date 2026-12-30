@@ -49,6 +49,12 @@ bool shell_settle_settings(void) {
     @autoreleasepool { return [g_store synchronize]; }
 }
 
+// The end of the application, whatever its other threads wait for.
+void shell_leave(void) {
+    shell_settle_settings();
+    exit(0);
+}
+
 // The names of all that is stored, with a 0 between them.
 uint64_t shell_setting_names(uint8_t *out, size_t cap) {
     @autoreleasepool { return g_domain ? put([[g_store persistentDomainForName:g_domain].allKeys componentsJoinedByString:@"\0"], out, cap) : 0; }
@@ -67,7 +73,8 @@ void shell_edit_text(const uint8_t *path, size_t n) {
 
 // The documents that were closed last are those with a bookmark, for which `bookmark.blood` says what is stored: the time comes last.
 // To forget them keeps where the reader stopped in each, and only says since when they count.
-// ponytail: it asks for ten files whether they are there; one on a server that does not answer would keep the menu waiting.
+// ponytail: it asks for as many files whether they are there; one on a server that does not answer would keep the menu waiting, and
+// the start page, which has a thread of its own for it.
 static NSString *const BOOKMARK = @"stopped ", *const FORGOTTEN = @"recentForgotten";
 NSArray<NSString *> *recent_documents(NSUInteger most) {
     NSDictionary<NSString *, id> *all = g_domain ? [g_store persistentDomainForName:g_domain] : @{};
@@ -703,16 +710,17 @@ void shell_ask_to_save(const uint8_t *document, size_t n) {
     }
 }
 
-// Before macOS asks for one folder after the other.
-void shell_explain_access(void) {
+// Before macOS asks for one folder after the other. False if another question is there.
+bool shell_explain_access(void) {
     @autoreleasepool {
-        if (g_question) return;
+        if (g_question) return false;
         g_question = [NSAlert new];
         g_question.messageText = @"Allow Hyssop to find your PDFs?";
         g_question.informativeText = @"To list the PDFs on your Mac, Hyssop needs access to the folders where you keep them. macOS will ask you about Documents, Downloads, Desktop and iCloud Drive, one at a time.\n\nYou can change this later in System Settings.";
         [g_question addButtonWithTitle:@"Continue"];
         [g_question addButtonWithTitle:@"Not Now"].keyEquivalent = @"\033";
         put_question(6, 7, 7);
+        return true;
     }
 }
 void shell_ask_about_seal(bool certified) {

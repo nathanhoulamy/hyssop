@@ -18,7 +18,7 @@ shareable extern service Defaults {
     fn ask_to_save(document: [u8]) = "shell_ask_to_save";
     fn ask_about_seal(certified: bool) = "shell_ask_about_seal";
     fn has_explained_access() -> bool = "shell_has_explained_access";
-    fn explain_access() = "shell_explain_access";
+    fn explain_access() -> bool = "shell_explain_access";
     fn take_answer() -> u32 = "shell_take_answer";
     fn edit(path: [u8]) = "shell_edit_text";
 }
