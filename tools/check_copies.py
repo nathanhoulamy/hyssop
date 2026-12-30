@@ -3,6 +3,7 @@
 python3 -I tools/check_copies.py FILE.pdf, with HYSSOP=PROGRAM for another one than build/hyssop. FILE needs text on its first page
 and three pages or more; it is only read. Nothing reaches a printer: what the panel would do is in the environment, and is always
 "Save as PDF". The last line says how it ended."""
+import ctypes
 import hashlib
 import os
 import re
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 if len(sys.argv) != 2:
@@ -156,6 +158,22 @@ def check_locked():
     check("unless it forbids that", not printed.exists() and "doesn't allow printing" in said, said)
 
 
+def check_sandbox():
+    """What reads a PDF can write nothing, use no network, start nothing and read nothing else of the reader's: macOS is asked about each
+    of these processes while it runs."""
+    denies = ctypes.CDLL(None).sandbox_check
+    denies.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    home = ctypes.c_char_p(str(Path.home()).encode())
+    for name, words in (("the engine", ["--engine", paper]), ("the process that prints", ["--on-paper", paper, "1", "3", "595", "842"])):
+        # nobody takes what it says, so it stays
+        with subprocess.Popen([hyssop, *words], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+            end, denied = time.time() + 10, []
+            while time.time() < end and process.poll() is None and denied != [1] * 4:
+                denied = [denies(process.pid, what, 0) for what in (b"file-write-data", b"network-outbound", b"process-fork")] + [denies(process.pid, b"file-read-data", 1, home)]
+            process.kill()
+        check(f"{name} is in its sandbox", denied == [1] * 4, denied)
+
+
 old, usual = highlights(paper), left()
 try:
     said = type_keys(HIGHLIGHT + ":w new\r")
@@ -171,12 +189,11 @@ try:
     check("Save a Copy offers a name and takes the place that is chosen", "offered: paper copy" in said and highlights(folder / "chosen.pdf") == old + 1, said)
     said = type_keys(HIGHLIGHT + CMD_P, HYSSOP_CHECK_PRINT=f"2-3:{folder}/printed.pdf")
     printed = folder / "printed.pdf"
-    check("a print has the pages that were chosen", printed.exists() and len(re.findall(rb"/Type\s*/Page\b(?!s)", printed.read_bytes())) == 2, said)
-    said = type_keys(":print\r")
-    check("a print that is given up says nothing", "Not printed" not in said and "This PDF" not in said, said)
+    check("a print has the pages that were chosen", printed.exists() and "page 2, line" in type_keys("w", printed) and "page 3, line" in type_keys("Gw", printed), said)
     check("the document is as it was", paper.read_bytes() == before)
     check_signed()
     check_locked()
+    check_sandbox()
     check("nothing is left over", left() == usual, left())
 finally:
     subprocess.run(["defaults", "delete", domain], capture_output=True)

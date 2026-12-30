@@ -5,6 +5,7 @@ ended."""
 import hashlib
 import os
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -232,7 +233,24 @@ def check_changes():
     check("but one by others after a save is loaded", "22" in told[-1], told[-2:])
 
 
+def engines():
+    """Only those of the window that this check has started."""
+    window = subprocess.run(["pgrep", "-f", work.name], capture_output=True, text=True).stdout.split()
+    return subprocess.run(["pgrep", "-P", ",".join(window), "-f", "--", "--engine"], capture_output=True, text=True).stdout.split()
+
+
 def check_odd_moments():
+    paper.write_bytes(document("11"))
+    killed = []
+
+    def kill_engine():
+        killed.extend(engines())
+        for engine in killed:
+            os.kill(int(engine), signal.SIGKILL)
+    # what it was asked first gets no answer
+    told = run(f"w{WAIT}5G{WAIT}3Gw", kill_engine)
+    check("an engine that dies is started again", len(killed) == 1 and "page3 line0" in told[-1], (killed, told))
+
     paper.write_bytes(document("11", locked=True))
     told = run(f"a{ENTER}3Gw{WAIT}w", lambda: replace(document("22", locked=True)))
     check("the password is not asked for twice", "page3 line0 22" in told[-1], told[-2:])
@@ -248,14 +266,12 @@ def check_odd_moments():
 
     def keep_writing():
         nonlocal most
-        me = subprocess.run(["pgrep", "-f", work.name], capture_output=True, text=True).stdout.split()
         end = time.monotonic() + 3
         while time.monotonic() < end:
             for k in range(100):
                 paper.write_bytes(document(f"{k:02}", pages=2))
                 time.sleep(0.005)
-            engines = subprocess.run(["pgrep", "-P", ",".join(me), "-f", "--", "--engine"], capture_output=True, text=True).stdout.split()
-            most = max(most, len(engines))
+            most = max(most, len(engines()))
         replace(document("44"))
     # the last version comes after three seconds and more
     told = run(f"w{WAIT}w{chr(0xE200 + 60)}w", keep_writing)
