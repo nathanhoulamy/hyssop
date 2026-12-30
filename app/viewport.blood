@@ -346,6 +346,19 @@ fn Viewport.go(mut v: Viewport, page: u64, y: f64) {
     let _ = v.settle()
 }
 
+/// Takes the pages of another version of the document, and stays at the same place of the same page, or at the last one if there are not so
+/// many any more. What moves goes on.
+fn Viewport.renew(mut v: Viewport, move pages: Vec<(f64, f64)>) {
+    // of a page with another size, as far down as before for its height
+    let down = v.offset / v.height_with_gap(v.page)
+    let gone = v.page >= pages.len()
+    v.pages = move pages
+    if gone { v.page = v.pages.len() - 1 }
+    v.offset = if gone { 0.0 } else { down * v.height_with_gap(v.page) }
+    v.pan(0.0)
+    let _ = v.settle()
+}
+
 /// Starts to move so that a box of a page, in points, ends inside the window, with a part of it as margin.
 fn Viewport.reveal(mut v: Viewport, page: u64, box: [f32; 4], margin: f64) {
     let scale = v.page_scale(page)
@@ -452,6 +465,23 @@ test "viewport: the place stays when the gap changes, at the beginning, in a pag
     let v = three_pages()
     let _ = v.resize(100.0, 150.0, 1.0, 1.0)
     assert v.top_of(1) == 200.0 + GAP
+}
+
+test "viewport: another version of the document shows the same place of the same page, or the last one" {
+    let v = three_pages()
+    v.go(1, 30.0)
+    v.left = 9.0
+    v.renew([(100.0, 200.0), (100.0, 200.0), (100.0, 200.0), (100.0, 200.0)])
+    assert v.page == 1 && v.offset == 30.0 && v.left == 9.0
+    let part = v.offset / v.height_with_gap(1)
+    v.renew([(100.0, 200.0), (200.0, 900.0)])
+    assert v.page == 1 && std.f64.abs(v.offset / v.height_with_gap(1) - part) < 1e-9 && v.offset != 30.0
+    v.renew([(100.0, 200.0)])
+    assert v.page == 0 && v.offset == 0.0
+    // what was near the end does not leave the window empty
+    v.go(0, 999.0)
+    v.renew([(100.0, 160.0)])
+    assert v.top_of(0) + v.height_with_gap(0) == v.height
 }
 
 test "viewport: a height of the window is a place of a page, and back" {

@@ -88,6 +88,8 @@ enum Order {
     /// Slides, or the end of them.
     Present
     Open { path: str }
+    /// What the file is now, without what is not saved.
+    Reload
     Unknown { line: str }
 }
 
@@ -105,6 +107,7 @@ fn order_of(said: str) -> Order {
     if line == "qa" || line == "qall" { return Order.Quit { anyway: false } }
     if line == "qa!" || line == "qall!" { return Order.Quit { anyway: true } }
     if line == "e" || line == "edit" { return .Documents }
+    if line == "e!" || line == "edit!" { return .Reload }
     for word in ["tabnew", "tabe", "tabedit"] {
         if line == word { return .NewTab }
         if line.starts_with("$word ") { return Order.OpenInTab { path: line[word.len + 1..line.len].trim() } }
@@ -148,5 +151,6 @@ test "prompt: what a line means" {
     assert order_of("print") is .Print && order_of("w ") is .Save && order_of("w!") is .SaveAnyway && order_of("write! ") is .SaveAnyway
     assert order_of("12") is .GoToPage { number } && number == 12
     assert order_of("e ") is .Documents && order_of("e ~/a b.pdf ") is .Open { path } && path == "~/a b.pdf"
+    assert order_of("e!") is .Reload && order_of("edit!") is .Reload
     assert order_of("12x") is .Unknown { line } && line == "12x"
 }

@@ -12,8 +12,10 @@ shareable extern service Shell {
 }
 
 /// Answers with the number of pages in `a`, in `b` why annotations cannot be saved (a `Refusal`, or 0) plus what a save would take
-/// from the document (a `Seal`, or 0), and the width and height of each page in points, as f64. Or with only `LOCKED` in `b`.
+/// from the document (a `Seal`, or 0), and the width and height of each page in points, as f64. Or with only `LOCKED` in `b`. If it is
+/// asked with `IF_WHOLE` as the side, a file that is still being written has no pages.
 pub const PAGES: u32 = 1
+pub const IF_WHOLE: u64 = 1
 /// Answers with the pixels, `a` by `b`, packed as in `packed`: the ink in the colours of the look, over clear paper.
 pub const DRAW: u32 = 2
 /// Answers with `a` letters of 24 bytes: the character, its box in points as four f32, and its place in the content.
@@ -190,6 +192,20 @@ fn from_header(file: [u8]) -> [u8] {
     if at < head.len() { file[at..] } else { file }
 }
 
+/// Whether the file has the end that every PDF has in its last lines. One that somebody writes has it last.
+fn is_whole(file: [u8]) -> bool {
+    let end = file[file.len().saturating_sub(1024)..]
+    std.bytes.find(end, 0, end.len(), b"%%EOF") < end.len()
+}
+
+test "engine: a file without its end is not whole" {
+    assert is_whole(b"%PDF-1.4 1 0 obj %%EOF\r\n") && !is_whole(b"%PDF-1.4 1 0 obj %%EO") && !is_whole(b"")
+    // the end of an older version, or of the first page of a file for the web
+    let longer: Vec<u8> = b"%PDF-1.4 %%EOF".to_vec()
+    for _i in 0..1024 { longer.push(' ') }
+    assert !is_whole(longer)
+}
+
 test "engine: a document begins at its header" {
     assert from_header(b"\r\n%PDF-1.4\n1 0 obj").eq(b"%PDF-1.4\n1 0 obj") && from_header(b"%PDF-1.4 %PDF-").eq(b"%PDF-1.4 %PDF-")
     assert from_header(b"no header").eq(b"no header") && from_header(b"").len() == 0
@@ -242,6 +258,10 @@ fn work(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tas
         let n = ask[1].to_u64()
         let until = std.perf.now_ns() + LIMIT_NS
         if ask[0] == PAGES {
+            if ask[2].to_u64() == IF_WHOLE && !is_whole(map.view_of()) {
+                std.sys.Stdio.write_out(answer(ask, 0, 0, 0).view_of())?
+                continue
+            }
             if needs_password(mut d) {
                 std.sys.Stdio.write_out(answer(ask, 0, LOCKED, 0).view_of())?
                 continue

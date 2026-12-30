@@ -30,6 +30,8 @@ struct Notebook {
     /// What the first save would take from the document, until the reader has agreed to that.
     seal: Option<Seal> = .None
     saving: bool = false
+    /// Another version of the document is on its way. Until it is here there are no new changes: they would be for the pages of before.
+    loading: bool = false
     /// Seconds since 1970, for what is written now.
     now: i64 = 0
 }
@@ -76,6 +78,9 @@ fn Notebook.forget_changes(mut n: Notebook) {
     n.noted = .None
     n.saving = false
 }
+
+/// Whether there is something that only the reader has, saved nowhere.
+fn Notebook.holds(n: Notebook) -> bool { n.unsaved() || n.draft is .Some(_) }
 
 /// Whether the window draws it, and not the engine.
 fn Annotation.is_ours(a: Annotation) -> bool { a.kind is .Highlight | .Note }
@@ -143,7 +148,7 @@ fn Session.choose_at(mut s: Session, page: u64, x: f32, y: f32) {
 
 /// Whether notes can be changed now. If not, it says why.
 fn Session.may_write(mut s: Session) -> bool {
-    if s.notebook.saving { s.message = .Some("Still saving. Try again in a moment") } else if s.notebook.refusal is .Some(why) { s.message = .Some(why.told()) } else { return true }
+    if s.notebook.saving { s.message = .Some("Still saving. Try again in a moment") } else if s.notebook.loading { s.message = .Some("Still reloading. Try again in a moment") } else if s.notebook.refusal is .Some(why) { s.message = .Some(why.told()) } else { return true }
     false
 }
 

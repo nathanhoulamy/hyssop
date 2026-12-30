@@ -55,6 +55,7 @@ try "the program" blood build reader.main -o build/hyssop && make_documents && {
     try "command line" python3 tools/check_cli.py
     try "settings" tools/check_settings.sh "$work/settings"
     try "copies and printing" python3 -I tools/check_copies.py "$work/two.pdf"
+    try "files that change" python3 -I tools/check_reload.py
     try "menus" python3 -I tools/check_menus.py "$work/two.pdf"
     try "flicker" tools/check_flicker.sh "$work/one.pdf" "$work/two.pdf"
     try "scrolling" python3 tools/check_scrolling.py "$work/one.pdf" "$work/two.pdf"

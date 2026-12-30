@@ -36,10 +36,10 @@ Two processes run from one binary, and a third while something is printed. The *
 | `signature` | whether a document is signed or certified, with nothing added since; runs in the engine | the vendored engine, `annotation` |
 | `engine` | answers requests about one document | `theme`, `recolour`, `annotation`, the three above, the vendored engine |
 | `pipe` | carries requests and checks every answer | `engine`, `packed`, `text`, `reference`, `theme`, `annotation` |
-| `save` | adds an update to the file, which is whole at any moment, or puts the document with it into another file; never looks into the bytes | `pipe`, `annotation` |
+| `save` | adds an update to the file, which is whole at any moment, or puts the document with it into another file; sets the version aside that a tab has opened; never looks into the bytes | `pipe`, `annotation` |
 | `documents` | which PDFs this Mac has, by way of Spotlight, those that come from the Finder, the file picker and the pointer, and opening one in a window of its own | `chooser` |
 | `printing` | where a copy waits to be printed, the panel, and the process that puts the pages on paper | nothing else |
-| `errands` | threads beside the window: questions to the engines, one for each tab, which it keeps going, saves and copies, and the search for documents | `pipe`, `save`, `documents`, `fuzzy` |
+| `errands` | threads beside the window: questions to the engines, one for each tab, which it keeps going, saves and copies, the version of its file that a tab reads and whether there is a newer one, and the search for documents | `pipe`, `save`, `documents`, `fuzzy` |
 | `packed` | the pixels of a drawn page in fewer bytes: the engine packs them, and what the window shows is unpacked and checked | none |
 | `sheets` | the drawn pages, packed, and what the graphics card has of them: the strips that are seen or near | `packed`, `viewport`, `theme` |
 | `figure` | the picture in a preview, cut out of a drawn page | `sheets`, `guide` |
@@ -85,7 +85,7 @@ Beside these are six files in Objective-C, each called through an `extern servic
 
 These use the real window with real events, never show it, and leave a picture of it at the end:
 
-- `--keys FILES PICTURE KEYS` types into it, and says what each key did.
+- `--keys FILES PICTURE KEYS` types into it, and says what each key did. A key from U+E201 to U+E2FF only waits, for as many tenths of a second, and tells of it, so that a script can change a file meanwhile.
 - `--mouse FILES PICTURE KEYS GESTURES` uses the mouse before that, as in `'d 200 300, m 420 300, u 420 300'`, where `k 118 0` presses the key with that code.
 - `--scroll FILES PICTURE GESTURES` uses the trackpad and the wheel, and prints where the page is in every frame.
 - `--flicker FILES PICTURE SCRIPT` changes what is seen as fast as a person can, and counts the frames without all of a page.
@@ -158,6 +158,7 @@ The programs in `tools/` can also be run alone, each with its use on top. None o
 | `check_flicker.sh` | that no page is missing or partly there in any frame, while zooming, jumping, changing tabs, colours and width as fast as a person can | in `check.sh` |
 | `check_scrolling.py` | where the page, or a list, is in every frame, against the events sent of a trackpad and of wheels, also with the tabs at each side of the window, and what the mouse selects beside them | in `check.sh` |
 | `check_copies.py` | saving copies, the question before a save into a signed document, the one for a password, and printing in the window, with "Save as PDF" as the printer | in `check.sh` |
+| `check_reload.py` | what an open document shows after its file was changed, slowly, by another file, by garbage, all the time, or while there is something to save, and that every frame shows the old version or the new one | in `check.sh` |
 | `check_menus.py` | what the menus have, show and allow in ten situations, choosing from them, their keys with Cmd, and Open Recent. And which tabs come back after closing, quitting and a crash, also with two windows. `--list` prints all menus | in `check.sh` |
 | `check_speed.py` | the size of the program, the memory of the window and its engines at rest, the instructions for a picture, and that at rest the loop stands still and draws nothing: with a document, an open search, a list and two tabs. Its limits are some way above what was measured on 29 December 2026 | in `check.sh` |
 | `check_annotations.py` | adding, changing and deleting on copies of PDFs, and copies with what is not saved, with MuPDF, PDFium and qpdf as judges, and kills the reader in the middle of both | after a change to saving or to annotations |
