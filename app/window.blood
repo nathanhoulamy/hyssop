@@ -40,8 +40,8 @@ const LONGEST_HOLD_NS: u64 = 250_000_000
 
 /// Before the first frame.
 const NO_TAB: u64 = std.u64.MAX
-/// How long the first frame waits for its pages to be sharp. After it the system is busy with the new window for some 30 ms, and the page would come
-/// only then.
+/// How long the first frame waits for its pages to be sharp, or for the recent documents. After it the system is busy with the new
+/// window for some 30 ms, and they would come only then.
 const FIRST_PAGE_NS: u64 = 30_000_000
 
 /// The tab that the last frame shows, and its pages, which may be slides.
@@ -1119,10 +1119,10 @@ test "window: the last frame stays until there is something of the new place, bu
     assert !a.holds(1) && a.on_screen.tab == 7
     // a new tab waits for its recent documents
     a.open_empty()
-    assert a.holds(1) && !a.holds(1 + FIRST_PAGE_NS) && !a.holds(2 + FIRST_PAGE_NS)
+    assert a.tabs[a.at].awaits_what_is_seen() && a.holds(1) && !a.holds(1 + FIRST_PAGE_NS) && !a.holds(2 + FIRST_PAGE_NS)
     a.on_screen.tab = 7
     a.tabs[a.at].session.chooser.fill([], Picker.new([], MOST_MATCHES))
-    assert !a.holds(1)
+    assert !a.tabs[a.at].awaits_what_is_seen() && !a.holds(1)
 }
 
 test "window: the last frame stays until all that is seen of another version of the document is there" {

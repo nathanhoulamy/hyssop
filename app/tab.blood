@@ -426,8 +426,9 @@ fn Tab.rest(mut tab: Tab, mut sh: ui.Window, kept: Kept) needs { ui.WindowHost }
 /// Pages that can be seen, `first..end`, or none if they are not known yet.
 fn Tab.in_view(tab: Tab) -> (u64, u64) { if tab.session.view.pages.len() > 0 { tab.session.view.visible() } else { (0, 0) } }
 
-/// Whether its engine is drawing a page that is seen.
+/// Whether its engine is drawing a page that is seen, or its recent documents are looked up.
 fn Tab.awaits_what_is_seen(tab: Tab) -> bool {
+    if tab.is_empty() { return !tab.is_there() }
     let (first, end) = tab.in_view()
     tab.asked is .Some(ask) && ask.what == reader.engine.DRAW && ask.page >= first && ask.page < end
 }
