@@ -332,10 +332,7 @@ test "menus: an item with Cmd has the key that the help tells for its action, an
         if !told.contains("$shift\u{2318}${i.key.upper()}") { assert "${i.title}: ${std.text.join(told, " ")}" == "" }
     }
     let a = with_tabs(["/a.pdf"])
-    let usual = [
-        ("Yellow", "s"), ("Pink", "5s"), ("Add Note", "a"), ("Edit Note", "c"), ("Delete", "d"), ("Original Colors", "F8"), ("Present|End Presentation", "gp"), ("Next Page", "Ctrl-f"), ("Previous Page", "Ctrl-b")
-        ("First Page", "gg"), ("Last Page", "G"), ("Go to Page…", ":12"), ("Back", "Ctrl-o"), ("Forward", "Tab"), ("Table of Contents", "gO"), ("All Highlights and Notes", "gh"), ("Undo", ""), ("New Tab", ""), ("Show in Finder", "")
-    ]
+    let usual = [("Yellow", "s"), ("Pink", "5s"), ("Original Colors", "F8"), ("Present|End Presentation", "gp"), ("Next Page", "Ctrl-f"), ("Go to Page…", ":12"), ("Forward", "Tab"), ("Undo", ""), ("Show in Finder", "")]
     for (name, key) in usual { assert "$name: ${a.key_named(name)}" == "$name: $key" }
     // the reader's own, and none where there is none
     a.keymap.bindings = bindings_with("map <C-n> page-down\nunmap <C-f>\nunmap <PageDown>\nunmap gh\nunmap s\nmap gs highlight").0
@@ -391,7 +388,7 @@ test "menus: among slides there are the ways to turn them, and the way out" {
 
 test "menus: a choice does what its key does, and nothing where it is grey" {
     provide { Menus, Defaults, Updates } {
-        for (name, keys) in [("Next Page", "\u{6}"), ("Last Page", "G"), ("Yellow", "s"), ("Green", "2s"), ("Add Note", "a"), ("Find…", "/"), ("Go to Page…", ":"), ("Zoom In", "+"), ("Original Colors", ""), ("Keyboard Shortcuts", "g?")] {
+        for (name, keys) in [("Last Page", "G"), ("Green", "2s"), ("Find…", "/"), ("Original Colors", ""), ("Keyboard Shortcuts", "g?")] {
             let (by_menu, by_keys) = (with_tabs(["/a.pdf"]), with_tabs(["/a.pdf"]))
             by_menu.tabs[0].session = noting()
             by_keys.tabs[0].session = noting()

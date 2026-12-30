@@ -1270,31 +1270,10 @@ test "window: the wheel moves the page also when there are tabs, and the strip o
     }
 }
 
-test "window: the pages have all the room that the strip leaves, and a point of the window is the right one of theirs" {
+test "window: the pages have the room that the title bar and the strip leave, and a point of the window is the right one of theirs" {
     provide { ui.WindowHost, Mac } {
         let (width, height, lying) = (WINDOW_WIDTH, WINDOW_HEIGHT, Side.Top.depth())
-        for (side, room) in [(Side.Top, [0.0f32, lying, width, height - lying]), (.Bottom, [0.0f32, 0.0, width, height - lying]), (.Left, [STANDING_WIDTH, 0.0, width - STANDING_WIDTH, height]), (.Right, [0.0f32, 0.0, width - STANDING_WIDTH, height])] {
-            let a = tabs_beside(side, 2)
-            a.fit()
-            let w = a.laid_out()
-            let r = w.rect_of(pages_area()) ?? ui.Rect.zero()
-            assert [r.x, r.y, r.w, r.h] == room
-            a.point(mut w, r.x.to_i32() + 150, r.y.to_i32() + 60)
-            assert a.tabs[0].mouse.x == 150.0 && a.tabs[0].mouse.y == 60.0 && a.strip.pointer is .None
-            let s = w.rect_of(strip_area()) ?? ui.Rect.zero()
-            a.point(mut w, s.x.to_i32() + 30, s.y.to_i32() + 20)
-            assert a.strip.pointer == .Some((30.0, 20.0)) && !r.contains(s.x + 30.0, s.y + 20.0)
-        }
-        let alone = tabs_beside(.Left, 1)
-        alone.fit()
-        assert (alone.laid_out().rect_of(pages_area()) ?? ui.Rect.zero()).w == width
-    }
-}
-
-test "window: with a title bar the pages and the strip begin below it, and a point of the window is still the right one of theirs" {
-    provide { ui.WindowHost, Mac } {
-        let (bar, width, height, lying) = (32.0f32, WINDOW_WIDTH, WINDOW_HEIGHT, Side.Top.depth())
-        for count in [1u64, 2] {
+        for (bar, count) in [(0.0f32, 1u64), (0.0, 2), (32.0, 1), (32.0, 2)] {
             for (side, room) in [(Side.Top, [0.0f32, lying, width, height - lying]), (.Bottom, [0.0f32, bar, width, height - bar - lying]), (.Left, [STANDING_WIDTH, bar, width - STANDING_WIDTH, height - bar]), (.Right, [0.0f32, bar, width - STANDING_WIDTH, height - bar])] {
                 let a = tabs_beside(side, count)
                 a.title_bar = bar
@@ -1305,8 +1284,10 @@ test "window: with a title bar the pages and the strip begin below it, and a poi
                 a.point(mut w, r.x.to_i32() + 150, r.y.to_i32() + 60)
                 assert a.tabs[0].mouse.x == 150.0 && a.tabs[0].mouse.y == 60.0 && a.strip.pointer is .None
                 // no tab is under the bar
-                a.point(mut w, 40, 10)
-                assert a.strip.pointer is .None || side is .Top && count == 2 && a.strip.spot(40.0, 10.0, count) is .Nothing
+                if bar > 0.0 {
+                    a.point(mut w, 40, 10)
+                    assert a.strip.pointer is .None || side is .Top && count == 2 && a.strip.spot(40.0, 10.0, count) is .Nothing
+                }
                 if count == 1 || side is .Top { continue }
                 let s = w.rect_of(strip_area()) ?? ui.Rect.zero()
                 assert s.y >= bar && s.y + s.h == height
@@ -1315,7 +1296,7 @@ test "window: with a title bar the pages and the strip begin below it, and a poi
             }
         }
         // a talk has all of the window, and what comes after it its room again
-        let a = tabs_beside(.Top, 1)
+        let (a, bar) = (tabs_beside(.Top, 1), 32.0f32)
         a.title_bar = bar
         a.fit()
         a.obey(.Present)

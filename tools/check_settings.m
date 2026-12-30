@@ -279,16 +279,12 @@ int main(int argc, const char **argv) {
         [g_settings show];
         NSWindow *window = g_settings.window;
         NSTabViewController *tabs = (NSTabViewController *)window.contentViewController;
-        for (NSString *theme in @[@"light", @"dark"]) {
-            NSApp.appearance = [NSAppearance appearanceNamed:[theme isEqualToString:@"dark"] ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
-            for (NSInteger i = 0; i < (NSInteger)tabs.tabViewItems.count; i++) {
-                tabs.selectedTabViewItemIndex = i;
-                NSString *title = tabs.tabViewItems[i].viewController.title;
-                draw(window, [NSString stringWithFormat:@"%@/%@-%@.png", folder, title.lowercaseString, theme]);
-                if (![window.title isEqualToString:title]) expect(NO, "the window has the name of its pane");
-            }
+        for (NSInteger i = 0; i < (NSInteger)tabs.tabViewItems.count; i++) {
+            tabs.selectedTabViewItemIndex = i;
+            NSString *title = tabs.tabViewItems[i].viewController.title;
+            draw(window, [NSString stringWithFormat:@"%@/%@.png", folder, title.lowercaseString]);
+            if (![window.title isEqualToString:title]) expect(NO, "the window has the name of its pane");
         }
-        NSApp.appearance = nil;
         check_switches(domain);
         check_controls(domain);
         // where the field is

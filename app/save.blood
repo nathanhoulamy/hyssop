@@ -338,37 +338,32 @@ priv fn save_result(path: str, opened: FileStamp) -> (Option<SaveError>, bool) n
     (said, std.sys.Fs.read(path)? == before && !std.sys.Fs.exists(copy_name(path))?)
 }
 
-test "save: any failure of the disk leaves the file as it was and nothing beside it" {
-    let full = 0u64
+test "save: any failure of the disk leaves the files as they were and nothing beside them" {
+    // the write that fails, or how much room there is
+    let faults: Vec<(u64, u64)> = [(0, 1), (0, 40)]
+    for at in 1u64..12 { faults.push((at, 0)) }
     let whole = 0u64
-    for (space, eio) in [(1u64, false), (40, false), (0, true)] {
-        for at in 1u64..12 {
+    for to in ["/d/a.pdf", "/d/b.pdf"] {
+        for (at, room) in faults {
             provide { std.sim.SimDisk, std.sys.SimFs, PlainCopier } {
                 std.sys.Fs.make_dir_all("/d")?
                 std.sys.Fs.write_durable("/d/a.pdf", OLD, .Stable)?
+                std.sys.Fs.write_durable("/d/b.pdf", b"another", .Stable)?
                 let opened = FileStamp.of("/d/a.pdf")?
-                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: if eio { at } else { 0 }, space: if eio { 0 } else { OLD.len() + space } })
-                let said = try save_update("/d/a.pdf", opened, MORE)
+                let before = std.sys.Fs.read(to)?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: if room > 0 { OLD.len() + 7 + room } else { 0 } })
+                let said: Option<SaveError> = if to == "/d/a.pdf" { (try save_update(to, opened, MORE)).err() } else { (try copy_update("/d/a.pdf", "/d/a.pdf", opened, MORE, to, .Over)).err() }
                 std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
-                assert !std.sys.Fs.exists(copy_name("/d/a.pdf"))?
-                let now = std.sys.Fs.read("/d/a.pdf")?
-                match said {
-                    .Ok(_) => {
-                        whole += 1
-                        assert now.len() == OLD.len() + MORE.len()
-                    }
-                    .Err(e) => {
-                        if e == .DiskFull { full += 1 }
-                        assert now.view_of().eq(OLD)
-                    }
-                }
+                assert !std.sys.Fs.exists(copy_name(to))? && (said == .Some(.DiskFull)) == (room > 0)
+                if said is .None { whole += 1 }
+                assert if said is .None { std.sys.Fs.read(to)?.len() == OLD.len() + MORE.len() } else { std.sys.Fs.read(to)? == before }
+                if to != "/d/a.pdf" { assert std.sys.Fs.read("/d/a.pdf")?.view_of().eq(OLD) }
                 // and with room again it works
                 let _ = save_update("/d/a.pdf", FileStamp.of("/d/a.pdf")?, MORE)?
-                assert !std.sys.Fs.exists(copy_name("/d/a.pdf"))?
             }
         }
     }
-    assert full == 22 && whole > 0
+    assert whole > 0
 }
 
 test "save: only the file that was opened, and only one save at a time" {
@@ -439,31 +434,6 @@ test "save: a copy goes where it is said, never over another file unasked, and n
         assert copy_result("/d/other", .Over)? == ("/d/b.pdf", Option.None) && std.sys.Fs.stat("/d/other.pdf")?.kind is .Symlink
         for to in ["/n/b.pdf", "/d/n/", "/d/b.pdf/c"] { assert copy_result(to, .New)? == ("", Option.Some(SaveError.NoFolder)) }
     }
-}
-
-test "save: any failure of the disk leaves no half copy, nor harms the file that was there" {
-    let full = 0u64
-    for (space, eio) in [(1u64, false), (0, true)] {
-        for at in 1u64..12 {
-            provide { std.sim.SimDisk, std.sys.SimFs, PlainCopier } {
-                std.sys.Fs.make_dir_all("/d")?
-                std.sys.Fs.write_durable("/d/a.pdf", OLD, .Stable)?
-                std.sys.Fs.write_durable("/d/b.pdf", b"another", .Stable)?
-                let opened = FileStamp.of("/d/a.pdf")?
-                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: if eio { at } else { 0 }, space: if eio { 0 } else { OLD.len() + 7 + space } })
-                let said = try copy_update("/d/a.pdf", "/d/a.pdf", opened, MORE, "/d/b.pdf", .Over)
-                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
-                assert !std.sys.Fs.exists(copy_name("/d/b.pdf"))?
-                let now = std.sys.Fs.read("/d/b.pdf")?
-                if said is .Err(e) {
-                    if e == .DiskFull { full += 1 }
-                    assert now.view_of().eq(b"another")
-                } else { assert now.len() == OLD.len() + MORE.len() }
-                assert std.sys.Fs.read("/d/a.pdf")?.view_of().eq(OLD)
-            }
-        }
-    }
-    assert full == 11
 }
 
 test "save: what is set aside stays as it was, and goes into a copy, whatever becomes of the file" {

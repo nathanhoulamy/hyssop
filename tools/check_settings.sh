@@ -1,5 +1,5 @@
 #!/bin/sh
-# Draws the panes of the settings, light and dark, and tries their controls: tools/check_settings.sh FOLDER
+# Draws the panes of the settings, and tries their controls: tools/check_settings.sh FOLDER
 # No window is shown. It uses an application of its own and a domain of its own, and leaves nothing behind but the pictures.
 set -eu
 [ $# -eq 1 ] || { echo "usage: tools/check_settings.sh FOLDER" >&2; exit 2; }

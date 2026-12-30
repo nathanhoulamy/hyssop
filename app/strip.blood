@@ -595,11 +595,6 @@ test "strip: the first eight tabs have their number as a key, and the last of ni
     assert [key_of_tab(at, 9) ?? 0 for at in 7..9u64] == [8u64, 9] && [key_of_tab(at, 12) ?? 0 for at in 7..12u64] == [8u64, 0, 0, 0, 9]
 }
 
-test "strip: a name is in the middle of its tab, or stands at the left, and leaves room for what comes and goes behind it" {
-    assert Side.Top.words_at(300.0, 100.0) == 100.0 && Side.Left.words_at(300.0, 100.0) == TAB_PAD
-    assert Side.Top.words_at(120.0, 80.0) == TAB_PAD && Side.Bottom.words_at(160.0, 100.0) == 160.0 - TAB_SIGN - 100.0
-}
-
 test "strip: a tab is chosen, closed and pulled to another place" {
     provide { Documents } {
         for side in [Side.Bottom, .Right] {

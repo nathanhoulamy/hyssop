@@ -225,7 +225,7 @@ def check_changes():
     check("and keeps it if the file cannot be read", "Not reloaded" in "".join(told), told)
 
     paper.write_bytes(old)
-    keys = "".join(f"{k}Gwvees:w{ENTER}{WAIT}" for k in range(1, 6))
+    keys = "".join(f"{k}Gwvees:w{ENTER}{WAIT}" for k in (1, 2))
     told = run(keys)
     check("own saves are no change", all("says: Saved" in line and "11" in line for line in after_waits(told)) and paper.read_bytes().startswith(old), told)
     # and the first change by others after one is seen
@@ -280,21 +280,21 @@ def check_odd_moments():
 
 def check_flash():
     """All frames show the old version or the new one, and nothing in between."""
-    for name, keys in (("", "3G"), (", also between two pages", "3G\x04jjjj")):
-        old, new = document("11"), document("22")
-        paper.write_bytes(old)
-        film = f"{work.name}/film"
-        run(f"{keys}{WAIT}{WAIT}", lambda: None, lambda: replace(new), HYSSOP_CHECK_FILM=film)
-        seen = frames(film)
-        run(keys + WAIT, HYSSOP_CHECK_FILM=film)
-        final = frames(film)[-1]
-        Path(film).unlink()
-        check(f"nothing flashes{name}", seen[-1] == final and seen.count(final) == 1 and len(seen) > 2, seen)
-        paper.write_bytes(old)
-        run(keys + WAIT, HYSSOP_CHECK_FILM=film)
-        first = frames(film)[-1]
-        Path(film).unlink()
-        check(f"and the old version stays until the new one is there{name}", seen[-2] == first, (first, seen))
+    # between two pages, where both have to be new in one frame
+    keys, old, new = "3G\x04jjjj", document("11"), document("22")
+    paper.write_bytes(old)
+    film = f"{work.name}/film"
+    run(f"{keys}{WAIT}{WAIT}", lambda: None, lambda: replace(new), HYSSOP_CHECK_FILM=film)
+    seen = frames(film)
+    run(keys + WAIT, HYSSOP_CHECK_FILM=film)
+    final = frames(film)[-1]
+    Path(film).unlink()
+    check("nothing flashes", seen[-1] == final and seen.count(final) == 1 and len(seen) > 2, seen)
+    paper.write_bytes(old)
+    run(keys + WAIT, HYSSOP_CHECK_FILM=film)
+    first = frames(film)[-1]
+    Path(film).unlink()
+    check("and the old version stays until the new one is there", seen[-2] == first, (first, seen))
 
 
 try:

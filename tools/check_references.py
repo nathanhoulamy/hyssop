@@ -1,11 +1,11 @@
 """Compares what the reader finds for the references of a PDF with the links that the file has.
 
-    python tools/check_references.py [--show N] [--boxes FOLDER] build/hyssop FILE.pdf...
+    python tools/check_references.py [--show N] build/hyssop FILE.pdf...
 
 Needs PyMuPDF, which reads the links on its own, so the engine of the reader is checked too. A mention counts as right if its
 target is where the link under it goes, or is called what the link says it is for. Links to notes are left out. "linked" are the links over text such as "Fig. 3" or "[12]", "bad link" those that go to something else than they say, "missed" those of them
 under which no mention was found, "none" the mentions that lead nowhere, "wrong" those that lead elsewhere.
---show prints N of the missed, wrong and unresolved ones; --boxes draws the box of each target as a PNG, to look at them.
+--show prints N of the missed, wrong and unresolved ones.
 """
 import argparse
 import collections
@@ -185,24 +185,6 @@ def check_contents(doc, rows):
     print(f"    contents: {right} of {len(made)} headings are in the file's, {there} of its {len(truth)} were found")
 
 
-def draw(doc, rows, folder):
-    """One picture for each page with targets: their boxes and names."""
-    stem = os.path.splitext(os.path.basename(doc.name))[0]
-    colours = {"Citation": (0, .5, 0), "Figure": (1, 0, 0), "Table": (.8, 0, .8), "Algorithm": (.8, .4, 0), "Equation": (0, 0, 1),
-               "Section": (0, .6, .7), "Statement": (.5, .3, 0)}
-    pages = collections.defaultdict(list)
-    for kind, name, page, _, box, _ in rows["T"]:
-        pages[int(page)].append((kind, name, floats(box)))
-    os.makedirs(folder, exist_ok=True)
-    for number, targets in pages.items():
-        page = doc[number]
-        page.remove_rotation()
-        for kind, name, box in targets:
-            page.draw_rect(pymupdf.Rect(box), color=colours[kind], width=1)
-            page.insert_text((box[0], box[1] + 5), f"{kind} {name}", fontsize=6, color=colours[kind])
-        page.get_pixmap(dpi=80).save(os.path.join(folder, f"{stem}-{number + 1}.png"))
-
-
 def table(count):
     names = ["mentions", "linked", "right", "wrong", "none", "missed", "bad link", "found, no link"]
     print(f"    {'':10}" + "".join(f"{n:>10}" for n in names[:-1]) + "   precision  recall   found without a link")
@@ -218,7 +200,6 @@ def table(count):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--show", type=int, default=0)
-    parser.add_argument("--boxes")
     parser.add_argument("reader")
     parser.add_argument("files", nargs="+")
     args = parser.parse_args()
@@ -229,8 +210,6 @@ def main():
         table(count)
         for kind, c in count.items():
             total[kind] += c
-        if args.boxes:
-            draw(doc, rows, args.boxes)
     print("all")
     table(total)
 

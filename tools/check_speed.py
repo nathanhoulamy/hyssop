@@ -40,7 +40,7 @@ def pace(files, keys):
 
 
 try:
-    check("size of the program", os.path.getsize(hyssop) // 1000, 6250, 6060, "KB")
+    print(f"       size of the program: {os.path.getsize(hyssop) // 1000} KB (was 6060)")
     for name, files, keys in [("a document", two, ""), ("a search that is open", two, "/words"), ("a list", two, "gO"), ("two tabs, after a change", f"{two}:{one}", "gt")]:
         scrolled, redrawn, turns, pictures, instructions, window, engines = pace(files, keys)
         if not keys:

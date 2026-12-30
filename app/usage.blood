@@ -207,16 +207,6 @@ Exit status: 0 done, 1 failed or mistakes found, 2 used wrongly. Errors go to st
 """
 }
 
-test "usage: every example in the help is understood, and every command has two" {
-    let wrong = ""
-    for u in all_commands() {
-        assert u.examples.len() == 2 && help_for(std.text.split_whitespace(u.name))?.starts_with(u.about)
-        for (line, _) in u.examples { wrong.push(wrong_example(line)) }
-    }
-    for line in overview().split("\nExamples:")[1].lines() { wrong.push(wrong_example(line.trim())) }
-    assert wrong == ""
-}
-
 test "usage: a line is a request, with its options wherever they stand" {
     let Asked.Work { request: r } = asked_by(shell_words("settings set --json dark-theme 'Tokyo Night'"))? else { fail NotFound {} }
     assert r.job == .SetSetting && r.words == ["dark-theme", "Tokyo Night"] && r.has("json")

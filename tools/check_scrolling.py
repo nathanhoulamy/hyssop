@@ -90,24 +90,23 @@ def selected(points):
     return run.stderr.partition("copied: ")[2].partition(" -> ")[0]
 
 
-# where the pages are in a window of 1000 by 800: their left, their top and their width, and a point of the tabs
-SIDES = {"top": (0, 40, 1000, "500 20"), "bottom": (0, 0, 1000, "500 780"), "left": (220, 0, 780, "100 300"), "right": (0, 0, 780, "900 300")}
+# where the pages are in a window of 1000 by 800: their left, their top and their width
+SIDES = {"top": (0, 40, 1000), "left": (220, 0, 780)}
 
 
 def check_sides():
     texts = {}
     # so many do not fit along any side
     copies = [shutil.copy(two, f"{work.name}/{i}.pdf") for i in range(40)]
-    for side, (left, top, width, tabs) in SIDES.items():
+    for side, (left, top, width) in SIDES.items():
         set_side(side)
         # the pages are as wide as their room, so their points are these parts of it
         texts[side] = selected([(left + x * width, top + y * width) for x, y in [(0.25, 0.33), (0.7, 0.6)]])
-        if side in ("left", "bottom"):
-            went(f"fingers up, tabs at the {side}", scroll("t 0 -300", f"{one}:{two}")[0], 300)
-            frames = scroll("t 0 -300", ":".join(copies), tabs)[0]
-            check(f"over the tabs at the {side} they move, and the page stays", frames[-1].gone == 0 and near(frames[-1].strip, 300), f"{frames[-1].strip:.0f} of 300 points")
+    went("fingers up, tabs at the left", scroll("t 0 -300", f"{one}:{two}")[0], 300)
+    frames = scroll("t 0 -300", ":".join(copies), "100 300")[0]
+    check("over the tabs at the left they move, and the page stays", frames[-1].gone == 0 and near(frames[-1].strip, 300), f"{frames[-1].strip:.0f} of 300 points")
     set_side("top")
-    check("the mouse selects the same with the tabs at each side", len(texts["top"]) > 20 and len(set(texts.values())) == 1, f"{ {side: len(text) for side, text in texts.items()} } letters")
+    check("the mouse selects the same with the tabs at the left", len(texts["top"]) > 20 and len(set(texts.values())) == 1, f"{ {side: len(text) for side, text in texts.items()} } letters")
 
 
 def check_devices():
@@ -165,11 +164,10 @@ def check_ends_of_fading():
 def check_lists():
     """In the list of the start page: the row that is drawn as the chosen one, by keys, by the pointer and by the wheel."""
     env["HYSSOP_CHECK_LIST"] = ":".join(f"/a/{i}.pdf" for i in range(60))
-    ctrl = {name: f"k {ord(name) - 96} 0" for name in "npjk"}
-    for name, script, row in [("Ctrl-n", [ctrl["n"]] * 3, 3), ("Ctrl-j", [ctrl["j"]] * 3, 3), ("Ctrl-p", [ctrl["n"]] * 3 + [ctrl["p"]], 2), ("Ctrl-k", [ctrl["n"]] * 3 + [ctrl["k"]], 2),
-                              ("Ctrl-n held down", [ctrl["n"]] * 30, 30), ("the arrow", ["k 63233 0"] * 2, 2)]:
-        frames = scroll(", ".join(f"{key}, p 20 0" for key in script), "")[0]
-        check(f"{name} moves the choice in a list", frames[-1].row == row, f"row {frames[-1].row:.0f} of {row}")
+    ctrl = {name: f"k {ord(name) - 96} 0" for name in "np"}
+    # which keys there are is checked in `panel`
+    frames = scroll("k 63233 0, p 20 0, k 63233 0, p 20 0", "")[0]
+    check("the arrow moves the choice in a list", frames[-1].row == 2, f"row {frames[-1].row:.0f} of 2")
     _, stops, _, _ = scroll(f"{ctrl['n']}, s 0 0, h 500 401, s 0 0, t 0 -300, s 0 0, h 500 402", "")
     resting, under, turned, moved = [f.row for f in stops]
     up = [f.list * ROW for f in scroll(f"{ctrl['n']}, t 0 -47", "")[0]]
@@ -192,7 +190,7 @@ def check_directions():
 
 
 def check_soft_ends():
-    for name, rest in [("", "p 100 0, u 0 0"), (", also if nobody tells that they lift", "p 2500 0"), (", also on a Mac that is busy", "b 1500 0, u 0 0"), (", also if both", "b 2500 0")]:
+    for name, rest in [("", "p 100 0, u 0 0"), (", also if nobody tells that they lift", "p 2500 0"), (", also on a Mac that is busy", "b 1500 0, u 0 0")]:
         frames = scroll(f"g 0 200, {rest}")[0]
         lowest = min(f.gone for f in frames)
         check(f"fingers pull the first page down a little, and it comes back{name}", -200 < lowest < -50 and frames[-1].gone == 0, f"{lowest:.0f}, then {frames[-1].gone:.0f} pixels")

@@ -465,47 +465,37 @@ def places(file, folder):
     refuses(path, steps, "Refused", "a file that is no PDF")
 
     for kind in ("APFS", "HFS+"):
-        image, disk = folder / f"disk-{kind[:4]}", folder / "disk"
-        megabytes = 4 + 2 * len(data) // 2**20
-        subprocess.run(["hdiutil", "create", "-quiet", "-size", f"{max(megabytes, 12)}m", "-fs", kind, "-volname", "check", image], check=True)
-        disk.mkdir(exist_ok=True)
-        subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint", disk, f"{image}.dmg"], check=True)
-        try:
+        for disk in small_disk(folder, kind, 4 + 2 * len(data) // 2**20):
             path = disk / "a.pdf"
             shutil.copyfile(file, path)
             code, said, _ = save(path, steps)
             check(code == 0 and path.read_bytes().startswith(data), f"a save on {kind} says {said}")
-            with open(disk / "rest", "wb", buffering=0) as f:
-                for size in (2**16, 2**12, 512):
-                    try:
-                        while f.write(bytes(size)):
-                            pass
-                    except OSError:
-                        pass
+            fill(disk)
             refuses(path, [{"Add": {"page": 0, "annotation": highlight(i, 50, 50)}} for i in range(300)], "DiskFull", f"a full disk with {kind}")
             os.remove(disk / "rest")
             check(save(path, steps)[0] == 0, f"with room again on {kind} it still does not save")
-        finally:
-            subprocess.run(["hdiutil", "detach", "-quiet", "-force", disk], check=True)
 
 
-def full_disk(folder, megabytes):
-    """A disk without room, for as long as the block lasts."""
-    image, disk = folder / "disk-of-copies", folder / "disk-of-copies-is-here"
-    subprocess.run(["hdiutil", "create", "-quiet", "-size", f"{max(megabytes, 12)}m", "-fs", "APFS", "-volname", "check", image], check=True)
-    disk.mkdir()
+def small_disk(folder, kind, megabytes):
+    """A disk of its own, for as long as the block lasts."""
+    image, disk = folder / f"disk-{kind[:4]}", folder / "disk"
+    subprocess.run(["hdiutil", "create", "-quiet", "-ov", "-size", f"{max(megabytes, 12)}m", "-fs", kind, "-volname", "check", image], check=True)
+    disk.mkdir(exist_ok=True)
     subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint", disk, f"{image}.dmg"], check=True)
     try:
-        with open(disk / "rest", "wb", buffering=0) as f:
-            for size in (2**16, 2**12, 512):
-                try:
-                    while f.write(bytes(size)):
-                        pass
-                except OSError:
-                    pass
         yield disk
     finally:
         subprocess.run(["hdiutil", "detach", "-quiet", "-force", disk], check=True)
+
+
+def fill(disk):
+    with open(disk / "rest", "wb", buffering=0) as f:
+        for size in (2**16, 2**12, 512):
+            try:
+                while f.write(bytes(size)):
+                    pass
+            except OSError:
+                pass
 
 
 def copies(file, folder, kills):
@@ -567,7 +557,8 @@ def copies(file, folder, kills):
     refused(path, closed / "copy.pdf", steps, "FolderReadOnly", "a copy into a folder that cannot be written")
     closed.chmod(0o755)
     check(not list(closed.iterdir()), "something is in the folder that cannot be written")
-    for disk in full_disk(folder, 4):
+    for disk in small_disk(folder, "APFS", 4):
+        fill(disk)
         refused(path, disk / "copy.pdf", steps, "DiskFull", "a copy to a full disk")
         check(not (disk / "copy.pdf").exists() and not leftovers(disk), "something of the copy is on the full disk")
     check(path.read_bytes() == before, "a copy has changed the document")

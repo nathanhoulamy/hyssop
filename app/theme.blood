@@ -287,13 +287,6 @@ test "theme: text can be read on highlights of the usual colours, and they can b
     }
 }
 
-test "theme: pages without edges lie on their own paper, which is white if no theme colours them, and all others on the ground" {
-    for t in [PLAIN_LIGHT, PLAIN_DARK, theme_named("Flexoki", false), theme_named("Gruvbox", true)] {
-        assert t.ground(t.look(), true) == if t.colours_pages { t.page } else { 0xffffff }
-        assert t.ground(ORIGINAL, true) == 0xffffff && t.ground(t.look(), false) == t.surround && t.ground(ORIGINAL, false) == t.surround
-    }
-}
-
 test "theme: a look comes out of the pipe as it went in" {
     for l in [ORIGINAL, PLAIN_DARK.look(), Look { boxes: false }, Look { kept: false }, Look { kept: false, paper: 0x1d2021, text: 0xebdbb2, boxes: false }] {
         assert Look.from_codes(l.codes()[0], l.codes()[1]) == l

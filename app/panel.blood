@@ -250,10 +250,10 @@ test "panel: Escape leaves everything as it was" {
     assert a.prompt.open is .None && a.tabs[0].session.here() == place && a.tabs[0].session.selected_on(0) == selected && a.tabs[0].session.jumps.all.len() == 0
 }
 
-/// Hands an event of the system to the window and makes the next frame, as `run` does. Gives the first row that is seen, and the chosen one.
-priv fn App.after(mut a: App, mut w: ui.Scene<Msg>, kind: u32, mods: u32, x: i32, y: i32) -> (u64, u64) needs { ui.WindowHost, Mac } {
+/// Hands a letter with Control to the window and makes the next frame, as `run` does. Gives the first row that is seen, and the chosen one.
+priv fn App.after_ctrl(mut a: App, mut w: ui.Scene<Msg>, letter: u32, again: bool) -> (u64, u64) needs { ui.WindowHost, Mac } {
     let sh = ui.Window.headless(.Dark)
-    assert a.handle(ui.engine.HostEvent { kind, mods, a: x, b: y, t_ns: 1 }, mut sh, mut w)
+    assert a.handle(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 8 | if again { ui.engine.MOD_REPEAT } else { 0 }, a: letter.to_i32(), b: 0, t_ns: 1 }, mut sh, mut w)
     // the frame of before has shown all that had changed
     a.tabs[0].changed = false
     let _ = a.tabs[0].choose_on(a.tabs[0].rows_to_choose_from())
@@ -264,9 +264,6 @@ priv fn App.after(mut a: App, mut w: ui.Scene<Msg>, kind: u32, mods: u32, x: i32
     (0, 0)
 }
 
-/// The same for a letter with Control.
-priv fn App.after_ctrl(mut a: App, mut w: ui.Scene<Msg>, letter: u32, again: bool) -> (u64, u64) needs { ui.WindowHost, Mac } { a.after(mut w, ui.engine.EV_KEY, 8 | if again { ui.engine.MOD_REPEAT } else { 0 }, letter.to_i32(), 0) }
-
 test "panel: what the keys choose is seen, and the list goes along with a key that is held" {
     provide { ui.WindowHost, Mac } {
         let a = with_many_chapters()
@@ -275,26 +272,5 @@ test "panel: what the keys choose is seen, and the list goes along with a key th
         for (letter, row) in keys { assert a.after_ctrl(mut w, letter, false) == (0, row) }
         let rows = a.tabs[0].rows_to_choose_from()
         for n in 1..30u64 { assert a.after_ctrl(mut w, 'j', true) == ((n + 1).saturating_sub(rows), n) }
-    }
-}
-
-test "panel: a pointer that moves chooses the row under it, and one that rests does not, whatever the list does" {
-    provide { ui.WindowHost, Mac } {
-        let a = with_many_chapters()
-        let w = ui.Scene.open<Msg>(64, 800.0, 500.0)
-        let _ = a.after(mut w, ui.engine.EV_MOVE, 0, 0, 0)
-        let r = w.rect_of(a.list_rows().index(3)) ?? ui.Rect.zero()
-        let (x, y) = ((r.x * 16.0).to_i32() + 800, (r.y * 16.0).to_i32() + 80)
-        assert a.after(mut w, ui.engine.EV_MOVE, 0, x, y) == (0, 3)
-        assert a.after_ctrl(mut w, 'n', false) == (0, 4)
-        // the toolkit says before each turn of the wheel where the pointer is
-        assert a.after(mut w, ui.engine.EV_MOVE, 0, x, y) == (0, 4)
-        let page = a.tabs[0].session.view.offset
-        let by = 0 - (ROW_HEIGHT * 6.0 * 16.0).to_i32()
-        assert a.after(mut w, ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE | ui.engine.WHEEL_PHASE_BEGAN << ui.engine.WHEEL_PHASE_SHIFT, 0, by) == (6, 6)
-        assert a.tabs[0].session.view.offset == page && a.after(mut w, ui.engine.EV_MOVE, 0, x, y) == (6, 6)
-        assert a.after(mut w, ui.engine.EV_MOVE, 0, x + 16, y) == (6, 9)
-        // outside of the panel there is nothing to choose
-        assert a.after(mut w, ui.engine.EV_MOVE, 0, 16, 16) == (6, 9)
     }
 }

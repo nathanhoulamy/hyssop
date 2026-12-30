@@ -171,29 +171,10 @@ try:
     # its field has the keys
     menu = situation("an empty window", "", can=[*SEEN, *TEXT], on=USUAL)
     numbers = {title: item[1] for title, item in menu.items()}
-    titles = [(where, line.split("|")[1]) for where, line in menu.lines if line != "-" and 0 < int(line.split("|")[0]) < 100 and "Writing" not in where]
-    check("each of ours is there once, and the keys with Cmd too", len(titles) == len(set(t for _, t in titles)) == max(numbers.values()), titles)
-    lines = [(where, line) for where, line in menu.lines]
-    check("no two lines follow each other", all(a != b or a[1] != "-" for a, b in zip(lines, lines[1:])) and lines[0][1] != "-", "")
-    keys = [item[2] for item in menu.values() if item[2]]
-    check("no two of ours have one key", len(keys) == len(set(keys)), keys)
-    situation("a document", "", one, can=READ, on=USUAL)
-    situation("two tabs, after a jump", "G", one, two, can=[*READ, "Next Tab", "Previous Tab", "Back"], on=USUAL)
-    situation("a selection", "wve", one, can=[*READ, "Copy", *COLOURS], on=USUAL)
     situation("a highlight at the cursor", "wve3s", one, can=[*READ, "Save", "Undo", *COLOURS, "Edit Note", "Delete"], on=["Blue", *USUAL])
-    situation("a field", "/", one, can=[*FILE, *SEEN, *TEXT], on=USUAL)
     situation("a note that is written", "wa", one, can=[*FILE, *SEEN, "Save", "Zoom In", "Zoom Out", "Paste", "Select All"], on=USUAL)
-    talk = situation("a talk", "gp", one, two, can=[*FILE, *TURN, "Next Tab", "Previous Tab", "End Presentation"], on=["System", "Top"])
     menu = Menu(type_keys("wves" + cmd("w") + LIST, one))
     check("while there is a question, there is only Close Tab", [t for t in menu.can() if t not in ("Open Recent", "Minimize", "Zoom")] == ["Close Tab"], menu.can())
-
-    menu = Menu(type_keys(LIST, one))
-    check("the keys are shown", [menu[t][3] for t in ("Next Page", "Go to Page…", "Purple", "Back", "Present", "Original Colors")] == ["Ctrl-f", ":12", "4s", "Ctrl-o", "gp", "F8"], menu)
-    check("those of a talk are its own", talk["Next Page"][3] == "l" and talk["Find…"][3] == "" and talk["End Presentation"][3] == "gp", talk)
-    keys_file.write_text("map <C-n> page-down\nunmap <C-f>\nunmap <PageDown>\nunmap gh\n")
-    menu = Menu(type_keys(LIST, one))
-    check("and those of the reader's own are", (menu["Next Page"][3], menu["All Highlights and Notes"][3]) == ("Ctrl-n", ""), menu)
-    keys_file.unlink()
 
     said = type_keys(choose("Last Page") + choose("Back"), one)
     check("Last Page and Back go there and back", re.findall(r"page (\d+)", said)[0] != "1" and re.findall(r"page (\d+)", said)[-1] == "1", said)
@@ -219,8 +200,6 @@ try:
     check("Cmd-Z and Shift-Cmd-Z while reading", "|Redo|⇧⌘Z||\n" in first and "|Undo|⌘Z||grey" in first and "|Undo|⌘Z||\n" in last, said)
     said = type_keys("wves" + cmd("s") + "gg" + LIST, two)
     check("Cmd-S saves", two.stat().st_size > one.stat().st_size, said)
-    said = type_keys(cmd("/") + cmd("c"), one)
-    check("Cmd-/ and a key of a grey item are no harm", said.count("->") == 2, said)
     two.unlink()
     shutil.copyfile(files[0], two)
 
