@@ -31,7 +31,14 @@ enum Reach { UpTo, Through, Lines }
 struct Operation { operator: Operator, from: Cursor, reach: Reach }
 
 @derive(Copy)
-enum Spot { Start, End, Near { x: f32, y: f32 }, Letter { at: u64 } }
+enum Spot {
+    Start
+    End
+    Near { x: f32, y: f32 }
+    /// The same for a cursor that was there before, after which nothing moves.
+    Again { x: f32, y: f32 }
+    Letter { at: u64 }
+}
 
 /// What a command may lack of a page: its text, its notes, its links, or its part in the index of references. Or of the file: the
 /// pages that have notes, its table of contents, or what its pages are called.
@@ -105,6 +112,28 @@ fn Session.open(mut s: Session, move pages: Vec<(f64, f64)>) {
     s.finder.search = Search.new(pages.len())
     s.guide.index = References.of(pages.len())
     s.view.pages = move pages
+}
+
+/// Goes on at the same place in another version of the document, with pages of these sizes, of which there is one at least. What was
+/// known of the pages of before goes, and so do changes that are not saved: those have to be asked about first.
+fn Session.renew(mut s: Session, move pages: Vec<(f64, f64)>) {
+    let goal = s.finder.goal
+    s.abandon()
+    let cursor = s.here().cursor
+    s.end_selection()
+    s.cursor = .None
+    s.texts = Map.new()
+    s.chapters = .None
+    s.labels = .None
+    s.notebook.draft = .None
+    s.notebook.forget_changes()
+    s.guide = Guide { index: References.of(pages.len()) }
+    if s.chooser.listing is .Some(listing) && listing != .Documents { s.chooser = Chooser {} }
+    s.finder.renew(pages.len(), goal)
+    s.jumps.keep_pages(pages.len())
+    for letter in s.marks.keys() { if s.marks.lookup(letter) is .Some(place) && place.page >= pages.len() { let _ = s.marks.remove(letter) } }
+    s.view.renew(move pages)
+    if cursor is .Some(c) && c.page < s.view.pages.len() { s.land(c.page, Spot.Again { x: c.x, y: c.y }) }
 }
 
 fn Session.perform(mut s: Session, command: Command) {
@@ -415,12 +444,12 @@ fn Session.land(mut s: Session, page: u64, spot: Spot) {
     let at = match spot {
         .Start => 0
         .End => text.lines[text.lines.len() - 1].a
-        .Near { x, y } => text.near(x, y)
+        .Near { x, y } | .Again { x, y } => text.near(x, y)
         .Letter { at } => std.num.min(at, text.letters.len() - 1)
     }
     let box = text.letters[at].box
     s.cursor = .Some(Cursor { page, at })
-    if s.operation is .Some(_) { return }
+    if s.operation is .Some(_) || spot is .Again { .. } { return }
     s.notebook.chosen = .None
     if !(spot is .Near { .. }) { s.column = center(box) }
     // but for a letter that was looked for, whoever lands has chosen what to see: it only moves if the cursor would be outside
@@ -733,4 +762,23 @@ test "session: the cursor that waits for a text belongs to what is seen when it 
     for page in 0..2 { scan.take_text(page, said([])) }
     let _ = scan.type_keys("h$")
     assert scan.cursor is .None && scan.pending is .None
+}
+
+test "session: another version of the document goes on at the same place, with nothing of the one of before" {
+    let s = reading()
+    s.finder.search = Search.new(2)
+    s.view.height = 100.0
+    let _ = s.type_keys("2wmaGmb'a")
+    let _ = s.type_keys("ggwvee")
+    let (page, offset, before) = (s.view.page, s.view.offset, s.here().cursor)
+    assert s.selection is .Some(_) && before is .Some(_)
+    s.renew([(200.0, 200.0), (200.0, 200.0), (200.0, 200.0)])
+    assert s.selection is .None && s.texts.len() == 0 && s.finder.search.leaves.len() == 3 && s.wanted == Need.Text { page: 0 }
+    // the cursor is back as soon as there is a text again, and moves no page for that
+    s.take_text(0, reading().texts.get_cloned(0) ?? Text {})
+    s.resume()
+    assert s.view.page == page && s.view.offset == offset && s.pending is .None && s.here().cursor == before
+    // one page is left
+    s.renew([(200.0, 200.0)])
+    assert s.view.page == 0 && s.marks.lookup('b') is .None && [true for p in s.jumps.all if p.page > 0].len() == 0
 }

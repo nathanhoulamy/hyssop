@@ -26,6 +26,8 @@ const BETWEEN_KEYS_NS: u64 = 150_000_000
 const LONGEST_LOOK_NS: u64 = 2_000_000_000
 const MOST_FRAMES: u64 = 65536
 const LETTERS_SHOWN: u64 = 40
+/// From here on a key only waits, for as many tenths of a second as it is further.
+const PAUSES: u32 = 0xe200
 
 /// A key held down: how often it repeats, and for how long.
 struct Hold { name: str, key: u32, ctrl: bool, every_ns: u64, long_ns: u64 }
@@ -124,7 +126,8 @@ fn Bench.begin(mut b: Bench, now: u64) needs { Probe } {
 }
 
 fn Bench.type_next(mut b: Bench, mut a: App, now: u64) -> bool needs { Probe, std.sys.Stdio } {
-    let busy = a.tabs[a.at].session.view.moves() || a.strip.moves() || a.tabs[a.at].session.pending is .Some(_) || a.tabs[a.at].session.finder.goal is .Some(_) || a.tabs[a.at].session.notebook.saving || a.tabs[a.at].copies() || a.tabs[a.at].asked is .Some(_) || a.tabs[a.at].asked_beside.len() > 0 || a.explaining is .None && a.tabs[a.at].session.chooser.is_looking() && now - b.last < LONGEST_LOOK_NS
+    if now < b.last { return true }
+    let busy = a.tabs[a.at].session.view.moves() || a.strip.moves() || a.tabs[a.at].session.pending is .Some(_) || a.tabs[a.at].session.finder.goal is .Some(_) || a.tabs[a.at].session.notebook.saving || a.tabs[a.at].session.notebook.loading || a.tabs[a.at].copies() || a.tabs[a.at].asked is .Some(_) || a.tabs[a.at].asked_beside.len() > 0 || a.explaining is .None && a.tabs[a.at].session.chooser.is_looking() && now - b.last < LONGEST_LOOK_NS
     if !busy && b.done == 0 {
         // the frame that shows it comes after this turn
         b.done = now
@@ -144,7 +147,12 @@ fn Bench.type_next(mut b: Bench, mut a: App, now: u64) -> bool needs { Probe, st
     b.done = 0
     if b.typed > 0 { std.sys.Stdio.eprintln("${b.keys[b.typed - 1]} -> ${described(a.tabs[a.at].session)}${if a.tabs.len() > 1 { "; tabs: ${a.row()}" } else { "" }}${if a.tabs[a.at].session.message.clone() is .Some(said) { "; says: $said" } else { "" }} (after $took ms)") }
     if b.typed == b.keys.len() { return false }
-    Probe.press(b.keys[b.typed])
+    let key = b.keys[b.typed]
+    if key > PAUSES && key < PAUSES + 256 {
+        // for who changes the file meanwhile
+        std.sys.Stdio.eprintln("waiting")
+        b.last = now + (key - PAUSES).to_u64() * 100_000_000
+    } else { Probe.press(key) }
     b.typed += 1
     true
 }

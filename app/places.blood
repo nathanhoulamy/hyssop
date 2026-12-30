@@ -50,6 +50,13 @@ fn Jumps.forward(mut j: Jumps, times: u64) -> Option<Place> {
     .Some(j.all[j.at])
 }
 
+/// Forgets the places on pages that a document of so many does not have.
+fn Jumps.keep_pages(mut j: Jumps, pages: u64) {
+    let before = [p for p in j.all.view_of()[..j.at] if p.page < pages].len()
+    j.all = [p for p in j.all if p.page < pages]
+    j.at = before
+}
+
 /// Whether there is a place to go back to from here, or to go forward to.
 fn Jumps.leads_back(j: Jumps, here: Place) -> bool { if j.at < j.all.len() { j.at > 0 } else { j.all.any { (p: Place) -> bool => !p.is_near(here) } } }
 fn Jumps.leads_forward(j: Jumps) -> bool { j.at + 1 < j.all.len() }
@@ -67,4 +74,13 @@ test "places: back and forward go through the jumps" {
     assert j.forward(1) is .None && !j.leads_forward()
     j.remember(Place { page: 5, y: 3.0 })
     assert [p.page for p in j.all] == [1, 9, 20, 5]
+}
+
+test "places: jumps to pages that are gone are left out, and the others go on from where they were" {
+    let j = Jumps {}
+    for page in [1u64, 30, 5, 9] { j.remember(Place { page, y: 0.0 }) }
+    assert j.back(Place { page: 7, y: 0.0 }, 2) == .Some(Place { page: 5, y: 0.0 })
+    j.keep_pages(9)
+    assert [p.page for p in j.all] == [1, 5, 7] && j.at == 1
+    assert j.back(Place { page: 5, y: 0.0 }, 1) == .Some(Place { page: 1, y: 0.0 }) && j.forward(2) == .Some(Place { page: 7, y: 0.0 })
 }

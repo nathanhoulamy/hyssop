@@ -159,11 +159,14 @@ The list leaves out hidden folders, caches, the rest of `~/Library`, and files i
 | `:w ~/copy.pdf` `Shift-Cmd-s` | save a copy with all highlights and notes, including unsaved ones |
 | `:w! ~/copy.pdf` | the same, and replace the file if it exists |
 | `:w!` | save in a signed PDF without being asked |
+| `:e!` | reload the PDF and discard unsaved changes |
 | `:print` `Cmd-p` | print, or save the pages as a PDF |
 
 Hyssop only changes a PDF when you save it. It adds your highlights and notes at the end of a copy of the file, and then replaces the original with it. If something crashes, you have either the old file or the new one.
 
 Saving a copy doesn't save the original. You stay in the original, and its changes stay unsaved.
+
+**PDFs that change**: when another app changes an open PDF, as LaTeX does, Hyssop reloads it and you stay at the same place. If you have unsaved highlights or notes, Hyssop tells you instead and keeps the version you were reading. Type `:e!` to reload and discard your changes, or press `Shift-Cmd-s` to save a copy with them.
 
 **Signed PDFs**: if you save in a signed PDF, other apps will report that it was changed after signing. A certified PDF loses its certification. So Hyssop asks before the first save:
 

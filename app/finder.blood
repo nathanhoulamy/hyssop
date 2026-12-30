@@ -76,6 +76,14 @@ fn Session.give_up_search(mut s: Session) {
     s.return_to(origin.place)
 }
 
+/// Looks for the same in another version of the document, which has so many pages. A search on its way begins again on its page.
+fn Finder.renew(mut f: Finder, pages: u64, goal: Option<Goal>) {
+    let last = pages - 1
+    f.search = Search { phrase: f.search.phrase.clone(), from: std.num.min(f.search.from, last), forward: f.search.forward, ..Search.new(pages) }
+    f.goal = if goal is .Some(g) { .Some(Goal { page: std.num.min(g.page, last), at: .None, ..g }) } else { .None }
+    if f.origin is .Some(o) { f.origin = .Some(Origin { place: Place { page: std.num.min(o.place.page, last), ..o.place }, page: std.num.min(o.page, last), at: .None }) }
+}
+
 fn Session.tell_matches(mut s: Session) {
     s.finder.marking = true
     s.finder.counting = true

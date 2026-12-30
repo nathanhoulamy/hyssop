@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <CoreServices/CoreServices.h>
 #include <copyfile.h>
 #include <crt_externs.h>
 #include <errno.h>
@@ -12,6 +13,11 @@
 #include <poll.h>
 #include <sandbox.h>
 #include <stdio.h>
+#include <sys/clonefile.h>
+#include <sys/stat.h>
+
+// The loop waits long for an event while nothing happens: this ends the wait.
+void wake_window(void);
 
 // macOS keeps nearly all memory that a process has let go of for its next use, which for an engine was ten times what it needs. With this
 // variable it takes it back at once. It is read when a process starts, so we start once more, which takes 6 ms. Info.plist has it for
@@ -65,6 +71,64 @@ uint32_t shell_letter_with_option(uint32_t key, bool shift) {
 // and dates, so that the copy of a locked file is not locked. Gives the errno, or 0.
 int32_t shell_copy_file(const char *from, const char *to, bool as_new) {
     return copyfile(from, to, NULL, as_new ? COPYFILE_DATA | COPYFILE_XATTR | COPYFILE_EXCL : COPYFILE_CLONE | COPYFILE_ACL) == 0 ? 0 : errno;
+}
+
+// Sets a document aside as it is now, for an engine that goes on reading it while others write the file anew: a copy that shares its blocks,
+// which takes no time and no room. Gives its path, or nothing where the disk cannot do that.
+// ponytail: that is on any other disk than the one of the user's folder, and for a file that is only in iCloud. The engine reads the file itself
+// there, and has no more pages once others write into it, until the new version is whole. A real copy would do it, but takes long from a network.
+uint64_t temporary_place(const char *what, uint8_t *out, size_t cap);
+uint64_t shell_set_aside(const char *path, uint8_t *out, size_t cap) {
+    struct stat now;
+    uint64_t length = temporary_place("open", out, cap);
+    if (length == 0 || stat(path, &now) != 0 || now.st_flags & SF_DATALESS || clonefile(path, (char *)out, CLONE_NOOWNERCOPY) != 0) return 0;
+    // the copy of a locked file is locked too, and could not be deleted
+    chflags((char *)out, 0);
+    return length;
+}
+
+// Tells when the file of a document changes, or comes and goes. It goes by the path, so also when another file takes the place of the old one,
+// and needs no open file. What is written is told once the file is closed, and on a network volume mostly not at all.
+enum { QUIET_MS = 250 };
+static NSMutableOrderedSet<NSNumber *> *g_stirred;
+static void document_stirs(ConstFSEventStreamRef stream, void *tab, size_t n, void *paths, const FSEventStreamEventFlags *flags, const FSEventStreamEventId *ids) {
+    static NSMutableDictionary<NSNumber *, NSNumber *> *turns;
+    if (!turns) turns = [NSMutableDictionary dictionary];
+    if (!g_stirred) g_stirred = [NSMutableOrderedSet orderedSet];
+    NSNumber *key = @((uint64_t)tab), *turn = @(turns[key].unsignedLongLongValue + 1);
+    turns[key] = turn;
+    // who writes it in several steps is waited for
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, QUIET_MS * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (![turns[key] isEqual:turn]) return;
+        [turns removeObjectForKey:key];
+        [g_stirred addObject:key];
+        wake_window();
+    });
+}
+// Gives what ends it, or 0.
+uint64_t shell_watch_document(uint64_t tab, const uint8_t *path, size_t n) {
+    @autoreleasepool {
+        NSString *file = [[NSString alloc] initWithBytes:path length:n encoding:NSUTF8StringEncoding];
+        FSEventStreamRef stream = FSEventStreamCreate(NULL, document_stirs, &(FSEventStreamContext){.info = (void *)tab}, (__bridge CFArrayRef)@[file],
+            kFSEventStreamEventIdSinceNow, 0.1, kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer);
+        if (!stream) return 0;
+        FSEventStreamSetDispatchQueue(stream, dispatch_get_main_queue());
+        FSEventStreamStart(stream);
+        return (uint64_t)stream;
+    }
+}
+void shell_unwatch_document(uint64_t watch) {
+    FSEventStreamRef stream = (FSEventStreamRef)watch;
+    if (!stream) return;
+    FSEventStreamStop(stream);
+    FSEventStreamInvalidate(stream);
+    FSEventStreamRelease(stream);
+}
+// The tab of a document whose file has stirred, once for each, or 0.
+uint64_t shell_take_stirred_document(void) {
+    NSNumber *tab = g_stirred.firstObject;
+    if (tab) [g_stirred removeObjectAtIndex:0];
+    return tab.unsignedLongLongValue;
 }
 
 bool shell_system_is_dark(void) {
@@ -197,8 +261,7 @@ double shell_take_pinch(void) {
     return by;
 }
 
-// The loop waits long for an event while nothing happens. This one comes when macOS turns light or dark.
-void wake_window(void);
+// This one comes when macOS turns light or dark.
 @interface Appearance : NSObject
 @end
 @implementation Appearance
@@ -559,7 +622,8 @@ static unsigned short place_of(unichar key) {
 // Testing only: presses a key in our own window, or in the question over it, by the way that a real one comes. 27 is Escape, 4 and 21
 // are Control with d and u, 9 is Control with i and U+21E5 is Tab, 17 is Cmd-Q and 31 is Cmd-/. From U+E000 on they are all keys with Cmd, capitals with Shift too, but
 // U+E009 is Ctrl-Tab, and the arrows up and down are Cmd with + and -. Those with Cmd go to the menu first, as the system does it.
-// U+E100 prints all menus, and those after it choose an item by the number that it has there.
+// U+E100 prints all menus, and those after it choose an item by the number that it has there. From U+E200 on they are only waited for,
+// in `Bench.type_next`.
 void shell_check_menus(uint32_t number);
 void shell_press(uint32_t ch) {
     if (ch >= 0xE100 && ch < 0xE200) return shell_check_menus(ch - 0xE100);

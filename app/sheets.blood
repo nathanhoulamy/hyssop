@@ -86,6 +86,12 @@ fn Sheets.is_there(s: Sheets, page: u64) -> bool { if s.index_of(page) is .Some(
 /// Has a page drawn again, which is shown as it was until then.
 fn Sheets.outdate(mut s: Sheets, page: u64) { for i in 0..s.all.len() { if s.all[i].page == page { s.all[i].outdated = true } } }
 
+/// Has all of them drawn again, of a document that has so many pages now.
+fn Sheets.renew(mut s: Sheets, mut sh: ui.Window, pages: u64) needs { ui.WindowHost } {
+    s.drop_all(mut sh) { (one: Sheet) -> bool => one.page >= pages }
+    for i in 0..s.all.len() { s.all[i].outdated = true }
+}
+
 /// Pages to have ready: those that are seen, and then those around, first the way things move.
 fn pages_to_prepare(view: Viewport) -> Vec<u64> {
     let (first, end) = view.visible()

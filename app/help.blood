@@ -91,7 +91,7 @@ priv fn all_entries() -> Vec<(str, Vec<Entry>)> {
             always("Save highlights and notes", ["<D-s>", ":w"])
             entry("Save a copy", [Action.Tabs { what: .SaveCopy }]).and(["<D-S-s>", ":w file"])
             entry("Print", [Action.Tabs { what: .Print }]).and(["<D-p>", ":print"])
-            always("Close with or without saving", [":wq", ":q!"])
+            always("Save and close, discard or reload", [":wq", ":q!", ":e!"])
             always("Quit", ["<D-q>", ":qa"])
         ])
         ("Tabs", [

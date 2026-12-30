@@ -1,9 +1,26 @@
 /// What the window has done by others: questions to the engine processes, one for each tab, which are started again whenever
-/// they fail, and saves. The errands of a tab are run one after the other, on a thread of its own. Documents are looked for on
-/// another one.
+/// they fail, saves, and new versions of the documents. The errands of a tab are run one after the other, on a thread of its own.
+/// Documents are looked for on another one.
 namespace reader
 
-enum Errand { Question { ask: Ask }, Save { changes: Changes }, Copy { changes: Changes, to: str, kind: CopyKind }, Unlock { password: Vec<u8> } }
+/// Tells when the file of a tab may be another one, by `take_stirred_document` of `Mac`.
+shareable extern service Watch {
+    /// Gives what ends it.
+    fn begin(tab: u64, path: [u8]) -> u64 = "shell_watch_document";
+    fn end(watch: u64) = "shell_unwatch_document";
+    fn wake() = "shell_wake";
+}
+
+enum Errand {
+    Question { ask: Ask }
+    Save { changes: Changes }
+    Copy { changes: Changes, to: str, kind: CopyKind }
+    Unlock { password: Vec<u8> }
+    /// Whether the file is another one than the document that was opened.
+    Look
+    /// To go on with what the file is now, if that is whole and can be read. If the reader has `asked` for it, also if nobody has changed it.
+    Renew { asked: bool }
+}
 
 /// The document of a tab is given each time: the first errand of a tab starts its engine, and there is no other sign of it.
 enum Work {
@@ -20,6 +37,12 @@ enum Reply {
     Copied { to: str, kind: CopyKind, password: Vec<u8> }
     NotCopied { to: str, kind: CopyKind, why: SaveError }
     Documents { rows: Vec<Row>, picker: Picker, recent: bool }
+    /// Others have changed the file. The engine still has what it was.
+    Changed
+    /// The engine has another version now, of which these are the pages. What is asked before this is told is about it too.
+    Renewed { got: Got, asked: bool }
+    /// It has the one of before, and there may be something to say about that.
+    Kept { why: str }
 }
 
 /// To one tab, which may be gone by then.
@@ -29,7 +52,7 @@ struct Told { tab: u64, reply: Reply }
 linear struct Worker { tab: u64, errands: std.sync.Sink<Errand> }
 
 /// Hands out the work for as long as there can be any.
-fn run_engines(exe: str, work: std.sync.Channel<Work>, replies: std.sync.Channel<Told>) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, FileCopier } {
+fn run_engines(exe: str, work: std.sync.Channel<Work>, replies: std.sync.Channel<Told>) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks, FileCopier, Watch } {
     // a new thread takes its document here, and brings its worker there
     let paths = std.sync.Channel.unbounded<str>()
     let doors = std.sync.Channel.unbounded<Worker>()
@@ -71,45 +94,51 @@ priv fn let_go(move w: Worker) {
 
 /// Runs the errands of a tab until nobody can bring any more. The password of its document is kept here and in the engine, and nowhere
 /// else: a new engine gets it from here.
-fn run_errands(exe: str, tab: u64, paths: std.sync.Channel<str>, doors: std.sync.Channel<Worker>, replies: std.sync.Channel<Told>) needs { std.sys.Process, std.sys.Fs, FileCopier } {
+fn run_errands(exe: str, tab: u64, paths: std.sync.Channel<str>, doors: std.sync.Channel<Worker>, replies: std.sync.Channel<Told>) needs { std.sys.Process, std.sys.Fs, FileCopier, Watch } {
     let path = (try paths.recv()).ok() ?? return
     let errands = std.sync.Channel.unbounded<Errand>()
     match move doors.send(Worker { tab, errands: errands.sink() }) {
         .Ok(_) => {}
         .Err(.Full { item }) | .Err(.Closed { item }) => let_go(move item)
     }
-    // before the engine opens the file: a change by others after this is seen when it is saved
-    let opened: Option<FileStamp> = (try FileStamp.of(path)).ok()
+    // before the engine opens the file: a change by others after this is told, and seen when it is saved
+    let watch = Watch.begin(tab, std.bytes.of_str(path))
+    let edition = Edition.of(path)
     let password: Vec<u8> = []
     defer password.zeroize()
     loop {
-        let made = try start_engine(exe, path)
+        let is_there = edition.is_there(path)
+        let made: Result<std.sys.IoChild, std.sys.IoError> = if is_there { try start_engine(exe, edition.at) } else { .Err(std.sys.io(.NotFound, path)) }
         if move made is .Ok(engine) {
-            // if the file is another one by now, its tab asks again
+            // if it is another one after all, its tab asks again
             if password.len() > 0 {
                 let got = unlock(mut engine, mut password)
                 if got.a == 0 { let _ = replies.try_send(Told { tab, reply: Reply.Answer { got } }) }
             }
-            let over = serve(mut engine, exe, path, tab, mut opened, mut password, errands, replies)
+            let over = serve(mut engine, exe, path, tab, mut edition, mut password, errands, replies)
             std.sys.IoChild.abort(move engine)
             if over { break }
         } else {
             // it may start for the next errand; until then nobody waits for an answer that never comes
             let next = try errands.recv()
             if move next is .Ok(errand) {
-                let reply = match move errand {
-                    .Question { ask } => Reply.Answer { got: Got { ask } }
-                    .Save { changes } => save(exe, path, mut opened, changes)
-                    .Copy { changes, to, kind } => copy_out(exe, path, opened, changes, to, kind, password)
+                let reply: Option<Reply> = match move errand {
+                    .Question { ask } => {
+                        if !is_there { tell(replies, tab, .Changed) }
+                        .Some(Reply.Answer { got: Got { ask } })
+                    }
                     .Unlock { password: said } => {
                         said.zeroize()
-                        Reply.Answer { got: Got { ask: Ask { what: reader.engine.UNLOCK } } }
+                        .Some(Reply.Answer { got: Got { ask: Ask { what: reader.engine.UNLOCK } } })
                     }
+                    other => run_apart(exe, path, mut edition, mut password, move other)
                 }
-                let _ = replies.try_send(Told { tab, reply: move reply })
+                if move reply is .Some(it) { tell(replies, tab, move it) }
             } else { break }
         }
     }
+    Watch.end(watch)
+    edition.let_go(path)
     std.sync.Channel.release(move errands)
 }
 
@@ -129,24 +158,20 @@ fn find_documents(home: str, recent: bool, asks: std.sync.Channel<Lookup>, repli
 }
 
 /// Goes on for as long as this engine is good. True when there will be no more errands.
-fn serve(mut engine: std.sys.IoChild, exe: str, path: str, tab: u64, mut opened: Option<FileStamp>, mut password: Vec<u8>, errands: std.sync.Channel<Errand>, replies: std.sync.Channel<Told>) -> bool needs { std.sys.Process, std.sys.Fs, FileCopier } {
+fn serve(mut engine: std.sys.IoChild, exe: str, path: str, tab: u64, mut edition: Edition, mut password: Vec<u8>, errands: std.sync.Channel<Errand>, replies: std.sync.Channel<Told>) -> bool needs { std.sys.Process, std.sys.Fs, FileCopier, Watch } {
     loop {
         let next = try errands.recv()
         if move next is .Ok(errand) { match move errand {
             .Question { ask } => {
                 let got = try { exchange(mut engine, ask, [])? } catch { std.sys.IoError { .. } => Got { ask } }
+                if edition.is_spoilt(path) {
+                    got = Got { ask }
+                    tell(replies, tab, .Changed)
+                }
                 let lost = got.lost
                 let _ = replies.try_send(Told { tab, reply: Reply.Answer { got: move got } })
                 if lost { return false }
             }
-            .Save { changes } => {
-                let reply = save(exe, path, mut opened, changes)
-                let saved = reply is .Saved
-                let _ = replies.try_send(Told { tab, reply: move reply })
-                // this engine has the file of before
-                if saved { return false }
-            }
-            .Copy { changes, to, kind } => { let _ = replies.try_send(Told { tab, reply: copy_out(exe, path, opened, changes, to, kind, password) }) }
             .Unlock { password: said } => {
                 password.zeroize()
                 password = move said
@@ -155,24 +180,76 @@ fn serve(mut engine: std.sys.IoChild, exe: str, path: str, tab: u64, mut opened:
                 let _ = replies.try_send(Told { tab, reply: Reply.Answer { got: move got } })
                 if lost { return false }
             }
+            other => if move run_apart(exe, path, mut edition, mut password, move other) is .Some(reply) {
+                let is_newer = reply is .Saved || reply is .Renewed { .. }
+                tell(replies, tab, move reply)
+                // this engine has the document of before
+                if is_newer { return false }
+            }
         } } else { return true }
     }
 }
 
-fn save(exe: str, path: str, mut opened: Option<FileStamp>, changes: Changes) -> Reply needs { std.sys.Process, std.sys.Fs, FileCopier } {
-    let before = opened ?? return Reply.NotSaved { why: .Changed }
+/// The window waits for what it has asked for, but nobody waits for word that a file has changed.
+priv fn tell(replies: std.sync.Channel<Told>, tab: u64, move reply: Reply) needs { Watch } {
+    let wakes = reply is .Changed
+    let _ = replies.try_send(Told { tab, reply: move reply })
+    if wakes { Watch.wake() }
+}
+
+/// What the engine of the tab has no part in. Gives what there is to tell.
+fn run_apart(exe: str, path: str, mut edition: Edition, mut password: Vec<u8>, move errand: Errand) -> Option<Reply> needs { std.sys.Process, std.sys.Fs, FileCopier } {
+    match move errand {
+        .Question { .. } | .Unlock { .. } => .None
+        .Save { changes } => .Some(save(exe, path, mut edition, changes))
+        .Copy { changes, to, kind } => .Some(copy_out(exe, path, edition, changes, to, kind, password))
+        .Look => if (try FileStamp.of(path)) is .Ok(now) && edition.opened != .Some(now) { .Some(.Changed) } else { .None }
+        .Renew { asked } => .Some(renew(exe, path, mut edition, mut password, asked))
+    }
+}
+
+fn save(exe: str, path: str, mut edition: Edition, changes: Changes) -> Reply needs { std.sys.Process, std.sys.Fs, FileCopier } {
+    let before = edition.opened ?? return Reply.NotSaved { why: .Changed }
     match try save_changes(exe, path, before, changes) {
         .Ok(now) => {
-            opened = .Some(now)
+            edition.let_go(path)
+            edition = Edition.of(path)
+            // somebody was quicker: no engine reads that before the tab knows of it
+            if edition.opened != .Some(now) {
+                edition.let_go(path)
+                edition = Edition.in_place(path, now)
+            }
             Reply.Saved
         }
         .Err(why) => Reply.NotSaved { why }
     }
 }
 
-fn copy_out(exe: str, path: str, opened: Option<FileStamp>, changes: Changes, to: str, kind: CopyKind, password: Vec<u8>) -> Reply needs { std.sys.Process, std.sys.Fs, FileCopier } {
-    let before = opened ?? return Reply.NotCopied { to: to.clone(), kind, why: .Changed }
-    match try copy_changes(exe, path, before, changes, to, kind, password) {
+/// Puts what the file is now in the place of the edition, once an engine of its own has read it. The password stays if it opens that too,
+/// or if there is nothing to open any more.
+fn renew(exe: str, path: str, mut edition: Edition, mut password: Vec<u8>, asked: bool) -> Reply needs { std.sys.Process, std.sys.Fs, FileCopier } {
+    let next = Edition.of(path)
+    if next.opened is .None { return Reply.Kept { why: if asked { "Not reloaded: the file was moved or deleted" } else { "" } } }
+    if next.opened == edition.opened && !asked {
+        next.let_go(path)
+        return Reply.Kept { why: "" }
+    }
+    let ask = Ask { what: reader.engine.PAGES, side: if asked { 0 } else { reader.engine.IF_WHOLE } }
+    let read = try ask_apart(exe, next.at, ask, [], password)
+    let opens = !(read is .Err(.Changed))
+    if !opens { read = try ask_apart(exe, next.at, ask, [], []) }
+    if move read is .Ok(got) { if (got.a > 0 || got.b == reader.engine.LOCKED) && next.is_there(path) {
+        if !opens { password.zeroize() }
+        edition.let_go(path)
+        edition = move next
+        return Reply.Renewed { got: move got, asked }
+    } }
+    next.let_go(path)
+    Reply.Kept { why: if asked { "Not reloaded: the file could not be opened. It may be damaged or incomplete" } else { "" } }
+}
+
+fn copy_out(exe: str, path: str, edition: Edition, changes: Changes, to: str, kind: CopyKind, password: Vec<u8>) -> Reply needs { std.sys.Process, std.sys.Fs, FileCopier } {
+    match try copy_changes(exe, path, edition, changes, to, kind, password) {
         .Ok(place) => Reply.Copied { to: place, kind, password: if kind == .Print { password.clone() } else { [] } }
         .Err(why) => Reply.NotCopied { to: to.clone(), kind, why }
     }
@@ -181,7 +258,7 @@ fn copy_out(exe: str, path: str, opened: Option<FileStamp>, changes: Changes, to
 test "errands: what an engine that does not start is asked is answered all the same" {
     let work = std.sync.Channel.unbounded<Work>()
     let replies = std.sync.Channel.unbounded<Told>()
-    provide { std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.tasks.PoolTasks, PlainCopier } {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.SystemProcess, std.tasks.PoolTasks, PlainCopier, Watch } {
         let _ = try std.sys.Fs.write("/a.pdf", std.bytes.of_str("a file"))
         for page in 0u64..2 { let _ = work.send(Work.Errand { tab: 7, path: "/a.pdf", errand: Errand.Question { ask: Ask { page } } }) }
         let _ = work.send(Work.Errand { tab: 7, path: "/a.pdf", errand: Errand.Save { changes: Changes {} } })
@@ -195,4 +272,24 @@ test "errands: what an engine that does not start is asked is answered all the s
     assert (try replies.recv()) is .Ok(told) && told.reply is .Answer { got } && got.lost && got.ask.what == reader.engine.UNLOCK
     std.sync.Channel.release(move work)
     std.sync.Channel.release(move replies)
+}
+
+test "errands: a file that others have changed is told of, and one that cannot be read does not take the place of the one of before" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, PlainCopier } {
+        let _ = try std.sys.Fs.write("/a.pdf", std.bytes.of_str("a file"))
+        let (edition, password): (Edition, Vec<u8>) = (Edition.of("/a.pdf"), b"a word".to_vec())
+        assert run_apart("/no", "/a.pdf", mut edition, mut password, .Look) is .None
+        // nobody has asked for the same once more
+        assert run_apart("/no", "/a.pdf", mut edition, mut password, Errand.Renew { asked: false }) is .Some(.Kept { why }) && why == ""
+        let _ = try std.sys.Fs.write("/a.pdf", std.bytes.of_str("another file"))
+        assert run_apart("/no", "/a.pdf", mut edition, mut password, .Look) is .Some(.Changed)
+        assert run_apart("/no", "/a.pdf", mut edition, mut password, Errand.Renew { asked: false }) is .Some(.Kept { why: silent }) && silent == ""
+        assert run_apart("/no", "/a.pdf", mut edition, mut password, Errand.Renew { asked: true }) is .Some(.Kept { why: told }) && told.starts_with("Not reloaded")
+        assert password == b"a word".to_vec() && (try std.sys.Fs.read(edition.at)) is .Ok(kept) && std.bytes.eq(kept, std.bytes.of_str("a file"))
+        let _ = try std.sys.Fs.remove("/a.pdf")
+        assert run_apart("/no", "/a.pdf", mut edition, mut password, .Look) is .None
+        assert run_apart("/no", "/a.pdf", mut edition, mut password, Errand.Renew { asked: true }) is .Some(.Kept { why: gone }) && gone.contains("moved or deleted")
+        edition.let_go("/a.pdf")
+        password.zeroize()
+    }
 }

@@ -51,6 +51,12 @@ struct Tab {
     bookmark: Option<Bookmark> = .None
     /// Something that is seen has changed.
     changed: bool = true
+    /// Its file may be another one by now, or it is, or the reader wants to have it loaded again whatever is not saved.
+    stirred: bool = false
+    outdated: bool = false
+    to_reload: bool = false
+    /// Another version is open now, and what is seen of it is still to come.
+    renewed: bool = false
     /// The changes are to be handed over to be saved.
     to_save: bool = false
     /// A copy of the document with its changes that is to be made, and where. One is made at a time.
@@ -160,7 +166,7 @@ fn Tab.send_changes(mut tab: Tab, work: std.sync.Channel<Work>) {
 
 /// Has a copy made. A save comes first: what it writes is no change any more.
 fn Tab.send_copy(mut tab: Tab, work: std.sync.Channel<Work>, home: str) needs { Printing } {
-    if tab.copying || tab.session.notebook.saving { return }
+    if tab.copying || tab.session.notebook.saving || tab.session.notebook.loading { return }
     let (said, kind) = tab.to_copy.clone() ?? return
     tab.to_copy = .None
     let to = if kind == .Print { place_to_print() ?? {
@@ -173,6 +179,63 @@ fn Tab.send_copy(mut tab: Tab, work: std.sync.Channel<Work>, home: str) needs { 
 
 /// Whether a copy is being made, or is to be.
 fn Tab.copies(tab: Tab) -> bool { tab.copying || tab.to_copy is .Some(_) }
+
+/// Has the file looked at when it has stirred, and loaded again when it is another one: as soon as nothing is lost by it, or put away that the
+/// reader is just using. That is a list, a preview or the letters of links; a selection goes, but not while the button is down.
+fn Tab.send_renewal(mut tab: Tab, work: std.sync.Channel<Work>) {
+    let s = tab.session
+    if !tab.begun || s.notebook.loading || s.notebook.saving || tab.copies() || tab.leaving || tab.lock == .Tries { return }
+    if tab.stirred {
+        tab.stirred = false
+        tab.send(work, .Look)
+    }
+    let is_free = !s.notebook.holds() && s.pending is .None && s.chooser.listing is .None && s.guide.hints is .None && s.guide.preview is .None && tab.mouse.press is .None
+    if !tab.to_reload && !(tab.outdated && is_free) { return }
+    tab.send(work, Errand.Renew { asked: tab.to_reload })
+    tab.session.notebook.loading = true
+    tab.to_reload = false
+    tab.outdated = false
+}
+
+/// Others have changed the file. The reader need not know, but if that is not loaded for the sake of what is not saved.
+fn Tab.take_change(mut tab: Tab) {
+    if !tab.outdated && tab.session.notebook.holds() {
+        tab.session.message = .Some("This file was changed by another app. Type :e! to reload it and discard your changes, or press \u{21e7}\u{2318}S to save a copy")
+        tab.changed = true
+    }
+    tab.outdated = true
+}
+
+/// Goes on with another version of the document. The pictures of before stay until there are new ones.
+fn Tab.renew(mut tab: Tab, mut sh: ui.Window, move got: Got, asked: bool) needs { ui.WindowHost } {
+    tab.asked = .None
+    tab.asked_beside = []
+    tab.lost = Set.new()
+    tab.mouse = Mouse { x: tab.mouse.x, y: tab.mouse.y }
+    tab.lock = .Open
+    tab.session.notebook.loading = false
+    if got.b == reader.engine.LOCKED { tab.forget_document(mut sh) } else {
+        if tab.session.view.pages.len() > 0 {
+            tab.drop_figure(mut sh)
+            tab.drop_block(mut sh)
+            tab.sheets.renew(mut sh, got.a)
+            tab.renewed = true
+        }
+        tab.session.message = if asked { .Some("Reloaded") } else { .None }
+    }
+    tab.take_answer(mut sh, move got)
+}
+
+/// Whether all that is seen of another version is here, so that it can take the place of the one of before in one step.
+priv fn Tab.has_renewed(tab: Tab) -> bool {
+    let view = tab.session.view
+    let (first, end) = view.visible()
+    for n in first..end {
+        if !tab.sheets.is_sharp(n, view.size(n)) && tab.drawing(n, view.size(n)) is .Some(_) { return false }
+        if !tab.session.has(Need.Text { page: n }) || !tab.session.has(Need.Notes { page: n }) { return false }
+    }
+    tab.session.pending is .None
+}
 
 /// Hands over what has to be done elsewhere for the tab that is seen. The first errand starts its engine.
 fn Tab.send_errands(mut tab: Tab, work: std.sync.Channel<Work>, lookups: std.sync.Channel<Lookup>, recents: std.sync.Channel<Lookup>) {
@@ -216,7 +279,7 @@ fn Tab.take_answer(mut tab: Tab, mut sh: ui.Window, move got: Got) needs { ui.Wi
             return
         }
         if !got.lost {
-            tab.session.open(page_sizes(got))
+            if tab.session.view.pages.len() > 0 { tab.session.renew(page_sizes(got)) } else { tab.session.open(page_sizes(got)) }
             tab.session.notebook.refusal = Refusal.of(got.b % SEAL_STEP)
             tab.session.notebook.seal = Seal.of(got.b)
         }
@@ -236,7 +299,7 @@ fn Tab.take_answer(mut tab: Tab, mut sh: ui.Window, move got: Got) needs { ui.Wi
     } else if got.ask.what == reader.engine.LABELS {
         tab.session.labels = .Some(labels_of(got))
         tab.session.resume()
-    } else if got.lost || got.a == 0 || got.b == 0 {
+    } else if got.lost || got.a == 0 || got.b == 0 || page >= tab.session.view.pages.len() {
         let _ = tab.lost.insert(got.ask)
     } else {
         let picture = Picture.of(got.a, got.b, HEAD, move got.bytes) ?? {
@@ -282,7 +345,7 @@ fn Tab.save(mut tab: Tab) {
     if tab.session.notebook.saving { return }
     if !tab.session.notebook.unsaved() {
         tab.session.message = .Some("No changes to save")
-    } else {
+    } else if tab.session.may_write() {
         tab.session.notebook.saving = true
         tab.to_save = true
     }
@@ -293,6 +356,9 @@ fn Tab.save_anyway(mut tab: Tab) {
     if tab.session.notebook.unsaved() { tab.session.notebook.seal = .None }
     tab.save()
 }
+
+/// Loads what the file is now, without what is not saved. `run` sends the errand.
+fn Tab.reload(mut tab: Tab) { if tab.is_empty() { tab.session.message = .Some("No document to reload") } else { tab.to_reload = true } }
 
 /// Has the document copied to another file, or for the printer, which needs no place. `run` sends the errand.
 fn Tab.copy_to(mut tab: Tab, move to: str, kind: CopyKind) {
@@ -371,7 +437,7 @@ fn Tab.is_there(tab: Tab) -> bool {
     if view.pages.len() == 0 { return tab.session.message is .Some(_) || tab.lock != .Open }
     let (first, end) = view.visible()
     for n in first..end { if !(tab.sheets.is_there(n) && (!view.fitted || tab.sheets.has_large(n))) && tab.first_drawing(n) is .Some(_) { return false } }
-    true
+    !tab.renewed || tab.has_renewed()
 }
 
 /// Gives the pages their room and the gap between them, and says how many points further down they are by the room than they would
@@ -440,4 +506,43 @@ test "tab: a search asks for a picture when it has something new to tell, and no
         tab.changed = false
         assert !tab.search_on() && !tab.changed
     }
+}
+
+test "tab: another version is loaded once nothing is lost by it, or put away that is just used, and the reader is told once if it is not" {
+    let work = std.sync.Channel.unbounded<Work>()
+    let tab = Tab { path: "/a.pdf", begun: true, session: reading(), stirred: true }
+    tab.send_renewal(work)
+    assert work.try_recv().ok() is .Some(.Errand { errand: .Look, .. }) && !tab.stirred && work.len() == 0
+    let _ = tab.session.type_keys("wvees")
+    tab.take_change()
+    tab.send_renewal(work)
+    assert tab.outdated && work.len() == 0 && (tab.session.message.clone() ?? "").contains(":e!")
+    tab.session.message = .None
+    tab.take_change()
+    assert tab.session.message is .None
+    // the way out, by which the highlight goes, and nothing new is made meanwhile
+    tab.reload()
+    tab.send_renewal(work)
+    assert work.try_recv().ok() is .Some(.Errand { errand: .Renew { asked }, .. }) && asked && tab.session.notebook.loading && !tab.outdated
+    assert !tab.session.may_write()
+    tab.save()
+    tab.stirred = true
+    tab.send_renewal(work)
+    assert !tab.to_save && work.len() == 0 && tab.session.notebook.unsaved()
+    // it could not be read, and the highlight is taken back
+    tab.session.notebook.loading = false
+    let _ = tab.session.type_keys("u")
+    tab.stirred = false
+    tab.outdated = true
+    tab.mouse.press = .Some(Press { x: 1.0, y: 1.0, clicks: 1, dragged: false })
+    tab.send_renewal(work)
+    tab.mouse.press = .None
+    tab.session.choose_from(.Chapters)
+    tab.send_renewal(work)
+    assert work.len() == 0
+    tab.session.abandon()
+    tab.session.chooser = Chooser {}
+    tab.send_renewal(work)
+    assert work.try_recv().ok() is .Some(.Errand { errand: .Renew { asked: again }, .. }) && !again
+    std.sync.Channel.release(move work)
 }

@@ -94,15 +94,16 @@ static dispatch_group_t g_printing;
 static NSString *g_word;
 static NSURL *g_waiting;
 
-// Where a copy that is to be printed goes, or nothing: the folder of the system for this, which only the user can read, and which
+// A path for a copy that is there for a while, or nothing: in the folder of the system for this, which only the user can read, and which
 // the system empties, should we not come to it.
-uint64_t shell_place_to_print(uint8_t *out, size_t cap) {
+uint64_t temporary_place(const char *what, uint8_t *out, size_t cap) {
     char folder[PATH_MAX];
     size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, folder, sizeof folder);
     if (n == 0 || n > sizeof folder) return 0;
-    int length = snprintf((char *)out, cap, "%shyssop-%s.pdf", folder, NSUUID.UUID.UUIDString.UTF8String);
+    int length = snprintf((char *)out, cap, "%shyssop-%s-%s.pdf", folder, what, NSUUID.UUID.UUIDString.UTF8String);
     return length > 0 && (size_t)length < cap ? (uint64_t)length : 0;
 }
+uint64_t shell_place_to_print(uint8_t *out, size_t cap) { return temporary_place("print", out, cap); }
 
 // What there is to say about a print, once.
 uint64_t shell_take_word_of_print(uint8_t *out, size_t cap) {
