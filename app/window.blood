@@ -693,7 +693,7 @@ priv fn show(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.
     Mac.hide_buttons()
     Mac.take_title_bar()
     Mac.watch_pinch()
-    let sh = ui.Window.open(WINDOW_WIDTH, WINDOW_HEIGHT, "Hyssop", ui.tokens.Theme.Light, .Standard { tabbed: true })
+    let sh = ui.Window.open(WINDOW_WIDTH, WINDOW_HEIGHT, "Hyssop", .Light, .Standard { tabbed: true })
     if !sh.is_open() {
         std.sys.Stdio.eprintln("hyssop: could not open a window")
         return false

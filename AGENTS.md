@@ -1,6 +1,6 @@
 # Hyssop, for agents and new people
 
-A keyboard-driven PDF reader for macOS, written in Blood 0.0.25. `README.md` says what it does, `docs/` has all keys, settings and themes, `CONTRIBUTING.md` has the table of all modules and the rules for the code. This file is the short way in.
+A keyboard-driven PDF reader for macOS, written in Blood 0.0.28. `README.md` says what it does, `docs/` has all keys, settings and themes, `CONTRIBUTING.md` has the table of all modules and the rules for the code. This file is the short way in.
 
 ## Two processes from one binary, and a third for printing
 

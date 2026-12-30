@@ -25,7 +25,7 @@ You may have to do this again after `brew upgrade`, or when you download a new v
 
 ### Build from source
 
-You need Xcode's command line tools and [Blood](https://github.com/anomalyco/blood) 0.0.25. An app you build yourself opens without the warning.
+You need Xcode's command line tools and [Blood](https://github.com/anomalyco/blood) 0.0.28. An app you build yourself opens without the warning.
 
     git clone https://github.com/nathanhoulamy/hyssop.git
     cd hyssop
