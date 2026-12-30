@@ -7,6 +7,7 @@ cask "hyssop" do
   desc "Keyboard-driven PDF reader with Vim motions"
   homepage "https://github.com/nathanhoulamy/hyssop"
 
+  auto_updates true
   depends_on arch: :arm64
   depends_on macos: :sequoia
 
@@ -22,6 +23,6 @@ cask "hyssop" do
     One more step: Hyssop isn't notarized by Apple, so macOS blocks it the first time.
       1. Open Hyssop and close the warning.
       2. Go to System Settings > Privacy & Security and click "Open Anyway".
-    You may have to do this again after an update.
+    You may have to do this again after "brew upgrade", but not after Check for Updates in Hyssop.
   EOS
 end

@@ -704,10 +704,15 @@ static bool is_asked_again(void) {
     return true;
 }
 
+// The window with the documents.
+NSWindow *window_to_ask_in(void) {
+    for (NSWindow *w in NSApp.windows) if (w.visible && w.contentView.layer && w != g_settings.window) return w;
+    return nil;
+}
+
 // Shows the question over the window. The buttons mean these answers, in their order.
 static void put_question(uint32_t first, uint32_t second, uint32_t third) {
-    NSWindow *window;
-    for (NSWindow *w in NSApp.windows) if (w.visible && w.contentView.layer && w != g_settings.window) { window = w; break; }
+    NSWindow *window = window_to_ask_in();
     void (^answered)(NSModalResponse) = ^(NSModalResponse button) {
         g_answer = button == NSAlertFirstButtonReturn ? first : button == NSAlertSecondButtonReturn ? second : button == NSAlertThirdButtonReturn ? third : 3;
         if ((g_answer == 1 || g_answer == 2) && g_question.suppressionButton.state) [g_store setObject:g_answer == 1 ? @"save" : @"discard" forKey:@"closing"];

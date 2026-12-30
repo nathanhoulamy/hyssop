@@ -175,6 +175,7 @@ fn App.leave_all(mut a: App, anyway: bool) {
 /// Nothing is closed after all: the reader has thought better of it, or a save has failed.
 fn App.stay(mut a: App) {
     a.quitting = false
+    a.updating = false
     a.asking = .None
     a.to_ask = false
     for i in 0..a.tabs.len() {
@@ -210,16 +211,18 @@ fn App.keep_tabs(mut a: App, at_end: bool, clock: u64) needs { Defaults } {
 }
 
 /// Opens the documents that were open last, unless the reader does not want that or their window is still there. Others that Hyssop
-/// was started with come beside them then, but not if the reader wants each in a window of its own.
+/// was started with come beside them then, but not if the reader wants each in a window of its own. After an update they come back
+/// whatever the settings say.
 fn App.bring_back(mut a: App, for_others: bool) needs { Defaults, Documents } {
     let wished = Preferences.from { name => read_stored(name) }
-    if !wished.reopens_tabs || for_others && wished.opening is .Window || Defaults.tabs_are_open() { return }
+    let restarted = read_stored(RESTARTED).len() > 0
+    if !wished.reopens_tabs && !restarted || for_others && wished.opening is .Window || Defaults.tabs_are_open() { return }
     let last = stored_tabs()
     let gone = documents_gone(last.paths)
     let left = last.only { path => !gone.contains(path) }
     a.open_all(left.paths, .Tab)
     a.go_to(left.seen)
-    if wished.opens_where_stopped { for i in 0..std.num.min(a.tabs.len(), left.places.len()) { a.tabs[i].bookmark = left.places[i] } }
+    if wished.opens_where_stopped || restarted { for i in 0..std.num.min(a.tabs.len(), left.places.len()) { a.tabs[i].bookmark = left.places[i] } }
 }
 
 /// Whether nothing is lost by closing it.

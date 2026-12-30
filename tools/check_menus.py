@@ -158,7 +158,7 @@ def situation(name, keys, *documents, can, on):
     return menu
 
 
-SEEN = ["System", "Light", "Dark", "Top", "Bottom", "Left", "Right"]
+SEEN = ["Check for Updates…", "System", "Light", "Dark", "Top", "Bottom", "Left", "Right"]
 FILE = ["Save a Copy…", "Print…", "Show in Finder"]
 TURN = ["Next Page", "Previous Page", "First Page", "Last Page", "Go to Page…"]
 READ = [*FILE, *SEEN, *TURN, "Find…", "Zoom In", "Zoom Out", "Original Colors", "Present", "Table of Contents", "All Highlights and Notes", "Add Note"]

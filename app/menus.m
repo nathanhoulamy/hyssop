@@ -88,7 +88,9 @@ static bool is_pressed(NSMenuItem *item) {
 // The menus do not keep the object that they call.
 static Menus *g_menus;
 
+// Without a title it is that of the application.
 static NSMenu *menu_in(NSMenu *menu, NSString *title, NSInteger at) {
+    if (title.length == 0) return menu.itemArray.firstObject.submenu;
     for (NSMenuItem *item in menu.itemArray) if ([item.submenu.title isEqualToString:title]) return item.submenu;
     NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
     item.submenu = [[NSMenu alloc] initWithTitle:title];

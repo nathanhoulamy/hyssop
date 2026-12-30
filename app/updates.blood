@@ -1,0 +1,45 @@
+/// Updating the application, after the reader has asked for it in the menu. What is asked on the network, whether the answer is
+/// from us, and taking the place of the old version is in `updates.m`. For the tabs it is like any other end, with the questions to save,
+/// but that they come back in the new version.
+namespace reader
+
+shareable extern service Updates {
+    fn check() = "shell_check_for_updates";
+    fn take_ready() -> bool = "shell_take_update";
+    fn go() = "shell_go_on_with_update";
+    fn finish() = "shell_finish_update";
+}
+
+/// `updated` or `failed` for the first window after an update, as `shell_finish_update` writes it.
+const RESTARTED: str = "restarted"
+
+/// What that window tells, once.
+fn take_restart() -> Option<str> needs { Defaults } {
+    let said = read_stored(RESTARTED)
+    if said.len() == 0 { return .None }
+    Defaults.write(std.bytes.of_str(RESTARTED), b"")
+    .Some(if said == "updated" { "Updated to Hyssop $VERSION" } else { "The update couldn’t be installed. Try again, or download the new version yourself" })
+}
+
+/// The window closes for a new version that is there and proven, unless the reader cancels that: see `App.stay`.
+fn App.close_for_update(mut a: App) {
+    a.updating = true
+    a.leave_all(false)
+}
+
+test "updates: the window closes for one that is ready, and forgets it if the reader stays or it cannot be saved" {
+    let a = with_tabs(["/a", "/b"])
+    a.close_for_update()
+    a.see_off()
+    assert a.quit && a.updating
+    let b = with_tabs(["/a", "/b"])
+    let _ = b.tabs[0].session.type_keys("wss")
+    b.close_for_update()
+    b.see_off()
+    assert !b.quit && b.to_ask && b.updating
+    b.take_answer(ANSWER_CANCEL)
+    assert !b.quit && !b.updating && b.tabs.len() == 2
+    b.close_for_update()
+    b.fail_to_write(0, "Not saved: why")
+    assert !b.updating && b.tabs[0].session.message == .Some("Not saved: why")
+}

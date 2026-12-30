@@ -59,6 +59,7 @@ Two processes run from one binary, and a third while something is printed. The *
 | `start` | the start page of an empty tab around that list, and how many rows it has, there and elsewhere | `panel`, `tabs`, `strip` |
 | `present` | giving a talk: when it begins and ends, its own keys, clicks and gestures, and drawing one slide on black | `tabs`, `strip`, `view`, `viewport` |
 | `menus` | the menus: their items, the command and the key of each, and when it is grey or has a check mark | `help`, `tabs`, `popup`, `present` |
+| `updates` | how an update goes together with the tabs: asking for one, closing the window for it, and what the next window tells | `tabs`, `usage`, `preferences` |
 | `window` | what the tabs share (`App`), what lies over what, keys and events, and the loop that keeps it all going | everything above |
 | `usage` | the table of all commands of the command line, what a line means, and the help made of it | `preferences`, `themes` |
 | `commands` | doing what a line asks for, and the answer in words and in JSON; files of the reader's are only read | `usage`, `help`, `themes`, `bookmark` |
@@ -70,7 +71,7 @@ Two processes run from one binary, and a third while something is printed. The *
 
 Dependencies go downwards in this table only. Logic that can be computed from values lives in a module without windows, files or processes, so that it can be tested without them.
 
-Beside these are six files in Objective-C, each called through an `extern service`:
+Beside these are seven files in Objective-C, each called through an `extern service`:
 
 - `shell.m` has the little that the toolkit cannot do on macOS, and what the hidden runs below need.
 - `documents.m` is how documents reach the application: from the Finder, the file picker and the pointer. It also opens one in a window of its own, and asks Spotlight for them.
@@ -78,6 +79,7 @@ Beside these are six files in Objective-C, each called through an `extern servic
 - `printing.m` shows the panel for printing, starts the process that makes the pages, and hands what comes out to the printing system. That process is in there too, and only it loads PDFKit.
 - `editor.m` is the text view in which notes are written, and the field for the password of a document.
 - `settings.m` is the window of the settings, in AppKit, and the store. It decides nothing: what a value means is in `preferences`, which reads them all in every turn of the loop, as that takes 2 µs, and so sees within a moment what was chosen in the process of another window.
+- `updates.m` asks GitHub for the latest release, fetches it, proves that it is ours, and puts it into the place of the application. Nothing else uses the network. Where it asks is in `updates_from.h`.
 
 `AGENTS.md` says how a key and a page go through these parts, and where to add an action, a setting, a theme or a command.
 

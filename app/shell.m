@@ -549,6 +549,23 @@ void shell_stay_unseen(void) {
         fprintf(stderr, "a check would show a dialog, \"%s\": it stops\n", alert.messageText.UTF8String);
         exit(3);
     });
+    // one over the window is told of, with its text and its buttons
+    SEL over = @selector(beginSheetModalForWindow:completionHandler:);
+    void (*ask)(id, SEL, NSWindow *, id) = (void (*)(id, SEL, NSWindow *, id))class_getMethodImplementation(NSAlert.class, over);
+    replace_method(NSAlert.class, over, ^(NSAlert *alert, NSWindow *window, id then) {
+        fprintf(stderr, "asks: %s | %s | %s\n", alert.messageText.UTF8String, alert.informativeText.UTF8String, [[alert.buttons valueForKey:@"title"] componentsJoinedByString:@", "].UTF8String);
+        ask(alert, over, window, then);
+    });
+    // nor does a page open, or the application once more after an update, whose old version goes to no Trash
+    replace_method(NSWorkspace.class, @selector(openURL:), ^BOOL(id workspace, NSURL *address) { fprintf(stderr, "opens: %s\n", address.absoluteString.UTF8String); return YES; });
+    replace_method(NSWorkspace.class, @selector(openApplicationAtURL:configuration:completionHandler:), ^(id workspace, NSURL *application, id how, void (^then)(NSRunningApplication *, NSError *)) {
+        fprintf(stderr, "starts: %s\n", application.path.UTF8String);
+        then(nil, nil);
+    });
+    replace_method(NSFileManager.class, @selector(trashItemAtURL:resultingItemURL:error:), ^BOOL(NSFileManager *files, NSURL *item, NSURL **now, NSError **error) {
+        fprintf(stderr, "to the Trash: %s\n", item.lastPathComponent.UTF8String);
+        return [files removeItemAtURL:item error:error];
+    });
     // the file picker would be seen: it gives the files of `HYSSOP_CHECK_FILES`, such as one.pdf:two.pdf, at once, and so does `f` of `shell_point`
     replace_method(NSOpenPanel.class, @selector(runModal), ^NSModalResponse(NSOpenPanel *panel) { return NSModalResponseOK; });
     replace_method(NSOpenPanel.class, @selector(URLs), ^NSArray<NSURL *> *(NSOpenPanel *panel) { return files_to_check(); });

@@ -21,6 +21,7 @@ enum MenuChoice {
     Reveal
     /// Opens the settings, where the command line tool is installed.
     ShowSettings
+    CheckForUpdates
     /// What a text field does by itself. Without one it is `action`, by the key with Cmd, or nothing.
     Text { selector: str, action: Option<Action> }
     /// The system does it, and knows whether it can.
@@ -50,7 +51,8 @@ priv fn ink_named(title: str, ink: u64) -> MenuItem { MenuItem { typed: if ink =
 priv fn worn(title: str, appearance: Appearance) -> MenuItem { MenuItem { under: "Appearance", ..item(title, MenuChoice.Wear { appearance }, "") } }
 priv fn at_side(title: str, side: Side) -> MenuItem { MenuItem { under: "Tab Bar Position", ..item(title, MenuChoice.PutTabs { side }, "") } }
 
-/// All menus but that of the application, with a line between the groups of each. What the system adds comes after them.
+/// All menus, with a line between the groups of each. What the system adds comes after them. That of the application has no name here,
+/// and the items that it has from the toolkit come after ours.
 priv fn all_menus() -> Vec<(str, Vec<Vec<MenuItem>>)> {
     [
         ("File", [
@@ -86,6 +88,7 @@ priv fn all_menus() -> Vec<(str, Vec<Vec<MenuItem>>)> {
             [does("Next Tab", Action.Tabs { what: .Next }, "}"), does("Previous Tab", Action.Tabs { what: .Previous }, "{")]
         ])
         ("Help", [[does("Keyboard Shortcuts", .ShowKeys, "/"), item("Command-Line Tool…", .ShowSettings, "")]])
+        ("", [[item("Check for Updates…", .CheckForUpdates, "")]])
     ]
 }
 
@@ -205,6 +208,7 @@ priv fn App.offers(a: App, choice: MenuChoice, here: NoteHere) -> bool {
         // neither is seen among slides
         .Wear { .. } | .PutTabs { .. } => !a.presents()
         .Text { action, .. } => a.is_typing() || action is .Some(what) && a.offers(MenuChoice.Does { command: Command { action: what } }, here)
+        .CheckForUpdates => !a.presents()
         .ShowSettings | .System { .. } => true
     }
 }
@@ -252,7 +256,7 @@ fn App.show_menus(mut a: App) needs { Menus } {
 
 /// Does what was chosen in the menus before this time, in nanoseconds of the clock of the events. A letter that was typed right
 /// after Cmd-F is for the field that this opens.
-fn App.obey_menus(mut a: App, before: u64) needs { Menus, Defaults } {
+fn App.obey_menus(mut a: App, before: u64) needs { Menus, Defaults, Updates } {
     loop {
         let number = Menus.chosen(before)
         if number == 0 || number > a.menu_bar.items.len() { return }
@@ -260,7 +264,7 @@ fn App.obey_menus(mut a: App, before: u64) needs { Menus, Defaults } {
     }
 }
 
-priv fn App.choose_in_menu(mut a: App, choice: MenuChoice) needs { Menus, Defaults } {
+priv fn App.choose_in_menu(mut a: App, choice: MenuChoice) needs { Menus, Defaults, Updates } {
     if !a.takes(choice) { return }
     a.changed = true
     a.keymap.forget()
@@ -272,6 +276,7 @@ priv fn App.choose_in_menu(mut a: App, choice: MenuChoice) needs { Menus, Defaul
         .Wear { appearance } => Defaults.write(b"theme", std.bytes.of_str(appearance.stored()))
         .PutTabs { side } => Defaults.write(b"tabs", std.bytes.of_str(side.stored()))
         .Reveal => if !a.tabs[a.at].is_empty() { Menus.reveal(std.bytes.of_str(a.tabs[a.at].path)) }
+        .CheckForUpdates => Updates.check()
         .ShowSettings => Defaults.open()
         // these come as keys, or go to the system
         .Text { .. } | .System { .. } => {}
@@ -290,7 +295,7 @@ priv fn App.can(a: App, names: [str]) -> bool {
     true
 }
 /// Chooses an item by its name.
-priv fn App.choose_named(mut a: App, name: str) needs { Menus, Defaults } {
+priv fn App.choose_named(mut a: App, name: str) needs { Menus, Defaults, Updates } {
     for i in menu_items() { if i.title == name { a.choose_in_menu(i.choice) } }
 }
 priv fn App.key_named(a: App, name: str) -> str {
@@ -368,7 +373,7 @@ test "menus: what can be chosen is what there is to do" {
 
 test "menus: among slides there are the ways to turn them, and the way out" {
     let a = with_tabs(["/a.pdf", "/b.pdf"])
-    provide { Menus, Defaults } {
+    provide { Menus, Defaults, Updates } {
         a.choose_named("Present|End Presentation")
         assert a.presents() && a.named_with(MENU_ON).contains("Present|End Presentation")
         assert a.can(["Next Page", "Last Page", "Go to Page…", "Next Tab", "Present|End Presentation"]) && a.lacks(["Find…", "Zoom In", "Original Colors", "Add Note", "Dark", "Left", "Back", "Table of Contents"])
@@ -385,7 +390,7 @@ test "menus: among slides there are the ways to turn them, and the way out" {
 }
 
 test "menus: a choice does what its key does, and nothing where it is grey" {
-    provide { Menus, Defaults } {
+    provide { Menus, Defaults, Updates } {
         for (name, keys) in [("Next Page", "\u{6}"), ("Last Page", "G"), ("Yellow", "s"), ("Green", "2s"), ("Add Note", "a"), ("Find…", "/"), ("Go to Page…", ":"), ("Zoom In", "+"), ("Original Colors", ""), ("Keyboard Shortcuts", "g?")] {
             let (by_menu, by_keys) = (with_tabs(["/a.pdf"]), with_tabs(["/a.pdf"]))
             by_menu.tabs[0].session = noting()

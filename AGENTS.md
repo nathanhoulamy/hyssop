@@ -12,6 +12,8 @@ A key: `App.handle` → `App.key` in `window` → `Keymap.press` in `keymap`, wh
 
 A page: `Tab.next_request` in `tab` says what is needed most → `errands` hands it to the engine on a thread of its own → `engine` draws, `recolour` colours it and `packed` packs it → `pipe` carries it back and checks it → `Tab.take_answer` → `Sheets` in `sheets` keep it packed, and unpack the strips that are seen for the graphics card → `draw_pages` in `view`.
 
+An update: `CheckForUpdates` in `menus` → `updates.m`, which asks GitHub, proves that the new version is signed with our certificate, and says when it is ready → `App.close_for_update` in `updates`, where the tabs close as at any end → `Updates.finish` puts it into the place of this one and starts it → `App.bring_back` in `tabs`.
+
 The loop in `run` in `window` does all of this, one step after the other. Then it waits for an event, up to ten seconds if nothing is going on (`App.rests_for`): what changes without an event has to call `wake_window` of `documents.m`.
 
 ## Where to add
@@ -41,8 +43,10 @@ On a Mac that is busy, tests with a time limit need `--timeout 300`. After a cha
 
 - PDFs and all that comes out of them are untrusted. Only the engine parses them, and what it answers is checked in `pipe`. For a print `--on-paper` does so too, in the same sandbox, and the window hands on what comes out without looking into it.
 - A PDF is only changed by saving, in `save`: at the end of a copy that takes its place. Checks work on copies.
+- Checks never raise a dialog of the keychain: they sign with `Keychain` of `tools/trial.py`, never export a key, and give `codesign` and `security` a limit of seconds.
 - Checks never show a window, take the keys, move the pointer or use the clipboard: somebody may be working on this Mac. So we use the hidden runs of `CONTRIBUTING.md`, one at a time, never `--bench`, never `open`, and never `build/hyssop` with only a file.
 - Checks never touch the settings, keys and themes of the person: `HYSSOP_DEFAULTS=org.hyssop.check.WORD` and `XDG_CONFIG_HOME=FOLDER` give a run its own. Afterwards the domain is deleted.
+- Only `updates.m` uses the network, and only after the reader has chosen it. What it gets is untrusted until our certificate has proven it, and nothing at run time can name another server or certificate. The private key of `packaging/certificate.pem` is only in the keychain and the backup of the maintainer.
 - No code under the GPL or AGPL is read or ported. MuPDF and others serve only as judges from the outside.
 - A claim about speed needs a measurement, before and after.
 - Prose is plain, without em-dashes, and never says "this isn't X, it's Y".

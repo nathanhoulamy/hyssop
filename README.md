@@ -19,7 +19,9 @@ You need a Mac with Apple silicon and macOS 15 or later.
 1. Open Hyssop and close the warning.
 2. Go to **System Settings > Privacy & Security** and click **Open Anyway** next to Hyssop. The button is there for about an hour.
 
-You may have to do this again after an update.
+You may have to do this again after `brew upgrade`, or when you download a new version yourself.
+
+**Updates**: choose **Hyssop > Check for Updates…**. Hyssop installs the new version and opens again with your tabs. If you have 0.1.2 or older, download the new version once, as above. With Homebrew, `brew upgrade` works too.
 
 ### Build from source
 
@@ -29,7 +31,7 @@ You need Xcode's command line tools and [Blood](https://github.com/anomalyco/blo
     cd hyssop
     tools/install.sh
 
-This builds Hyssop and puts it in `/Applications`. To try it without installing:
+This builds Hyssop and puts it in `/Applications`. A copy you built can tell you about a new version, but not install it. To try it without installing:
 
     blood pkg fetch
     blood build reader.main -o build/hyssop
@@ -77,7 +79,7 @@ With a trackpad, all four apps scroll at close to 60 frames per second, and Prev
 - **Saving**: Hyssop only changes a PDF when you save it. Highlights and notes are standard PDF annotations, so other apps can show them. If Hyssop crashes while saving, your original file stays intact.
 - **Signed PDFs**: saving changes a signed PDF, so other apps will report that it was modified, and a certified PDF loses its certification. Hyssop asks you first. Use `:w copy.pdf` to save a copy instead.
 - **Encrypted and damaged PDFs**: you can read them, but not save highlights or notes in them. Hyssop asks for a password when a PDF needs one, and never saves it to disk.
-- **Privacy**: no account and no tracking, and nothing leaves your Mac. Each PDF is read in its own sandbox, without network access.
+- **Privacy**: no account and no tracking, and your PDFs never leave your Mac. Hyssop goes online only when you choose **Check for Updates…**, to ask GitHub for the latest version and to download it if you want it. Each PDF is read in its own sandbox, without network access.
 - **Customization**: themes and keys are text files in `~/.config/hyssop`. An AI agent can set them up for you: tell it to start with `hyssop guide`. If you didn't use Homebrew, click **Install** next to **Command-line tool** in Settings first.
 - **Not supported yet**: filling in forms, signing, editing text or pages, and searching scans that have no text.
 - **Uninstall**: with Homebrew, run `brew uninstall --zap hyssop`. Otherwise, delete the app, `~/.config/hyssop` and the `hyssop` link in `/usr/local/bin` or `~/.local/bin`, then run `defaults delete org.hyssop.Hyssop`.

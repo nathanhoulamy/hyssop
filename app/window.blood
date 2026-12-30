@@ -112,6 +112,8 @@ struct App {
     /// The file picker is wanted, or the panel for the place of a copy.
     to_pick: bool = false
     to_place: bool = false
+    /// The window closes for an update.
+    updating: bool = false
     wheel: Wheel = Wheel {}
     /// Where the pointer was last, in the window.
     pointer: Option<(f32, f32)> = .None
@@ -636,7 +638,7 @@ fn App.follow_folder(mut a: App, now: u64, told: bool) needs { std.sys.Env, std.
     a.theme_name = ""
 }
 
-fn open(paths: Vec<str>, move bench: Bench) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.tasks.Tasks, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock, FileCopier, Mac, Probe, Documents, Menus, Printing, Editor, Defaults, Watch } {
+fn open(paths: Vec<str>, move bench: Bench) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.tasks.Tasks, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock, FileCopier, Mac, Probe, Documents, Menus, Printing, Editor, Defaults, Updates, Watch } {
     Mac.return_memory()
     let exe = std.sys.Process.self_path() ?? return 1
     for path in paths { if (try FileStamp.of(path)) is .Err(_) {
@@ -667,7 +669,10 @@ fn open(paths: Vec<str>, move bench: Bench) -> u8 needs { ui.WindowHost, ui.desk
         recents.close()
         std.tasks.Task.join_ok(move engines)
         // the others may be waiting for a question of macOS or for a server, and have nothing to finish
-        if opened { Mac.leave() }
+        if opened {
+            Updates.finish()
+            Mac.leave()
+        }
         std.tasks.Task.join_ok(move recalling)
         std.tasks.Task.join_ok(move finding)
     }
@@ -679,7 +684,7 @@ fn open(paths: Vec<str>, move bench: Bench) -> u8 needs { ui.WindowHost, ui.desk
 }
 
 /// Opens the window and stays in it. False if there is none.
-priv fn show(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.Channel<Lookup>, recents: std.sync.Channel<Lookup>, replies: std.sync.Channel<Told>, move bench: Bench) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock, Mac, Probe, Documents, Menus, Printing, Editor, Defaults } {
+priv fn show(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.Channel<Lookup>, recents: std.sync.Channel<Lookup>, replies: std.sync.Channel<Told>, move bench: Bench) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock, Mac, Probe, Documents, Menus, Printing, Editor, Defaults, Updates } {
     bench.prepare()
     Documents.accept()
     Mac.need_no_autofill()
@@ -708,11 +713,12 @@ priv fn size_at_first(sh: ui.Window) -> Option<ui.Rect> needs { ui.WindowHost } 
     if size.w == 0 { .None } else { .Some(ui.Rect { x: 0.0, y: 0.0, w: size.w.to_f32() / scale, h: size.h.to_f32() / scale }) }
 }
 
-fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.Channel<Lookup>, recents: std.sync.Channel<Lookup>, replies: std.sync.Channel<Told>, mut sh: ui.Window, mut w: ui.Scene<Msg>, move bench: Bench) needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock, Mac, Probe, Documents, Menus, Printing, Editor, Defaults } {
+fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.Channel<Lookup>, recents: std.sync.Channel<Lookup>, replies: std.sync.Channel<Told>, mut sh: ui.Window, mut w: ui.Scene<Msg>, move bench: Bench) needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Clock, Mac, Probe, Documents, Menus, Printing, Editor, Defaults, Updates } {
     let (bindings, complaint) = read_bindings()
     a.keymap = Keymap { bindings }
     a.build_menus()
-    a.tabs[a.at].session.message = complaint
+    let restarted = take_restart()
+    a.tabs[a.at].session.message = if complaint is .Some(_) { complaint } else { restarted }
     a.key_sheet.file = shortened(keys_path() ?? "", home)
     a.key_sheet.unknown = defaults_domain(bench.on) is .Some(_) && read_stored(KNOWS_KEYS).len() == 0
     let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(EVENTS_AT_ONCE, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
@@ -728,6 +734,7 @@ fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.C
         a.open_documents(home)
         for i in 0..a.tabs.len() { a.tabs[i].take_writing(a.theme.text, a.dark) }
         a.take_password(work)
+        if Updates.take_ready() { a.close_for_update() }
         a.see_off()
         a.end_talk_for_others()
         a.ask_to_save()
@@ -867,6 +874,7 @@ fn run(move a: App, home: str, work: std.sync.Channel<Work>, lookups: std.sync.C
     }
     Mac.keep_awake(false)
     a.keep_tabs(true, 0)
+    if a.updating { Updates.go() }
     for tab in a.tabs { tab.leave_bookmark() }
 }
 

@@ -148,6 +148,8 @@ The list leaves out hidden folders, caches, the rest of `~/Library`, and files i
 
 **New tab**: it lists the PDFs you read in Hyssop, the last one first. Type to filter them, or press `Cmd-o` to open another file. `Tab` switches to all PDFs on your Mac, like `gf`, and back. What you typed stays.
 
+**Updates**: **Hyssop > Check for Updates…** asks GitHub for the latest version. If there is a new one, **What’s New** shows what has changed, and **Install and Restart** installs it. The old version goes to the Trash. Hyssop asks about unsaved highlights and notes first, as when you quit, and comes back with the same tabs, even if **Reopen tabs** is off. If you cancel, nothing changes. Close other Hyssop windows before you update. Hyssop only installs versions signed by its developer and never checks on its own.
+
 **File > Open Recent**: it lists the last ten documents you closed, if the files are still there. **Clear Menu** empties it, and the list in a new tab too. Documents still open where you left off.
 
 **Passwords**: if a PDF needs one, Hyssop asks when you go to its tab. Press `Esc` to leave it locked, and `Enter` to be asked again. Hyssop forgets the password when you close the tab.

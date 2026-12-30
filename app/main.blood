@@ -93,7 +93,7 @@ fn annotate(path: str, copy: Option<str>) -> u8 needs { std.sys.Process, std.sys
 fn paths_to_check(said: str) -> Vec<str> { [path.clone() for path in said.split(":") if path.len > 0] }
 
 /// Obeys the command line, and says what came of it. Only a document opens a window.
-fn command_line(words: Vec<str>) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.tasks.Tasks, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock, FileCopier, Mac, Probe, Documents, Menus, Printing, Editor, Defaults, Watch } {
+fn command_line(words: Vec<str>) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.tasks.Tasks, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Clock, FileCopier, Mac, Probe, Documents, Menus, Printing, Editor, Defaults, Updates, Watch } {
     let answer = try {
         match move asked_by(words)? {
             .Document { path } => { return open([path], Bench {}) }
@@ -115,7 +115,7 @@ fn command_line(words: Vec<str>) -> u8 needs { ui.WindowHost, ui.desktop.Host, s
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, reader.engine.Shell, Mac, Probe, Documents, Menus, Printing, Editor, Defaults, CopySys, SystemCopier, Watch } {
+    provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host, std.os.Libc, std.tasks.PoolTasks, reader.engine.Shell, Mac, Probe, Documents, Menus, Printing, Editor, Defaults, Updates, CopySys, SystemCopier, Watch } {
         Documents.leave_link()
         let a = std.os.args()
         if a.len() == 2 && a[0] == "--engine" { return reader.engine.main_with(a[1]) }

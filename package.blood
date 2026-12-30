@@ -10,6 +10,6 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["shell_*"]
-        macos: Link { c_sources: ["app/shell.m", "app/documents.m", "app/menus.m", "app/printing.m", "app/editor.m", "app/settings.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit", "QuartzCore", "Metal", "UniformTypeIdentifiers"] }
+        macos: Link { c_sources: ["app/shell.m", "app/documents.m", "app/menus.m", "app/printing.m", "app/editor.m", "app/settings.m", "app/updates.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit", "QuartzCore", "Metal", "UniformTypeIdentifiers", "Security"] }
     }
 }
