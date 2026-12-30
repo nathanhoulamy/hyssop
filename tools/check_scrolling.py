@@ -209,6 +209,8 @@ def check_zoom():
 
 try:
     subprocess.run(["defaults", "write", domain, "opensWhereStopped", "0"], check=True)
+    # nor with the tabs of the run before
+    subprocess.run(["defaults", "write", domain, "reopensTabs", "0"], check=True)
     for part in (check_places, check_sides, check_devices, check_ends_of_fading, check_lists, check_directions, check_soft_ends, check_zoom):
         part()
 except RuntimeError as e:

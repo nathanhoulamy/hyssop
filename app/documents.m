@@ -159,6 +159,24 @@ void shell_open_document(const uint8_t *path, size_t n) {
     }
 }
 
+// Those of these paths, with a 0 after each, that lead to a file. One on a server that does not answer soon is left out, and only its
+// thread goes on waiting.
+static const int64_t LONGEST_WAIT_NS = 200 * NSEC_PER_MSEC;
+uint64_t shell_files_there(const uint8_t *paths, size_t n, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSMutableArray<NSString *> *there = [NSMutableArray array];
+        dispatch_group_t looking = dispatch_group_create();
+        for (NSString *path in [[[NSString alloc] initWithBytes:paths length:n encoding:NSUTF8StringEncoding] componentsSeparatedByString:@"\0"])
+            dispatch_group_async(looking, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                BOOL is_folder;
+                if (![NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&is_folder] || is_folder) return;
+                @synchronized(there) { [there addObject:path]; }
+            });
+        dispatch_group_wait(looking, dispatch_time(DISPATCH_TIME_NOW, LONGEST_WAIT_NS));
+        @synchronized(there) { return take(there, out, cap); }
+    }
+}
+
 NSArray<NSString *> *recent_documents(NSUInteger most);
 
 // For pictures and checks: another list than that of whoever works on this Mac, with `:` between the paths.

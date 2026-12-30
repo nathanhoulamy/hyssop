@@ -140,6 +140,8 @@ The list leaves out hidden folders, caches, the rest of `~/Library`, and files i
 
 **Unsaved changes**: a dot on the tab marks them. When you close the tab or quit, Hyssop asks about each document. Press `Cmd-w` or `Cmd-q` again to save. To stop the question, change **Unsaved changes** in Settings.
 
+**Quitting**: when you quit or close the window, your tabs come back the next time you start Hyssop. Tabs you close with `Cmd-w` or `:q` don't. To start with a new tab instead, turn off **Reopen tabs** in Settings.
+
 **Tab bar**: it appears when you have two or more tabs. To put it at the bottom, left or right, use **Tab bar position** in Settings. If **Reduce motion** is on in macOS, tabs don't slide.
 
 **Moving the window**: drag an empty part of the tab bar, or of the page at the top of the window.

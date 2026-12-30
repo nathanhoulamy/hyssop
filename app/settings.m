@@ -2,6 +2,7 @@
 // `preferences.blood`; both sides use the same names for what is stored, and take a value that they do not know for the default.
 #import <AppKit/AppKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <libproc.h>
 
 void wake_window(void);
 
@@ -91,6 +92,29 @@ NSArray<NSString *> *recent_documents(NSUInteger most) {
     return paths;
 }
 void forget_recent_documents(void) { [g_store setObject:@((NSInteger)NSDate.date.timeIntervalSince1970) forKey:FORGOTTEN]; }
+
+// The documents that are open, as `bookmark.blood` writes them, all in braces. Before that is their window for as long as it is open:
+// its process and when that began, as numbers of processes come again. Both are one entry, so that no window sees half of a change.
+static NSString *const TABS = @"openTabs";
+static NSString *window_of(pid_t process) {
+    struct proc_bsdinfo p;
+    if (proc_pidinfo(process, PROC_PIDTBSDINFO, 0, &p, sizeof p) != sizeof p) return @"";
+    return [NSString stringWithFormat:@"%d %llu.%06llu ", process, p.pbi_start_tvsec, p.pbi_start_tvusec];
+}
+void shell_store_tabs(const uint8_t *tabs, size_t n, bool open) {
+    @autoreleasepool { [g_store setObject:[open ? window_of(getpid()) : @"" stringByAppendingString:text_of(tabs, n)] forKey:TABS]; }
+}
+// Whether they are those of no window, as after it has closed.
+bool shell_tabs_are_left(void) {
+    @autoreleasepool { return g_store && (stored(TABS).length == 0 || [stored(TABS) hasPrefix:@"{"]); }
+}
+// Whether they are those of a window that is there, and has not crashed.
+bool shell_tabs_are_open(void) {
+    @autoreleasepool {
+        NSString *window = window_of(stored(TABS).intValue);
+        return window.length > 0 && [stored(TABS) hasPrefix:window];
+    }
+}
 
 // What a button has asked for, until it is taken.
 static bool g_wants_keys, g_wants_themes;
@@ -507,6 +531,7 @@ static NSArray<NSString *> *g_themes;
         row(@"Unsaved changes", @"When closing a document with unsaved highlights or notes", [self choiceOf:@"closing" among:@[@"Ask", @"Save", @"Discard"] stored:@[@"ask", @"save", @"discard"]]),
         row(@"Open documents in", nil, [self choiceOf:@"opening" among:@[@"New Tab", @"Current Tab", @"New Window"] stored:@[@"tab", @"replace", @"window"]]),
         row(@"Resume where you left off", @"Reopen documents at the last page you read", [self switchOf:@"opensWhereStopped" otherwise:YES]),
+        row(@"Reopen tabs", @"Bring back your open tabs when you start Hyssop", [self switchOf:@"reopensTabs" otherwise:YES]),
     ]), group(files)]);
 }
 
@@ -591,6 +616,7 @@ static NSArray<NSString *> *g_themes;
 - (void)observeValueForKeyPath:(NSString *)key ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     // the loop waits for events, and would only see it with the next one
     wake_window();
+    if ([key isEqualToString:TABS]) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         if ([key isEqualToString:@"theme"]) [self wearTheme];
         if ([key isEqualToString:@"icon"]) NSApp.applicationIconImage = icon_named(stored(key));
@@ -617,7 +643,7 @@ void shell_offer_settings(const uint8_t *domain, size_t n) {
     @autoreleasepool {
         shell_use_settings(domain, n);
         g_settings = [Settings new];
-        for (NSString *key in @[@"closing", @"opening", @"opensWhereStopped", @"theme", @"lightTheme", @"darkTheme", @"links", @"titleBar", @"tabs", @"pageGap", @"seamlessBackground", @"highlightLine", @"crossColumns", @"icon", FORGOTTEN]) [g_store addObserver:g_settings forKeyPath:key options:0 context:NULL];
+        for (NSString *key in @[@"closing", @"opening", @"opensWhereStopped", @"reopensTabs", @"theme", @"lightTheme", @"darkTheme", @"links", @"titleBar", @"tabs", @"pageGap", @"seamlessBackground", @"highlightLine", @"crossColumns", @"icon", FORGOTTEN, TABS]) [g_store addObserver:g_settings forKeyPath:key options:0 context:NULL];
         [g_settings wearTheme];
         keep_icon();
         NSMenu *menu = NSApp.mainMenu.itemArray.firstObject.submenu;

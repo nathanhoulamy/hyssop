@@ -167,6 +167,7 @@ fn App.leave(mut a: App, at: u64, anyway: bool) {
 
 /// The same for all of them, and then the window.
 fn App.leave_all(mut a: App, anyway: bool) {
+    if !a.quitting { a.quit_from = a.tabs[a.at].id }
     a.quitting = true
     for i in 0..a.tabs.len() { a.leave(i, anyway || a.tabs[i].given_up) }
 }
@@ -182,6 +183,36 @@ fn App.stay(mut a: App) {
         a.tabs[i].copied = .None
         a.tabs[i].next = ""
     }
+}
+
+/// The documents that would come back now. An empty tab does not, and the one before it is seen instead. The questions before the end
+/// show one tab after the other, but what counts is the one that was seen before.
+priv fn App.open_tabs(a: App) -> OpenTabs {
+    let seen = if a.quitting { tab_with(a.tabs, a.quit_from) ?? a.at } else { a.at }
+    (OpenTabs { paths: [tab.path.clone() for tab in a.tabs], seen }).only { path => path.len > 0 }
+}
+
+/// Stores which documents are open whenever that has changed, for the next start. All windows share one list: it is that of the one
+/// that has changed last, and when that closes, one that is still open puts its own there. So what is left is that of the window
+/// that closed last. One that never had a document leaves it as it is.
+fn App.keep_tabs(mut a: App, at_end: bool) needs { Defaults } {
+    if a.kept is .Some(_) && Defaults.tabs_are_left() { a.kept = .None }
+    // the last tab stays in the window for its bookmark, also when it was closed and not the window
+    let now = if at_end && a.quit && !a.quitting { OpenTabs {} } else { a.open_tabs() }
+    let is_done = if a.kept is .Some(before) { before == now && !at_end } else { now.paths.len() == 0 }
+    if is_done { return }
+    Defaults.store_tabs(std.bytes.of_str(std.json.encode(now)), !at_end)
+    a.kept = .Some(now)
+}
+
+/// Opens the documents that were open last, unless the reader does not want that or their window is still there.
+fn App.bring_back(mut a: App) needs { Defaults, Documents } {
+    if !(Preferences.from { name => read_stored(name) }).reopens_tabs || Defaults.tabs_are_open() { return }
+    let last = stored_tabs()
+    let there = documents_there(last.paths)
+    let left = last.only { path => there.contains(path) }
+    a.open_all(left.paths, .Tab)
+    a.go_to(left.seen)
 }
 
 /// Whether nothing is lost by closing it.
@@ -519,6 +550,25 @@ test "tabs: quitting asks about one after the other, and to cancel the last ques
     a.take_answer(ANSWER_DISCARD)
     a.see_off()
     assert a.quit
+}
+
+test "tabs: those with a document come back, and the questions before the end do not change which one is seen" {
+    let a = with_tabs(["/a", "", "/b", "/c"])
+    assert a.open_tabs() == OpenTabs { paths: ["/a", "/b", "/c"], seen: 0 }
+    for (at, seen) in [(1u64, 0u64), (3, 2), (2, 1)] {
+        a.go_to(at)
+        assert a.open_tabs().seen == seen
+    }
+    a.change(3)
+    a.leave_all(false)
+    a.see_off()
+    assert a.at == 3 && a.to_ask && a.open_tabs().seen == 1
+    // to quit once more is no other place, but a document that comes meanwhile moves it
+    a.leave_all(false)
+    a.put(0, Tab { path: "/d" })
+    assert a.open_tabs() == OpenTabs { paths: ["/d", "/a", "/b", "/c"], seen: 2 }
+    a.take_answer(ANSWER_CANCEL)
+    assert a.open_tabs().seen == 3 && (with_tabs([""])).open_tabs() == OpenTabs {}
 }
 
 test "tabs: an answer is for the tab that was asked about, and only the reader gives one" {
