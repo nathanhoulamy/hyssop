@@ -134,6 +134,8 @@ The image is downloaded from the draft with a browser and started once, as a str
     git -C ../homebrew-tap add Casks && git -C ../homebrew-tap commit -m "hyssop 0.1.2" && git -C ../homebrew-tap push
     brew tap nathanhoulamy/tap && brew update && brew trust --cask nathanhoulamy/tap/hyssop && brew audit --cask --online nathanhoulamy/tap/hyssop
 
+For the maintainer, who has the private folder of the website beside this one: `git fetch --tags && python3 ../hyssop-site/tools/check_facts.py` then says whether the website still has the right keys, themes and brew commands.
+
 `disk_image.sh` makes another image each time, with another checksum, so the image, its `.sha256` and the cask are always of the same run. The template of the cask is `packaging/hyssop.rb`.
 
 The application is signed without an identity, so macOS stops the first start of a downloaded copy until it is allowed in the settings. With an account at Apple this goes away: `SIGN_AS='Developer ID Application: ...' tools/package.sh`, and before `disk_image.sh`:
