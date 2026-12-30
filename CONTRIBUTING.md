@@ -124,8 +124,11 @@ These print and open no window: `--annotations FILE PAGE` the highlights and not
 `version` in `package.blood` is raised and `packaging/release-notes.md` says what is new. Then, on a clean `main` that is pushed:
 
     tools/check.sh --all
+    export SIGN_AS='Hyssop Release'
     tools/package.sh && tools/disk_image.sh
     gh release create v0.1.2 build/Hyssop-0.1.2.dmg build/Hyssop-0.1.2.dmg.sha256 --draft --target main --title "Hyssop 0.1.2, public beta" --notes-file packaging/release-notes.md
+
+`codesign` uses the private key for the application and for the image, and macOS may ask whether it can: Allow, each time. With Always Allow, whatever runs on this Mac could sign a release without anybody knowing. The link **What’s New** in Hyssop opens the page of the release.
 
 The image is downloaded from the draft with a browser and started once, as a stranger would. If all is well, it goes out, and the cask that belongs to this image into `Casks` of [homebrew-tap](https://github.com/nathanhoulamy/homebrew-tap), which is beside this folder:
 
@@ -138,7 +141,26 @@ For the maintainer, who has the private folder of the website beside this one: `
 
 `disk_image.sh` makes another image each time, with another checksum, so the image, its `.sha256` and the cask are always of the same run. The template of the cask is `packaging/hyssop.rb`.
 
-The application is signed without an identity, so macOS stops the first start of a downloaded copy until it is allowed in the settings. With an account at Apple this goes away: `SIGN_AS='Developer ID Application: ...' tools/package.sh`, and before `disk_image.sh`:
+### The certificate
+
+`Hyssop Release` is a certificate that signs itself. The application only takes an update that is signed with the same one as itself, so GitHub, or somebody who gets into the account there, cannot make one. The public part is `packaging/certificate.pem`. The private key is in the login keychain of the maintainer, and in a backup:
+
+1. In Keychain Access, choose **login** and **My Certificates**, select **Hyssop Release** with its key, and choose **File > Export Items…** in the format `.p12`. It asks for a new password for the file, and then for that of the Mac.
+2. The file and its password go into the password manager.
+3. These two print the same if the backup has the right key. Then the file is deleted from the disk.
+
+       openssl pkcs12 -in FILE.p12 -nodes | openssl pkey -pubout
+       openssl x509 -in packaging/certificate.pem -noout -pubkey
+
+On another Mac, the file is opened with Keychain Access and put into **login**. No trust has to be given to it.
+
+If the key is lost, **Certificate Assistant** in Keychain Access makes another certificate for code signing, and everybody has to install the next version by hand once. If it is stolen, the same, and the page of the releases says so. A thief would still need the account at GitHub to offer an update, as Hyssop asks nobody else.
+
+A build without `SIGN_AS` is for the Mac that it was made on, and cannot update itself. `tools/trial.py` makes two trial applications to try an update out as a reader does, beside the one that is installed.
+
+### Without an identity of Apple
+
+macOS does not know our certificate, so it stops the first start of a downloaded copy until it is allowed in the settings. With an account at Apple this goes away: `SIGN_AS='Developer ID Application: ...' tools/package.sh`, and before `disk_image.sh`:
 
     ditto -c -k --keepParent build/Hyssop.app build/Hyssop.zip
     xcrun notarytool submit build/Hyssop.zip --keychain-profile PROFILE --wait

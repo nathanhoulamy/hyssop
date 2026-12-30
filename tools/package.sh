@@ -1,7 +1,9 @@
 #!/bin/sh
 # Builds build/Hyssop.app and checks that it needs nothing outside of itself: tools/package.sh
-# With SIGN_AS='Developer ID Application: ...' it can be notarised. Otherwise it is signed without an identity, and a downloaded copy
-# has to be allowed in the settings of macOS once.
+# With SIGN_AS='Hyssop Release' it is signed with our own certificate, by which copies that are installed know their updates. Without
+# that it is signed without an identity, for this Mac, and cannot update itself. Either way a downloaded copy has to be allowed in the
+# settings of macOS once, unless it is SIGN_AS='Developer ID Application: ...' of an account at Apple, and notarised. SIGN_FROM is the
+# keychain for a trial, if not the usual one.
 set -eu
 cd "$(dirname "$0")/.."
 PATH="$HOME/.blood/bin:$PATH"
@@ -61,8 +63,11 @@ copy_licences() {
 
 # The time stamp of Apple, which notarisation asks for, is only given to a real identity.
 sign() {
-    if [ -n "${SIGN_AS:-}" ]; then codesign --force --options runtime --timestamp --sign "$SIGN_AS" "$app"
-    else codesign --force --options runtime --sign - "$app"; fi
+    case ${SIGN_AS:-} in
+        '') codesign --force --options runtime --sign - "$app" ;;
+        'Developer ID'*) codesign --force --options runtime --timestamp --sign "$SIGN_AS" "$app" ;;
+        *) codesign --force --options runtime --timestamp=none ${SIGN_FROM:+--keychain "$SIGN_FROM"} --sign "$SIGN_AS" "$app" ;;
+    esac
 }
 
 check() {
