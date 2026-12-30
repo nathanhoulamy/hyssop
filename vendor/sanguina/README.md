@@ -1,6 +1,6 @@
-The engine of [sanguina](https://github.com/rafadc/sanguina) v0.3.0, commit 8ed4a72 of 30 December 2026 (MIT, see LICENSE and THIRD-PARTY-NOTICES.md). These are the files of its `engine/`; its reader, its command and its tools are left out.
+The engine of [sanguina](https://github.com/rafadc/sanguina) v0.3.0, commit 43ecf58 of 30 December 2026 (MIT, see LICENSE and THIRD-PARTY-NOTICES.md). These are the files of its `engine/`; its reader, its command and its tools are left out.
 
-To take a newer one: the files of its `engine/` as they are in one commit, and then our changes merged in three ways, with those of 8ed4a72 as the base.
+To take a newer one: the files of its `engine/` as they are in one commit, and then our changes merged in three ways, with those of 43ecf58 as the base.
 
 Local changes:
 
