@@ -168,7 +168,7 @@ Hyssop only changes a PDF when you save it. It adds your highlights and notes at
 
 Saving a copy doesn't save the original. You stay in the original, and its changes stay unsaved.
 
-**PDFs that change**: when another app changes an open PDF, as LaTeX does, Hyssop reloads it and you stay at the same place. If you have unsaved highlights or notes, Hyssop tells you instead and keeps the version you were reading. Type `:e!` to reload and discard your changes, or press `Shift-Cmd-s` to save a copy with them.
+**PDFs that change**: when another app changes an open PDF, as LaTeX does, Hyssop reloads it and you stay at the same place. If you have unsaved highlights or notes, Hyssop tells you instead and keeps the version you were reading. Type `:e!` to reload and discard your changes, or press `Shift-Cmd-s` to save a copy with them. On a network drive, and for PDFs over 50 MB on an external one, that copy is only possible before the file changes, so save often there.
 
 **Signed PDFs**: if you save in a signed PDF, other apps will report that it was changed after signing. A certified PDF loses its certification. So Hyssop asks before the first save:
 

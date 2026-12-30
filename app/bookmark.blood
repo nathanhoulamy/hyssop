@@ -9,7 +9,7 @@ const BOOKMARK: str = "stopped "
 const MOST_NAMES: u64 = 2_000_000
 
 /// A page, the points of it that are above the window, and when it was, in seconds.
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Json)
 struct Bookmark { page: u64, y: f64, at: u64 }
 
 fn Bookmark.line(b: Bookmark) -> str { "${b.page} ${b.y} ${b.at}" }
@@ -70,9 +70,9 @@ fn take_page_asked(path: str, now: u64) -> Option<Bookmark> needs { Defaults } {
     .Some(asked)
 }
 
-/// The documents in the tabs of a window, and which one is seen.
+/// The documents in the tabs of a window, where the reader is in each, if that is known, and which one is seen.
 @derive(Eq, std.Json)
-struct OpenTabs { paths: Vec<str> = [], seen: u64 = 0 }
+struct OpenTabs { paths: Vec<str> = [], places: Vec<Option<Bookmark>> = [], seen: u64 = 0 }
 
 /// Without those that do not stay. If the one that is seen goes, the one before it is seen, or the first.
 fn OpenTabs.only(o: OpenTabs, stays: str -> bool) -> OpenTabs {
@@ -80,6 +80,7 @@ fn OpenTabs.only(o: OpenTabs, stays: str -> bool) -> OpenTabs {
     for i in 0..o.paths.len() { if stays(o.paths[i]) {
         if i <= o.seen { left.seen = left.paths.len() }
         left.paths.push(o.paths[i].clone())
+        left.places.push(o.places.get(i) ?? .None)
     } }
     left
 }
@@ -101,7 +102,8 @@ priv fn without(gone: str, seen: u64) -> str {
 test "bookmark: of the tabs those stay that are there, and the one that is seen, or else the one before it" {
     assert without("", 1) == "/a/b/c 1" && without("/a", 1) == "/b/c 0" && without("/b", 1) == "/a/c 0" && without("/c", 1) == "/a/b 1"
     assert without("/a", 0) == "/b/c 0" && without("/a/b/c", 1) == " 0" && without("", 99) == "/a/b/c 2"
-    let odd = OpenTabs { paths: ["/a\nb/\"c\"\\, ü 🌿.pdf", "/\u{1}"], seen: 1 }
+    let odd = OpenTabs { paths: ["/a\nb/\"c\"\\, ü 🌿.pdf", "/\u{1}"], places: [.Some(Bookmark { page: 3, y: 0.5, at: 0 }), .None], seen: 1 }
+    assert odd.only { path => path.len == 2 } == OpenTabs { paths: ["/\u{1}"], places: [.None], seen: 0 }
     let line = std.json.encode(odd)
     assert OpenTabs.of_line(line) == odd && OpenTabs.of_line("612 1798617819.648135 $line") == odd
     for wrong in ["", "612 1.5 ", "{\"paths\":[1],\"seen\":0}", "{\"paths\":[\"/a\"],\"seen\":-1}", line[0..line.len - 1].clone()] { assert OpenTabs.of_line(wrong) == OpenTabs {} }

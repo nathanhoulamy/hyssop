@@ -54,6 +54,8 @@ struct Tab {
     /// Its file may be another one by now, or it is, or the reader wants to have it loaded again whatever is not saved.
     stirred: bool = false
     outdated: bool = false
+    /// What there is to say about that, if it is not loaded for the sake of what is not saved.
+    to_tell: Option<str> = .None
     to_reload: bool = false
     /// Another version is open now, and what is seen of it is still to come.
     renewed: bool = false
@@ -189,7 +191,12 @@ fn Tab.send_renewal(mut tab: Tab, work: std.sync.Channel<Work>) {
         tab.stirred = false
         tab.send(work, .Look)
     }
-    let is_free = !s.notebook.holds() && s.pending is .None && s.chooser.listing is .None && s.guide.hints is .None && s.guide.preview is .None && tab.mouse.press is .None
+    let holds = s.notebook.holds()
+    let is_free = !holds && s.pending is .None && s.chooser.listing is .None && s.guide.hints is .None && s.guide.preview is .None && tab.mouse.press is .None
+    if tab.outdated && holds && tab.to_tell is .Some(_) {
+        tab.session.message = std.mem.replace(mut tab.to_tell, .None)
+        tab.changed = true
+    }
     if !tab.to_reload && !(tab.outdated && is_free) { return }
     tab.send(work, Errand.Renew { asked: tab.to_reload })
     tab.session.notebook.loading = true
@@ -197,12 +204,9 @@ fn Tab.send_renewal(mut tab: Tab, work: std.sync.Channel<Work>) {
     tab.outdated = false
 }
 
-/// Others have changed the file. The reader need not know, but if that is not loaded for the sake of what is not saved.
-fn Tab.take_change(mut tab: Tab) {
-    if !tab.outdated && tab.session.notebook.holds() {
-        tab.session.message = .Some("This file was changed by another app. Type :e! to reload it and discard your changes, or press \u{21e7}\u{2318}S to save a copy")
-        tab.changed = true
-    }
+/// Others have changed the file, and the document of before may be `kept` for a copy.
+fn Tab.take_change(mut tab: Tab, kept: bool) {
+    if !tab.outdated { tab.to_tell = .Some("This file was changed by another app. Type :e! to reload it and discard your changes${if kept { ", or press \u{21e7}\u{2318}S to save a copy" } else { "" }}") }
     tab.outdated = true
 }
 
@@ -513,12 +517,18 @@ test "tab: another version is loaded once nothing is lost by it, or put away tha
     let tab = Tab { path: "/a.pdf", begun: true, session: reading(), stirred: true }
     tab.send_renewal(work)
     assert work.try_recv().ok() is .Some(.Errand { errand: .Look, .. }) && !tab.stirred && work.len() == 0
-    let _ = tab.session.type_keys("wvees")
-    tab.take_change()
+    // a command waits for something of the page, and makes a highlight then
+    tab.session.pending = .Some(Pending.Select { shape: .Letters })
+    tab.take_change(true)
     tab.send_renewal(work)
-    assert tab.outdated && work.len() == 0 && (tab.session.message.clone() ?? "").contains(":e!")
+    assert tab.session.message is .None && work.len() == 0
+    tab.session.pending = .None
+    let _ = tab.session.type_keys("wvees")
+    tab.send_renewal(work)
+    assert tab.outdated && work.len() == 0 && (tab.session.message.clone() ?? "").contains("save a copy")
     tab.session.message = .None
-    tab.take_change()
+    tab.take_change(true)
+    tab.send_renewal(work)
     assert tab.session.message is .None
     // the way out, by which the highlight goes, and nothing new is made meanwhile
     tab.reload()

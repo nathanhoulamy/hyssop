@@ -32,13 +32,14 @@ enum Work {
 enum Reply {
     Answer { got: Got }
     Saved
-    NotSaved { why: SaveError }
+    /// Whether a copy can still have what is not saved: `kept` tells that the document of before is there.
+    NotSaved { why: SaveError, kept: bool }
     /// Where the copy is, or where it was to go. One that is to be printed comes with the password of the document.
     Copied { to: str, kind: CopyKind, password: Vec<u8> }
     NotCopied { to: str, kind: CopyKind, why: SaveError }
     Documents { rows: Vec<Row>, picker: Picker, recent: bool }
-    /// Others have changed the file. The engine still has what it was.
-    Changed
+    /// Others have changed the file. The engine still has what it was, and so has a copy if that is `kept`.
+    Changed { kept: bool }
     /// The engine has another version now, of which these are the pages. What is asked before this is told is about it too.
     Renewed { got: Got, asked: bool }
     /// It has the one of before, and there may be something to say about that.
@@ -107,6 +108,7 @@ fn run_errands(exe: str, tab: u64, paths: std.sync.Channel<str>, doors: std.sync
     let password: Vec<u8> = []
     defer password.zeroize()
     loop {
+        edition.mend(path)
         let is_there = edition.is_there(path)
         let made: Result<std.sys.IoChild, std.sys.IoError> = if is_there { try start_engine(exe, edition.at) } else { .Err(std.sys.io(.NotFound, path)) }
         if move made is .Ok(engine) {
@@ -124,7 +126,7 @@ fn run_errands(exe: str, tab: u64, paths: std.sync.Channel<str>, doors: std.sync
             if move next is .Ok(errand) {
                 let reply: Option<Reply> = match move errand {
                     .Question { ask } => {
-                        if !is_there { tell(replies, tab, .Changed) }
+                        if !is_there { tell(replies, tab, Reply.Changed { kept: false }) }
                         .Some(Reply.Answer { got: Got { ask } })
                     }
                     .Unlock { password: said } => {
@@ -166,7 +168,7 @@ fn serve(mut engine: std.sys.IoChild, exe: str, path: str, tab: u64, mut edition
                 let got = try { exchange(mut engine, ask, [])? } catch { std.sys.IoError { .. } => Got { ask } }
                 if edition.is_spoilt(path) {
                     got = Got { ask }
-                    tell(replies, tab, .Changed)
+                    tell(replies, tab, Reply.Changed { kept: false })
                 }
                 let lost = got.lost
                 let _ = replies.try_send(Told { tab, reply: Reply.Answer { got: move got } })
@@ -192,7 +194,7 @@ fn serve(mut engine: std.sys.IoChild, exe: str, path: str, tab: u64, mut edition
 
 /// The window waits for what it has asked for, but nobody waits for word that a file has changed.
 priv fn tell(replies: std.sync.Channel<Told>, tab: u64, move reply: Reply) needs { Watch } {
-    let wakes = reply is .Changed
+    let wakes = reply is .Changed { .. }
     let _ = replies.try_send(Told { tab, reply: move reply })
     if wakes { Watch.wake() }
 }
@@ -202,14 +204,17 @@ fn run_apart(exe: str, path: str, mut edition: Edition, mut password: Vec<u8>, m
     match move errand {
         .Question { .. } | .Unlock { .. } => .None
         .Save { changes } => .Some(save(exe, path, mut edition, changes))
-        .Copy { changes, to, kind } => .Some(copy_out(exe, path, edition, changes, to, kind, password))
-        .Look => if (try FileStamp.of(path)) is .Ok(now) && edition.opened != .Some(now) { .Some(.Changed) } else { .None }
+        .Copy { changes, to, kind } => {
+            edition.mend(path)
+            .Some(copy_out(exe, path, edition, changes, to, kind, password))
+        }
+        .Look => if (try FileStamp.of(path)) is .Ok(now) && edition.opened != .Some(now) { .Some(Reply.Changed { kept: edition.is_aside(path) }) } else { .None }
         .Renew { asked } => .Some(renew(exe, path, mut edition, mut password, asked))
     }
 }
 
 fn save(exe: str, path: str, mut edition: Edition, changes: Changes) -> Reply needs { std.sys.Process, std.sys.Fs, FileCopier } {
-    let before = edition.opened ?? return Reply.NotSaved { why: .Changed }
+    let before = edition.opened ?? return Reply.NotSaved { why: .Changed, kept: false }
     match try save_changes(exe, path, before, changes) {
         .Ok(now) => {
             edition.let_go(path)
@@ -221,7 +226,7 @@ fn save(exe: str, path: str, mut edition: Edition, changes: Changes) -> Reply ne
             }
             Reply.Saved
         }
-        .Err(why) => Reply.NotSaved { why }
+        .Err(why) => Reply.NotSaved { why, kept: edition.is_aside(path) }
     }
 }
 
@@ -268,7 +273,7 @@ test "errands: what an engine that does not start is asked is answered all the s
     }
     replies.close()
     for page in 0u64..2 { assert (try replies.recv()) is .Ok(told) && told.tab == 7 && told.reply is .Answer { got } && got.lost && got.ask.page == page }
-    assert (try replies.recv()) is .Ok(told) && told.reply is .NotSaved { why } && why == .EngineFailed
+    assert (try replies.recv()) is .Ok(told) && told.reply is .NotSaved { why, .. } && why == .EngineFailed
     assert (try replies.recv()) is .Ok(told) && told.reply is .Answer { got } && got.lost && got.ask.what == reader.engine.UNLOCK
     std.sync.Channel.release(move work)
     std.sync.Channel.release(move replies)
@@ -282,7 +287,7 @@ test "errands: a file that others have changed is told of, and one that cannot b
         // nobody has asked for the same once more
         assert run_apart("/no", "/a.pdf", mut edition, mut password, Errand.Renew { asked: false }) is .Some(.Kept { why }) && why == ""
         let _ = try std.sys.Fs.write("/a.pdf", std.bytes.of_str("another file"))
-        assert run_apart("/no", "/a.pdf", mut edition, mut password, .Look) is .Some(.Changed)
+        assert run_apart("/no", "/a.pdf", mut edition, mut password, .Look) is .Some(.Changed { kept: true })
         assert run_apart("/no", "/a.pdf", mut edition, mut password, Errand.Renew { asked: false }) is .Some(.Kept { why: silent }) && silent == ""
         assert run_apart("/no", "/a.pdf", mut edition, mut password, Errand.Renew { asked: true }) is .Some(.Kept { why: told }) && told.starts_with("Not reloaded")
         assert password == b"a word".to_vec() && (try std.sys.Fs.read(edition.at)) is .Ok(kept) && std.bytes.eq(kept, std.bytes.of_str("a file"))

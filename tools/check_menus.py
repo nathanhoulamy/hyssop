@@ -116,7 +116,7 @@ def check_tabs():
 
     forget(True, tabs=True)
     # it goes on for some seconds, unless it is ended before
-    first = subprocess.Popen(**line("gt" + "k" * 80, (one, two)), stderr=subprocess.PIPE)
+    first = subprocess.Popen(**line("Ggt" + "k" * 80, (one, two)), stderr=subprocess.PIPE)
     try:
         while "*two" not in first.stderr.readline():
             pass
@@ -125,7 +125,9 @@ def check_tabs():
     finally:
         first.kill()
         first.communicate()
-    check("those of a window that was killed come back, and not those of one that closed before", seen(type_keys("k")) == "one *two")
+    said = type_keys("kgTk")
+    check("those of a window that was killed come back, and not those of one that closed before", "tabs: one *two" in said, said)
+    check("and at the page where the reader was", int(re.findall(r"page (\d+)", said)[-1]) > 1, said)
     subprocess.run(["defaults", "write", domain, "reopensTabs", "0"], check=True)
     check("nothing comes back if that is turned off", seen(type_keys(LIST)) == "Hyssop")
 

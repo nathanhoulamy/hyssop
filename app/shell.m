@@ -6,6 +6,7 @@
 #import <objc/message.h>
 #include <CoreServices/CoreServices.h>
 #include <copyfile.h>
+#include <dirent.h>
 #include <crt_externs.h>
 #include <errno.h>
 #include <libproc.h>
@@ -14,6 +15,7 @@
 #include <sandbox.h>
 #include <stdio.h>
 #include <sys/clonefile.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 
 // The loop waits long for an event while nothing happens: this ends the wait.
@@ -73,22 +75,56 @@ int32_t shell_copy_file(const char *from, const char *to, bool as_new) {
     return copyfile(from, to, NULL, as_new ? COPYFILE_DATA | COPYFILE_XATTR | COPYFILE_EXCL : COPYFILE_CLONE | COPYFILE_ACL) == 0 ? 0 : errno;
 }
 
-// Sets a document aside as it is now, for an engine that goes on reading it while others write the file anew: a copy that shares its blocks,
-// which takes no time and no room. Gives its path, or nothing where the disk cannot do that.
-// ponytail: that is on any other disk than the one of the user's folder, and for a file that is only in iCloud. The engine reads the file itself
-// there, and has no more pages once others write into it, until the new version is whole. A real copy would do it, but takes long from a network.
-uint64_t temporary_place(const char *what, uint8_t *out, size_t cap);
+// Sets a document aside as it is now, for an engine that goes on reading it while others write the file anew, and for a copy with what is not
+// saved: a clone, which takes no time and no room, or a real copy where the disk has none, as on a USB stick. Gives its path, or nothing.
+// ponytail: that is for a file on a network, or a large one on another disk, as a copy would take long. The engine reads the file itself then.
+// That has no more pages once others write into it, until the new version is whole, and what is not saved can go nowhere.
+static const off_t MOST_COPIED = 50 << 20;
+static bool copy_whole(const char *path, const char *to, const struct stat *before) {
+    struct statfs disk;
+    if (before->st_size > MOST_COPIED || statfs(path, &disk) != 0 || !(disk.f_flags & MNT_LOCAL)) return false;
+    struct stat after;
+    // it takes a while, in which others may write
+    if (copyfile(path, to, NULL, COPYFILE_DATA | COPYFILE_XATTR | COPYFILE_EXCL) == 0 && stat(path, &after) == 0 && after.st_ino == before->st_ino && after.st_size == before->st_size
+        && after.st_mtimespec.tv_sec == before->st_mtimespec.tv_sec && after.st_mtimespec.tv_nsec == before->st_mtimespec.tv_nsec) return true;
+    unlink(to);
+    return false;
+}
+// Its folder is only for the user and, other than the one for what is temporary, not emptied of what is some days old. The number is that
+// of the process: what one has left that is gone, as after a crash, is deleted.
+static const char ASIDE[] = "hyssop-open-";
+static void forget_the_gone(const char *folder) {
+    DIR *all = opendir(folder);
+    if (!all) return;
+    for (struct dirent *file; (file = readdir(all));) {
+        if (strncmp(file->d_name, ASIDE, sizeof ASIDE - 1) != 0) continue;
+        int process = atoi(file->d_name + sizeof ASIDE - 1);
+        if (process > 0 && kill(process, 0) != 0 && errno == ESRCH) unlinkat(dirfd(all), file->d_name, 0);
+    }
+    closedir(all);
+}
 uint64_t shell_set_aside(const char *path, uint8_t *out, size_t cap) {
+    static char folder[PATH_MAX];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, folder, sizeof folder);
+        if (n > sizeof folder) folder[0] = 0;
+        if (folder[0]) forget_the_gone(folder);
+    });
     struct stat now;
-    uint64_t length = temporary_place("open", out, cap);
-    if (length == 0 || stat(path, &now) != 0 || now.st_flags & SF_DATALESS || clonefile(path, (char *)out, CLONE_NOOWNERCOPY) != 0) return 0;
-    // the copy of a locked file is locked too, and could not be deleted
+    if (!folder[0] || stat(path, &now) != 0) return 0;
+    int length;
+    @autoreleasepool { length = snprintf((char *)out, cap, "%s%s%d-%s.pdf", folder, ASIDE, getpid(), NSUUID.UUID.UUIDString.UTF8String); }
+    if (length <= 0 || (size_t)length >= cap) return 0;
+    // one that is only in iCloud has nothing to clone yet
+    if ((now.st_flags & SF_DATALESS || clonefile(path, (char *)out, CLONE_NOOWNERCOPY) != 0) && !copy_whole(path, (char *)out, &now)) return 0;
+    // the clone of a locked file is locked too, and could not be deleted
     chflags((char *)out, 0);
-    return length;
+    return (uint64_t)length;
 }
 
 // Tells when the file of a document changes, or comes and goes. It goes by the path, so also when another file takes the place of the old one,
-// and needs no open file. What is written is told once the file is closed, and on a network volume mostly not at all.
+// or another folder that of its folder, and needs no open file. What is written is told once the file is closed, and on a network volume mostly not at all.
 enum { QUIET_MS = 250 };
 static NSMutableOrderedSet<NSNumber *> *g_stirred;
 static void document_stirs(ConstFSEventStreamRef stream, void *tab, size_t n, void *paths, const FSEventStreamEventFlags *flags, const FSEventStreamEventId *ids) {
@@ -110,7 +146,7 @@ uint64_t shell_watch_document(uint64_t tab, const uint8_t *path, size_t n) {
     @autoreleasepool {
         NSString *file = [[NSString alloc] initWithBytes:path length:n encoding:NSUTF8StringEncoding];
         FSEventStreamRef stream = FSEventStreamCreate(NULL, document_stirs, &(FSEventStreamContext){.info = (void *)tab}, (__bridge CFArrayRef)@[file],
-            kFSEventStreamEventIdSinceNow, 0.1, kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer);
+            kFSEventStreamEventIdSinceNow, 0.1, kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot | kFSEventStreamCreateFlagNoDefer);
         if (!stream) return 0;
         FSEventStreamSetDispatchQueue(stream, dispatch_get_main_queue());
         FSEventStreamStart(stream);

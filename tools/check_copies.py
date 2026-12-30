@@ -49,7 +49,7 @@ def highlights(file):
 
 
 def left():
-    return [p.name for p in private.glob("hyssop-print-*.pdf")] + [p.name for p in folder.glob(".saving-*")]
+    return [p.name for p in private.glob("hyssop-*.pdf")] + [p.name for p in folder.glob(".saving-*")]
 
 
 def make_signed(file):

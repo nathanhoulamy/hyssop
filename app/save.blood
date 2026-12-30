@@ -9,8 +9,8 @@ shareable extern service CopySys {
 }
 
 /// Copies a file with all that the system knows about it, or `as_new` without its dates, permissions and locks. It is a service so
-/// that the tests can save on a simulated disk. What is set aside is a copy that takes no room, in a place of its own: none if the disk
-/// has no such copies.
+/// that the tests can save on a simulated disk. What is set aside is a copy in a place of its own: none if that
+/// would take long.
 shareable service FileCopier {
     fn copy(from: str, to: str, as_new: bool) fails { std.sys.IoError };
     fn set_aside(path: str) -> Option<str>;
@@ -127,14 +127,24 @@ fn Edition.of(path: str) -> Edition needs { std.sys.Fs, FileCopier } {
 /// Of the file itself, which others may write into.
 fn Edition.in_place(path: str, stamp: FileStamp) -> Edition { Edition { at: path.clone(), opened: .Some(stamp), stamp: .Some(stamp) } }
 
+/// Whether it stays as it is, whatever becomes of the file.
+fn Edition.is_aside(e: Edition, path: str) -> bool { e.at != path }
+
+/// Makes the copy again if somebody has cleaned up, and the file is still the same.
+fn Edition.mend(mut e: Edition, path: str) needs { std.sys.Fs, FileCopier } {
+    if !e.is_aside(path) || (try FileStamp.of(e.at)) is .Ok(_) { return }
+    let again = Edition.of(path)
+    if again.opened == e.opened { e = again } else { again.let_go(path) }
+}
+
 /// Deletes the copy.
 fn Edition.let_go(e: Edition, path: str) needs { std.sys.Fs } {
-    // the system empties its folder too
-    if e.at != path { std.sys.Fs.remove(e.at) ?? () }
+    // what is left is deleted by the next process that sets something aside
+    if e.is_aside(path) { std.sys.Fs.remove(e.at) ?? () }
 }
 
 /// Whether an engine that is started now would read it, and not something newer.
-fn Edition.is_there(e: Edition, path: str) -> bool needs { std.sys.Fs } { e.at != path || (try FileStamp.of(path)).ok() == e.opened }
+fn Edition.is_there(e: Edition, path: str) -> bool needs { std.sys.Fs } { e.is_aside(path) || (try FileStamp.of(path)).ok() == e.opened }
 
 /// Whether others have written into it, so that what its engine says now is about neither the old document nor the new one. Another file
 /// in its place does no harm to an engine that has it open.
@@ -452,6 +462,15 @@ test "save: what is set aside stays as it was, and goes into a copy, whatever be
             assert match try copy_update("/d/a.pdf", edition.at, stamp, MORE, to, .New) { .Ok(there) => there == place, _ => false }
             assert std.sys.Fs.read(place)?.view_of()[..OLD.len()].eq(OLD) && std.sys.Fs.read(place)?.len() == OLD.len() + MORE.len()
         }
+        // it cannot be made again of another file
+        let gone = edition.at.clone()
+        std.sys.Fs.remove(gone)?
+        edition.mend("/d/a.pdf")
+        assert edition.at == gone && !std.sys.Fs.exists(gone)?
+        edition = Edition.of("/d/a.pdf")
+        std.sys.Fs.remove(edition.at)?
+        edition.mend("/d/a.pdf")
+        assert edition.is_aside("/d/a.pdf") && std.sys.Fs.read(edition.at)? == std.sys.Fs.read("/d/a.pdf")? && edition.stamp == .Some(FileStamp.of(edition.at)?)
         edition.let_go("/d/a.pdf")
         assert !std.sys.Fs.exists(edition.at)? && std.sys.Fs.exists("/d/a.pdf")?
     }

@@ -21,7 +21,7 @@ work = tempfile.TemporaryDirectory()
 folder = Path(work.name).resolve() / "a folder"
 folder.mkdir()
 paper = folder / "paper.pdf"
-private = Path(subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True).stdout.strip())
+private = Path(subprocess.run(["getconf", "DARWIN_USER_CACHE_DIR"], capture_output=True, text=True).stdout.strip())
 CTRL_TAB, ENTER = chr(0xE009), "\r"
 # the program only waits, while the next step of a check is done: time for that, and for the new version to be there
 WAIT = chr(0xE200 + 16)
