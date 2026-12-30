@@ -219,6 +219,9 @@ static void replace_method(Class class, SEL name, id block) {
 // and keep a process of 13 MB for it. The one field for a password is for that of a file, which nothing here keeps.
 void shell_need_no_autofill(void) { [NSUserDefaults.standardUserDefaults registerDefaults:@{@"NSAutoFillHeuristicsEnabled": @NO}]; }
 
+// The menus have the name of the bundle, but the command `hyssop` is a link into it, and then the toolkit takes that of the file.
+void shell_tell_name(void) { NSProcessInfo.processInfo.processName = @"Hyssop"; }
+
 // What the toolkit draws the window into with Metal.
 static NSView *drawn_view(void) {
     static __weak NSView *drawn;
@@ -530,6 +533,8 @@ void shell_stay_unseen(void) {
     replace_method(NSApplication.class, @selector(setActivationPolicy:), ^BOOL(id app, NSApplicationActivationPolicy policy) {
         return become(app, @selector(setActivationPolicy:), NSApplicationActivationPolicyProhibited);
     });
+    // in a bundle it is one already, and the toolkit then does not ask for it
+    [NSApplication.sharedApplication setActivationPolicy:NSApplicationActivationPolicyProhibited];
     replace_method(NSApplication.class, @selector(activate), ^(id app) {});
     [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
         fprintf(stderr, "a check has taken the keys from whoever works on this Mac: it stops\n");

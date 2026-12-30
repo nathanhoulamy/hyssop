@@ -87,9 +87,9 @@ with tempfile.TemporaryDirectory() as held, trial.Keychain("Hyssop Check", "Some
         made = Path(tempfile.mkdtemp(dir=work)) / "Check.app"
         (made / "Contents/MacOS").mkdir(parents=True)
         shutil.copy(work / "hyssop", made / "Contents/MacOS/hyssop")
-        # it is never in the Dock or in front
+        # it is never in the Dock, and `--keys` keeps it from the front; the toolkit opens no window for one with LSBackgroundOnly
         info = {"CFBundleIdentifier": IDENTIFIER, "CFBundleExecutable": "hyssop", "CFBundlePackageType": "APPL", "CFBundleName": "Hyssop", "CFBundleShortVersionString": version,
-                "LSBackgroundOnly": True, "LSMinimumSystemVersion": needs, "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True}}
+                "LSUIElement": True, "LSMinimumSystemVersion": needs, "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True}}
         (made / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
         sign(made, signer, "--options", "runtime")
         return made
