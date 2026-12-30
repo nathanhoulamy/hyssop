@@ -542,7 +542,8 @@ priv fn draw_sign(a: App, mut v: ui.View<Msg>, styles: StripStyles, at: u64, ove
     // the cross and the dot are as far from the end of the tab as from its other edges
     v.row("sign", ui.Box { style: faded(mut v, (1.0 - keys) * part), w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { right: (height - (if is_over { CROSS } else { UNSAVED_DOT })) * 0.5 } }) { v =>
         if is_over {
-            v.row("cross", ui.Box { style: if over is .Cross { .. } { styles.button } else { styles.tab }, w: .Fixed { pt: CROSS }, h: .Fixed { pt: CROSS }, align: .Center, justify: .Center }) { v => v.system_symbol("symbol", "xmark", 10.0, 8.0, 2, ink_of(a.theme.bar_text)) }
+            // the toolkit rounds a symbol to whole pixels, and in this size it stays as high as it is wide
+            v.row("cross", ui.Box { style: if over is .Cross { .. } { styles.button } else { styles.tab }, w: .Fixed { pt: CROSS }, h: .Fixed { pt: CROSS }, align: .Center, justify: .Center }) { v => v.system_symbol("symbol", "xmark", CROSS, 10.0, 1, ink_of(a.theme.bar_text)) }
         } else if a.tabs[at].session.notebook.unsaved() { v.rect("dot", ui.Box { style: styles.dot, w: .Fixed { pt: UNSAVED_DOT }, h: .Fixed { pt: UNSAVED_DOT } }) }
     }
 }
