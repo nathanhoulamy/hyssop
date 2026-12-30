@@ -35,9 +35,10 @@ The loop in `run` in `window` does all of this, one step after the other. Then i
     blood test -k 'keymap:'                   # the tests of one module; `blood test app` for all of ours
     blood build reader.main -o build/hyssop
     tools/check.sh                            # everything that has to be right before a merge, one check after the other
-    tools/check.sh --all                      # before a release: the tests of `vendor/` too
+    tools/check.sh menus                      # after a small change: types, lint, tests and one of the checks
+    tools/check.sh --all                      # before a release: also what has not changed
 
-On a Mac that is busy, tests with a time limit need `--timeout 300`. After a change to annotations, saving or references there is one more program in `tools/` to run: the table in `CONTRIBUTING.md` says which.
+On a Mac that is busy, tests with a time limit need `--timeout 300`. If saving, annotations or the engine have changed, `check.sh` needs `JUDGES=PYTHON`, one with pymupdf, pypdfium2, pikepdf and numpy. After a change to references there is one more program in `tools/` to run: the table in `CONTRIBUTING.md` says which.
 
 ## Rules that are never broken
 

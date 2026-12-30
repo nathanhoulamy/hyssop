@@ -125,7 +125,7 @@ These print and open no window: `--annotations FILE PAGE` the highlights and not
 
 `version` in `package.blood` is raised and `packaging/release-notes.md` says what is new. Then, on a clean `main` that is pushed:
 
-    tools/check.sh --all
+    JUDGES=PYTHON tools/check.sh --all
     export SIGN_AS='Hyssop Release'
     tools/package.sh && tools/disk_image.sh
     gh release create v0.1.2 build/Hyssop-0.1.2.dmg build/Hyssop-0.1.2.dmg.sha256 --draft --target main --title "Hyssop 0.1.2, public beta" --notes-file packaging/release-notes.md
@@ -173,22 +173,22 @@ macOS does not know our certificate, so it stops the first start of a downloaded
     blood check && blood lint app
     blood test app
 
-`tools/check.sh` runs these and the hidden checks below, one after the other, with documents that it makes: that is what has to be right before a merge. `blood test app` leaves out the tests of `vendor/`, which only have to run when something there changes, and before a release: `tools/check.sh` sees the first by itself, and `--all` is for the second. What tests of several modules share is in `app/samples.blood`.
+`tools/check.sh` runs these and the hidden checks below, one after the other, with documents that it makes: that is what has to be right before a merge. After a small change, `tools/check.sh NAME` runs these and one of the others, such as `tools/check.sh menus`. The tests of `vendor/` and two of the programs only run when something that they are about is not as in `main`, and with `--all`, which is for a release. `JUDGES` is the Python for `check_annotations.py`, one that has pymupdf, pypdfium2, pikepdf and numpy. What tests of several modules share is in `app/samples.blood`.
 
-The programs in `tools/` can also be run alone, each with its use on top. None of them shows a window.
+The programs in `tools/` can also be run alone, each with its use on top. None of them shows a window. If `check_flicker.sh` finds a page that is missing, it may be a Mac that was busy or a real fault that shows once in many runs: it is run again and looked into, and never passed over.
 
 | Program | Checks | When |
 |---|---|---|
 | `check_cli.py` | every command and every example of the help, in an application of its own: answers, exit statuses, JSON, files | in `check.sh` |
 | `check_settings.sh` | the controls of the settings, and draws them | in `check.sh` |
 | `check_flicker.sh` | that no page is missing or partly there in any frame, while zooming, jumping, changing tabs, colours and width as fast as a person can | in `check.sh` |
-| `check_scrolling.py` | where the page, or a list, is in every frame, against the events sent of a trackpad and of wheels, also with the tabs at each side of the window, and what the mouse selects beside them | in `check.sh` |
-| `check_copies.py` | saving copies, the question before a save into a signed document, the one for a password, and printing in the window, with "Save as PDF" as the printer | in `check.sh` |
-| `check_reload.py` | what an open document shows after its file was changed, slowly, by another file, by garbage, all the time, or while there is something to save, and that every frame shows the old version or the new one | in `check.sh` |
-| `check_menus.py` | what the menus have, show and allow in ten situations, choosing from them, their keys with Cmd, and Open Recent. And which tabs come back after closing, quitting and a crash, also with two windows. `--list` prints all menus | in `check.sh` |
+| `check_scrolling.py` | where the page, or a list, is in every frame, against the events sent of a trackpad and of wheels, also with the tabs at the left of the window, and what the mouse selects beside them | in `check.sh` |
+| `check_copies.py` | saving copies, the question before a save into a signed document, the one for a password, and printing in the window, with "Save as PDF" as the printer, and that the engine and the process that prints are in their sandbox | in `check.sh` |
+| `check_reload.py` | what an open document shows after its file was changed, slowly, by another file, by garbage, all the time, or while there is something to save, that an engine that dies is started again, and that every frame shows the old version or the new one | in `check.sh` |
+| `check_menus.py` | what the menus have, show and allow in four situations, choosing from them, their keys with Cmd, and Open Recent. And which tabs come back after closing, quitting and a crash, also with two windows. `--list` prints all menus | in `check.sh` |
 | `check_updates.py` | updating a real application from a server on this Mac: what the reader sees and can do meanwhile, that the tabs come back, and that an answer, an image or an application that is not right is refused. It takes some minutes | in `check.sh`, if anything about updates is not as in `main`, and before a release |
-| `check_speed.py` | the size of the program, the memory of the window and its engines at rest, the instructions for a picture, and that at rest the loop stands still and draws nothing: with a document, an open search, a list and two tabs. Its limits are some way above what was measured on 29 December 2026 | in `check.sh` |
-| `check_annotations.py` | adding, changing and deleting on copies of PDFs, and copies with what is not saved, with MuPDF, PDFium and qpdf as judges, and kills the reader in the middle of both | after a change to saving or to annotations |
+| `check_speed.py` | the memory of the window and its engines at rest, the instructions for a picture, and that at rest the loop stands still and draws nothing: with a document, an open search, a list and two tabs. It also tells the size of the program. Its limits are some way above what was measured on 29 December 2026 | in `check.sh` |
+| `check_annotations.py` | adding, changing and deleting on copies of PDFs, and copies with what is not saved, with MuPDF, PDFium and qpdf as judges, and kills the reader in the middle of both | in `check.sh`, if saving, annotations or the engine are not as in `main`, and before a release |
 | `check_references.py` | where references lead, against the links of the files, with PyMuPDF as judge: a measurement, to be compared with the one of before | after a change to `mention`, `target` or `reference` |
 
 `package.sh` builds the application and checks that it needs nothing outside of itself; its icon is drawn from `assets/icon.svg`, and from `assets/icon-small.svg` at 16 and 32 pixels. `shrink_icons.py` writes the pixels of icons again in half the bytes. `install.sh` puts it into `/Applications`. `disk_image.sh` puts it into the image for a release, and compares what is in there with the build.
