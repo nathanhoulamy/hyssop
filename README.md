@@ -21,7 +21,7 @@ You need a Mac with Apple silicon and macOS 15 or later.
 
 You may have to do this again after `brew upgrade`, or when you download a new version yourself.
 
-**Updates**: choose **Hyssop > Check for Updates…**. Hyssop installs the new version and opens again with your tabs. If you have 0.1.2 or older, download the new version once, as above. With Homebrew, `brew upgrade` works too.
+**Updates**: choose **Hyssop > Check for Updates…**. Hyssop installs the new version and opens again with your tabs. If you have 0.1.2 or older, download the new version once, as above. With Homebrew, `brew upgrade --cask hyssop` works too.
 
 ### Build from source
 
