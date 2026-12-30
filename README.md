@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/nathanhoulamy/hyssop.svg)](https://bloodpkg.org/pkg/nathanhoulamy/hyssop/)
+
 <a href="https://hyssop.dev"><img src="docs/img/banner.png" width="1000" alt="Hyssop, a PDF reader for the Mac with real Vim motions. Its window shows a paper with one sentence selected."></a>
 
 Hyssop is a keyboard-driven PDF reader for papers and textbooks, with real Vim motions. Move through the text by word, sentence and paragraph, and keep your highlights and notes in the PDF itself. It's free, open source and in public beta.
