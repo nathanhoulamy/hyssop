@@ -1,11 +1,17 @@
 #!/bin/sh
 # Checks all that has to be right before a merge, one after the other: tools/check.sh
-# It says one line for each check, and what a check said only if it failed. The tests of vendor/ and those of updating are left out
-# while these are as in the branch main; with --all, before a release, they run too. No window is shown. It needs Blood, Xcode's
-# command line tools and python3.
+#     tools/check.sh NAME     after a small change: the first four, and the one with this name: cli, settings, copies, reload, menus,
+#                             updates, annotations, flicker, scrolling or speed
+#     tools/check.sh --all    before a release
+# It says one line for each check, and what a check said only if it failed. The tests of vendor/, updates and annotations are left out
+# while what they are about is as in the branch main; with --all they run too. No window is shown. It needs Blood, Xcode's command
+# line tools and python3, and for the annotations JUDGES=PYTHON, one that has pymupdf, pypdfium2, pikepdf and numpy.
 set -u
 cd "$(dirname "$0")/.." || exit 2
-case ${1:-} in '' | --all) ;; *) echo "usage: tools/check.sh [--all]" >&2; exit 2 ;; esac
+only=${1:-}
+case $only in '' | --all | cli | settings | copies | reload | menus | updates | annotations | flicker | scrolling | speed) ;;
+    *) sed -n '2,5s/^# //p' "$0" >&2; exit 2 ;;
+esac
 PATH="$HOME/.blood/bin:$PATH"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -45,24 +51,31 @@ for path in sys.argv[1:]:
 END
 }
 
+# due FILES...: whether one of them is not as in main
+due() { [ "$only" = --all ] || ! git diff --quiet main -- "$@" || [ -n "$(git ls-files --others --exclude-standard -- "$@")" ]; }
+# one NAME COMMAND...: tries it, unless it is another one that is wanted
+one() { case $only in '' | --all | "$1") try "$@" ;; esac; }
+
 tests=app
-if [ "${1:-}" = --all ] || ! git diff --quiet main -- vendor; then tests=; fi
-updates=
-if [ "${1:-}" = --all ] || ! git diff --quiet main -- app/updates.m app/updates_from.h app/updates.blood tools/check_updates.py tools/trial.py; then updates=1; fi
+if due vendor; then tests=; fi
 
 try "types and ownership" blood check --all-errors
 try "lint" blood lint app
 # some tests of vendor/ take long while the Mac has much else to do
 try "tests${tests:+ of app/}" blood test $tests --timeout 300
-try "the program" blood build reader.main -o build/hyssop && make_documents && {
-    try "command line" python3 tools/check_cli.py
-    try "settings" tools/check_settings.sh "$work/settings"
-    try "copies and printing" python3 -I tools/check_copies.py "$work/two.pdf"
-    try "files that change" python3 -I tools/check_reload.py
-    try "menus" python3 -I tools/check_menus.py "$work/two.pdf"
-    [ -z "$updates" ] || try "updates" python3 tools/check_updates.py "$work/two.pdf"
-    try "flicker" tools/check_flicker.sh "$work/one.pdf" "$work/two.pdf"
-    try "scrolling" python3 tools/check_scrolling.py "$work/one.pdf" "$work/two.pdf"
-    try "size, speed and rest" python3 -I tools/check_speed.py "$work/one.pdf" "$work/two.pdf"
-}
+try "the program" blood build reader.main -o build/hyssop && try "documents" make_documents || exit 1
+one cli python3 tools/check_cli.py
+one settings tools/check_settings.sh "$work/settings"
+one copies python3 -I tools/check_copies.py "$work/two.pdf"
+one reload python3 -I tools/check_reload.py
+one menus python3 -I tools/check_menus.py "$work/two.pdf"
+if [ "$only" = updates ] || due app/updates.* app/updates_from.h app/tabs.blood app/window.blood app/settings.m app/shell.m assets/Info.plist packaging tools/package.sh tools/disk_image.sh tools/check_updates.py tools/trial.py; then
+    one updates python3 tools/check_updates.py "$work/two.pdf"
+fi
+if [ "$only" = annotations ] || due app/save.blood app/annotation*.blood app/signature.blood app/engine.blood vendor tools/check_annotations.py; then
+    one annotations "${JUDGES:-python3}" -I tools/check_annotations.py build/hyssop "$work/judged" "$work/two.pdf" "$work/one.pdf"
+fi
+one flicker tools/check_flicker.sh "$work/one.pdf" "$work/two.pdf"
+one scrolling python3 tools/check_scrolling.py "$work/one.pdf" "$work/two.pdf"
+one speed python3 -I tools/check_speed.py "$work/one.pdf" "$work/two.pdf"
 exit $wrong
