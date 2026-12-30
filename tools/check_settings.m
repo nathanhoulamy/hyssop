@@ -4,6 +4,7 @@
 
 // the loop of the window, which is not here
 void wake_window(void) {}
+NSString *own_requirement(void) { return @"this copy"; }
 
 static int g_failed;
 static void expect(BOOL good, const char *what) {

@@ -116,7 +116,7 @@ Type a few letters to filter the list, as in fzf. Move with the arrow keys, `Ctr
 
 **Open documents in** in Settings decides where a PDF opens. `Cmd-Enter` does the opposite: it uses the current tab if you chose a new one, and a new tab otherwise.
 
-`gf` lists the PDFs that Spotlight knows. The first time, and again after an update, macOS asks if Hyssop may see Documents, Downloads, Desktop and iCloud Drive. PDFs in folders you don't allow are missing from the list. To change your answer, go to **System Settings > Privacy & Security > Files & Folders**. Hyssop never asks for the whole disk.
+`gf` lists the PDFs that Spotlight knows. The first time, macOS asks if Hyssop may see Documents, Downloads, Desktop and iCloud Drive. PDFs in folders you don't allow are missing from the list. To change your answer, go to **System Settings > Privacy & Security > Files & Folders**. Hyssop never asks for the whole disk.
 
 The list leaves out hidden folders, caches, the rest of `~/Library`, and files inside apps.
 
