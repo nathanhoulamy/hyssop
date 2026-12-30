@@ -112,7 +112,7 @@ priv fn Scene.photograph(s: Scene, o: Op) -> bool {
     let p = (o.paint - 1).to_u64()
     if !s.paints[p].pictures() { return false }
     let tones = s.images[s.paints[p].image.to_u64()].tones
-    tones >= (if area(o.r) >= s.w.to_f32() * s.h.to_f32() * PAGE_SHARE { PAGE_TONES } else { TONES })
+    tones >= (if surface(o.r) >= s.w.to_f32() * s.h.to_f32() * PAGE_SHARE { PAGE_TONES } else { TONES })
 }
 
 /// Which elements are photographs, or pieces of one: a strip with nothing but sky goes with the strips beside it.
@@ -148,7 +148,7 @@ priv fn Scene.photographs(s: Scene) -> Vec<bool> {
     yes
 }
 
-priv fn area(r: Rect) -> f32 { if r.empty() { 0.0 } else { (r.x1 - r.x0).to_f32() * (r.y1 - r.y0).to_f32() } }
+priv fn surface(r: Rect) -> f32 { if r.empty() { 0.0 } else { (r.x1 - r.x0).to_f32() * (r.y1 - r.y0).to_f32() } }
 
 /// Makes the plain shapes over a photograph take it away where they are painted, but for the labels on it.
 priv fn Scene.uncover(mut s: Scene, photos: [bool]) {
@@ -168,8 +168,8 @@ priv fn Scene.uncover(mut s: Scene, photos: [bool]) {
         if pairs > MAX_PAIRS { return }
         if i < open || o.paint != 0 || !(o.kind == O_FILL || o.kind == O_RECT) || o.blend != 0 || o.alpha < 1.0 { continue }
         let on: f32 = 0.0
-        for r in under { on += area(o.r.meet(r)) }
-        if on == 0.0 || on >= area(o.r) * ON_PHOTO { continue }
+        for r in under { on += surface(o.r.meet(r)) }
+        if on == 0.0 || on >= surface(o.r) * ON_PHOTO { continue }
         s.ops[i].color = 0
         s.ops[i].replace = true
     }

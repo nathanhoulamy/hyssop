@@ -10,6 +10,7 @@ pub struct Xref {
 }
 
 pub struct Doc {
+    // what is added here goes in `Parts` too
     pub file: [u8]
     /// A font for the letters that neither the file nor our own fonts have, or nothing: see INSTALLED.
     pub installed: [u8]
@@ -50,6 +51,8 @@ pub struct Doc {
     laid: u64 = 0
     /// Something of the page could not be had as the document says.
     short: bool = false
+    /// For the pictures in CCITT fax, once there is one.
+    fax: FaxTables = FaxTables {}
     /// The words that Brotli knows, once a stream has needed them.
     words: Vec<u8> = []
     /// Samples that a picture may have, all its colours counted.
@@ -83,14 +86,132 @@ pub struct Doc {
     reads: bool = false
     /// Tables of character codes of the Asian collections, unpacked when they are needed.
     tables: Vec<Vec<u8>> = []
-    end_from: u64 = 0
-    end_at: u64 = 0
+    after_stream: Next = Next {}
+    after_object: Next = Next {}
     /// Objects being loaded, one inside the other.
     depth: u32 = 0
     /// Bytes of the file read as objects so far: hostile files make the same ones be read again and again.
     scanned: u64 = 0
     /// Off unless `open_timed` is told otherwise.
     pub prof: Prof = Prof {}
+}
+
+/// The last search of a word: it serves for every place from where it began to where it ended, also if the word is nowhere. Without it a
+/// file of many streams that never end is gone through once for each.
+struct Next {
+    from: u64 = 0
+    at: u64 = 0
+    /// Bytes gone through, for the tests.
+    read: u64 = 0
+}
+
+/// Where the word is, from `p` on, or the end of the file. Always the same word.
+fn Next.find(mut s: Next, file: [u8], p: u64, word: [u8]) -> u64 {
+    if p >= s.from && p <= s.at { return s.at }
+    // going back, only up to where the last search began
+    let to = if p < s.from { std.num.min<u64>(file.len(), s.from + word.len() - 1) } else { file.len() }
+    let e = std.bytes.find(file, p, to, word)
+    s.read += e - p
+    if e < to || to == file.len() { s.at = e }
+    s.from = p
+    s.at
+}
+
+/// All that a document has but the file and the fonts brought with it: what is added to `Doc` goes here and in `trade` too.
+struct Parts {
+    password: Vec<u8> = []
+    hides: u64 = 0
+    typing: Obj = Obj {}
+    batch: u64 = 4000000
+    piece: u64 = 1000000
+    dotted: u64 = 16
+    cut: bool = false
+    vain: u64 = 0
+    st: Store = Store {}
+    xref: Vec<Xref> = []
+    cache: Vec<Obj> = []
+    trailer: Obj = Obj {}
+    repaired: bool = false
+    strict: bool = false
+    pages: Pages = Pages {}
+    inflated: u64 = 0
+    until: u64 = 0
+    samples: u64 = 0
+    nodes: u64 = 0
+    laid: u64 = 0
+    short: bool = false
+    fax: FaxTables = FaxTables {}
+    words: Vec<u8> = []
+    room: u64 = 1099511627776
+    alone: bool = true
+    share: u64 = 1
+    fonts: Fonts = Fonts {}
+    shelf: Map<u64, Vec<u8>> = Map.new()
+    folders: Vec<str> = []
+    files: Vec<str> = []
+    listed: bool = false
+    sought: Map<u64, bool> = Map.new()
+    brought_letters: u64 = 0
+    turn: u32 = 0
+    shown: Map<u64, bool> = Map.new()
+    nav: Nav = Nav {}
+    watch: Watch = Watch {}
+    reads: bool = false
+    tables: Vec<Vec<u8>> = []
+    after_stream: Next = Next {}
+    after_object: Next = Next {}
+    depth: u32 = 0
+    scanned: u64 = 0
+    prof: Prof = Prof {}
+}
+
+/// Trades with `b` all but the file and the fonts brought with it. While its parts are in another document of the same file, threads
+/// can look at the file and the other one change.
+fn Doc.trade(mut d: Doc, mut b: Parts) {
+    std.mem.swap(mut d.password, mut b.password)
+    std.mem.swap(mut d.hides, mut b.hides)
+    std.mem.swap(mut d.typing, mut b.typing)
+    std.mem.swap(mut d.batch, mut b.batch)
+    std.mem.swap(mut d.piece, mut b.piece)
+    std.mem.swap(mut d.dotted, mut b.dotted)
+    std.mem.swap(mut d.cut, mut b.cut)
+    std.mem.swap(mut d.vain, mut b.vain)
+    std.mem.swap(mut d.st, mut b.st)
+    std.mem.swap(mut d.xref, mut b.xref)
+    std.mem.swap(mut d.cache, mut b.cache)
+    std.mem.swap(mut d.trailer, mut b.trailer)
+    std.mem.swap(mut d.repaired, mut b.repaired)
+    std.mem.swap(mut d.strict, mut b.strict)
+    std.mem.swap(mut d.pages, mut b.pages)
+    std.mem.swap(mut d.inflated, mut b.inflated)
+    std.mem.swap(mut d.until, mut b.until)
+    std.mem.swap(mut d.samples, mut b.samples)
+    std.mem.swap(mut d.nodes, mut b.nodes)
+    std.mem.swap(mut d.laid, mut b.laid)
+    std.mem.swap(mut d.short, mut b.short)
+    std.mem.swap(mut d.fax, mut b.fax)
+    std.mem.swap(mut d.words, mut b.words)
+    std.mem.swap(mut d.room, mut b.room)
+    std.mem.swap(mut d.alone, mut b.alone)
+    std.mem.swap(mut d.share, mut b.share)
+    std.mem.swap(mut d.fonts, mut b.fonts)
+    std.mem.swap(mut d.shelf, mut b.shelf)
+    std.mem.swap(mut d.folders, mut b.folders)
+    std.mem.swap(mut d.files, mut b.files)
+    std.mem.swap(mut d.listed, mut b.listed)
+    std.mem.swap(mut d.sought, mut b.sought)
+    std.mem.swap(mut d.brought_letters, mut b.brought_letters)
+    std.mem.swap(mut d.turn, mut b.turn)
+    std.mem.swap(mut d.shown, mut b.shown)
+    std.mem.swap(mut d.nav, mut b.nav)
+    std.mem.swap(mut d.watch, mut b.watch)
+    std.mem.swap(mut d.reads, mut b.reads)
+    std.mem.swap(mut d.tables, mut b.tables)
+    std.mem.swap(mut d.after_stream, mut b.after_stream)
+    std.mem.swap(mut d.after_object, mut b.after_object)
+    std.mem.swap(mut d.depth, mut b.depth)
+    std.mem.swap(mut d.scanned, mut b.scanned)
+    std.mem.swap(mut d.prof, mut b.prof)
 }
 
 const MAX_OBJECTS: u64 = 12000000
@@ -139,6 +260,7 @@ pub fn Doc.resolve(mut d: Doc, o: Obj) -> Obj {
         if hops > 32 { return Obj {} }
         r = d.load(r.a)
     }
+    if r.lost() { d.short = true }
     r
 }
 
@@ -171,7 +293,8 @@ pub fn Doc.open_with(file: [u8], timed: bool, move password: Vec<u8>) -> Doc {
 fn Doc.start(mut d: Doc) {
     d.prof.enter(P_OPEN)
     if !d.read_xref_chain() || d.trail("Root").k != DICT { d.repair() }
-    let _ok = d.open_crypt()
+    // a repair has opened it already, and what it is opened with would be deciphered if it were read again
+    if !d.st.crypt.on { let _ok = d.open_crypt() }
     if d.trailer.k == DICT && !d.repaired {
         let root = d.trail("Root")
         if d.get(root, "Pages").k != DICT { d.repair() }
@@ -354,12 +477,9 @@ fn Doc.object_at(mut d: Doc, at: u64, want: u32) -> Obj {
     }
     if !ok {
         // the length lies: up to the keyword that closes it
-        if !(d.end_at > 0 && p >= d.end_from && p <= d.end_at) {
-            d.end_from = p
-            let e = std.bytes.find(d.file, p, d.file.len(), b"endstream")
-            d.end_at = std.bytes.find(d.file, p, e, b"endobj")
-        }
-        n = d.end_at - p
+        let e = d.after_stream.find(d.file, p, b"endstream")
+        // no further than that, or the other word is looked for past all the streams that end well
+        n = std.num.min<u64>(e, d.after_object.find(d.file[0..e], p, b"endobj")) - p
         if n > 0 && d.file[p + n - 1] == 10 { n -= 1 }
         if n > 0 && d.file[p + n - 1] == 13 { n -= 1 }
     }
@@ -421,6 +541,8 @@ fn Doc.load_objstm(mut d: Doc, stm: u32) {
     let data = d.decode(s).data
     let p: u64 = 0
     let i: i64 = 0
+    // many may begin inside the same long one
+    let left = data.len() * 8 + 100000000
     while i < n && p < data.len() {
         skip_ws(data, mut p)
         if p >= data.len() || !is_digit(data[p]) { break }
@@ -432,7 +554,8 @@ fn Doc.load_objstm(mut d: Doc, stm: u32) {
         let x = d.xref[num]
         if x.kind != 2 || x.off != stm.to_u64() || d.cache[num].k != UNSET { continue }
         let q = first + off
-        let o = d.st.parse(data, mut q, false, 0, 0)
+        let o = if left == 0 { LOST } else { d.st.parse(data, mut q, false, 0, 0) }
+        left = left.saturating_sub(q - first - off)
         d.cache[num] = if o.k == UNSET { Obj {} } else { o }
     }
 }
@@ -598,8 +721,7 @@ fn Doc.stream_method(mut d: Doc, dict: Obj) -> u8 {
     let f = d.get(dict, "Filter")
     let g = d.at(f, 0)
     if !d.is(f, "Crypt") && !d.is(g, "Crypt") { return d.st.crypt.streams }
-    let p = d.get2(dict, "DecodeParms", "DP")
-    if p.k == ARR { p = d.at(p, 0) }
+    let p = d.parms(dict, 0)
     let name = d.get(p, "Name")
     let enc = d.trail("Encrypt")
     d.method(enc, name)
@@ -613,16 +735,27 @@ pub fn Doc.plain_flate(mut d: Doc, s: Obj) -> bool {
     f.k == NAME && d.filter_tag(f) == 10
 }
 
+/// The parameters of filter `i` of a stream. A list of them goes with a list of filters: next to the name of only one it says nothing of a predictor,
+/// as other readers have it, and there are writers that leave one there for samples that have none.
+pub fn Doc.parms(mut d: Doc, dict: Obj, i: u64) -> Obj {
+    let p = d.get2(dict, "DecodeParms", "DP")
+    if p.k != ARR { return if i == 0 { p } else { Obj {} } }
+    let f = d.get2(dict, "Filter", "F")
+    if f.k == ARR { return d.at(p, i) }
+    // fax and JBIG2 cannot be read without theirs: only for a predictor is there a doubt
+    let tag = if f.k == NAME { d.filter_tag(f) } else { 0 }
+    if i == 0 && tag != 10 && tag != 11 && tag != 16 { d.at(p, 0) } else { Obj {} }
+}
+
 /// Undoes the filters that `dict` lists over `raw`. Also serves inline images.
 pub fn Doc.unfilter(mut d: Doc, dict: Obj, move raw: Vec<u8>) -> Decoded {
     let f = d.get2(dict, "Filter", "F")
-    let parms = d.get2(dict, "DecodeParms", "DP")
     let n: u64 = if f.k == NAME { 1 } else if f.k == ARR { f.a.to_u64() } else { 0 }
     let cur = raw
     let bad = false
     for i in 0..std.num.min<u64>(n, 16) {
         let name = if f.k == NAME { f } else { d.at(f, i) }
-        let pm = if parms.k == ARR { d.at(parms, i) } else if i == 0 || parms.k != DICT { parms } else { Obj {} }
+        let pm = d.parms(dict, i)
         let tag = d.filter_tag(name)
         if tag < 10 {
             return Decoded { data: cur, rest: tag, parms: pm, bad }
@@ -637,18 +770,34 @@ pub fn Doc.unfilter(mut d: Doc, dict: Obj, move raw: Vec<u8>) -> Decoded {
         d.prof.leave()
         d.inflated += out.len()
         if out.len() >= limit { bad = true }
-        if (tag <= 11 || tag == 16) && pm.k == DICT {
-            let pr = d.get(pm, "Predictor").int()
-            if pr > 1 {
-                let q = Predictor.new(pr, d.get(pm, "Colors"), d.get(pm, "BitsPerComponent"), d.get(pm, "Columns"))
-                d.prof.enter(P_PREDICT)
-                out = q.undo(out)
-                d.prof.leave()
-            }
-        }
-        cur = out
+        cur = if tag <= 11 || tag == 16 { d.unpredict(pm, move out) } else { out }
     }
     Decoded { data: cur, bad }
+}
+
+/// Undoes the predictor that the parameters of a filter name, if any.
+priv fn Doc.unpredict(mut d: Doc, pm: Obj, move out: Vec<u8>) -> Vec<u8> {
+    let pr = if pm.k == DICT { d.get(pm, "Predictor").int() } else { 0 }
+    if pr <= 1 { return out }
+    let q = Predictor.new(pr, d.get(pm, "Colors"), d.get(pm, "BitsPerComponent"), d.get(pm, "Columns"))
+    d.prof.enter(P_PREDICT)
+    let done = q.undo(out)
+    d.prof.leave()
+    done
+}
+
+/// As `decode`, but a stream of a middle length that is only compressed is inflated by many threads.
+fn Doc.decode_together(mut d: Doc, s: Obj) -> Decoded needs { std.tasks.Tasks } {
+    if s.k != STREAM || d.raw_stream(s).len() < MIDDLE || d.inflated >= MAX_INFLATED || !d.plain_flate(s) { return d.decode(s) }
+    let out: Vec<u8> = []
+    let limit = std.num.min<u64>(MAX_STREAM, MAX_INFLATED - d.inflated)
+    d.prof.enter(P_FLATE)
+    let ok = inflate_middle(d.raw_stream(s), limit - 1, mut out)
+    d.prof.leave()
+    if !ok { return d.decode(s) }
+    d.inflated += out.len()
+    let pm = d.parms(s, 0)
+    Decoded { data: d.unpredict(pm, move out) }
 }
 
 pub struct Predictor {
@@ -689,6 +838,8 @@ pub fn png_row(tag: u8, bpp: u64, mut cur: [u8], up: [u8]) {
         for i in bpp..n { cur[i] = cur[i] + cur[i - bpp] }
     } else if tag == 2 {
         for i in 0..std.num.min<u64>(n, up.len()) { cur[i] = cur[i] + up[i] }
+    } else if tag >= 3 && bpp == 3 && n >= 3 && up.len() >= n {
+        if tag == 3 { average_three(mut cur, up) } else if tag == 4 { paeth_three(mut cur, up) }
     } else if tag == 3 && up.len() >= n {
         for i in 0..n {
             let a = if i >= bpp { cur[i - bpp].to_u32() } else { 0 }
@@ -710,6 +861,45 @@ pub fn png_row(tag: u8, bpp: u64, mut cur: [u8], up: [u8]) {
             cur[i] = cur[i] + q.to_u8()
         }
     }
+}
+
+/// The two that look at the left and above, for pixels of three bytes. As with the first predictor, the pixel on the left stays at hand.
+@overflow(wrap)
+priv fn average_three(mut cur: [u8], up: [u8]) {
+    let n = cur.len()
+    let a: [u32; 3] = [0; 3]
+    for i in 0..n / 3 { for k in 0..3 {
+        a[k] = (cur[i * 3 + k].to_u32() + ((a[k] + up[i * 3 + k].to_u32()) >> 1)) & 255
+        cur[i * 3 + k] = a[k].to_u8()
+    } }
+    for i in n / 3 * 3..n { cur[i] = cur[i] + ((cur[i - 3].to_u32() + up[i].to_u32()) >> 1).to_u8() }
+}
+
+@overflow(wrap)
+priv fn paeth_three(mut cur: [u8], up: [u8]) {
+    let n = cur.len()
+    let a: [i32; 3] = [0; 3]
+    let c: [i32; 3] = [0; 3]
+    for i in 0..n / 3 { for k in 0..3 {
+        let b = up[i * 3 + k].to_i32()
+        a[k] = (cur[i * 3 + k].to_i32() + nearest(a[k], b, c[k])) & 255
+        c[k] = b
+        cur[i * 3 + k] = a[k].to_u8()
+    } }
+    for i in n / 3 * 3..n { cur[i] = cur[i] + nearest(cur[i - 3].to_i32(), up[i].to_i32(), up[i - 3].to_i32()).to_u8() }
+}
+
+/// What the fourth predictor takes of the left, above and the corner: the same as `paeth`, with less to wait for from the left.
+/// Where the corner is not between the other two, it is the one of them that is farther from it. Between them, a + b - c is
+/// too, and it is nearer to the larger one, to the smaller one or to the corner by where 3c - a - b falls.
+@inline(always)
+@overflow(wrap)
+priv fn nearest(a: i32, b: i32, c: i32) -> i32 {
+    let t = c * 3 - b - a
+    let low = if a < b { a } else { b }
+    let high = if a < b { b } else { a }
+    let q = if high <= t { low } else { c }
+    if t <= low { high } else { q }
 }
 
 /// Undoes `n` PNG rows of `row` bytes, each one after its tag. They go in `px` after its first row, the one above them.
@@ -937,6 +1127,97 @@ pub fn lzw(s: [u8], early: Obj, limit: u64) -> Vec<u8> {
     out
 }
 
+/// Where the coded data that begins at `p` ends, if its filter says so and it is whole up to there: what comes before may look like anything.
+/// `spent` grows with what was gone over.
+fn Doc.coded_end(d: Doc, tag: u8, s: [u8], p: u64, early: bool, mut spent: u64) -> Option<u64> {
+    if tag == 10 {
+        let z = Inflate.zlib(s[p..s.len()])
+        let ready: Vec<u8> = []
+        while !z.done {
+            z.fill(WALKED)
+            if z.done { break }
+            spent += z.n
+            if !d.spare_time() || spent > MAX_STREAM { return .None }
+            let _n = z.hand_over(z.n, mut ready)
+        }
+        spent += z.n + z.at
+        // whole bytes that were taken and not used
+        let end = p + z.at - z.nbits / 8
+        if z.bad { return .None }
+        // the sum that ends it, if it is there
+        let q = end + 4
+        skip_ws(s, mut q)
+        return .Some(if has_at(s, q, b"EI") { end + 4 } else { end })
+    }
+    let q = if tag == 11 { lzw_end(s, p, early) } else if tag == 14 { runs_end(s, p) } else if tag == F_DCT { jpeg_end(s, p) } else { return .None }
+    spent += (q ?? s.len()) - p
+    q
+}
+
+/// Bytes that are inflated at a time only to know where they end.
+const WALKED: u64 = 262144
+
+priv fn runs_end(s: [u8], from: u64) -> Option<u64> {
+    let p = from
+    while p < s.len() {
+        let n = s[p].to_u64()
+        if n == 128 { return .Some(p + 1) }
+        p += if n < 128 { n + 2 } else { 2 }
+    }
+    .None
+}
+
+/// It goes over the codes as `lzw` does, without what they stand for.
+priv fn lzw_end(s: [u8], from: u64, early: bool) -> Option<u64> {
+    let e: u64 = if early { 1 } else { 0 }
+    let next: u64 = 258
+    let width: u64 = 9
+    let bits: u64 = 0
+    let nb: u64 = 0
+    let first = true
+    for p in from..s.len() {
+        bits = (bits << 8) | s[p].to_u64()
+        nb += 8
+        if nb < width { continue }
+        nb -= width
+        let code = (bits >> nb) & ((1u64 << width) - 1)
+        bits &= (1u64 << nb) - 1
+        if code == 257 { return .Some(p + 1) }
+        if code == 256 {
+            next = 258
+            width = 9
+            first = true
+            continue
+        }
+        if code > next || (first && code > 255) { return .None }
+        if !first && next < 4096 { next += 1 }
+        first = false
+        if next + e >= 2048 { width = 12 } else if next + e >= 1024 { width = 11 } else if next + e >= 512 { width = 10 } else { width = 9 }
+    }
+    .None
+}
+
+priv fn jpeg_end(s: [u8], from: u64) -> Option<u64> {
+    if !has_at(s, from, [0xff, 0xd8]) { return .None }
+    let p = from + 2
+    while p + 1 < s.len() {
+        // what is between two marks is coded data, where 255 has a zero after it
+        if s[p] != 0xff {
+            p = std.bytes.find_byte(s, p, s.len(), 0xff)
+            continue
+        }
+        let m = s[p + 1]
+        if m == 0xff { p += 1
+            continue }
+        p += 2
+        if m == 0xd9 { return .Some(p) }
+        if m <= 1 || (m >= 0xd0 && m <= 0xd8) { continue }
+        if p + 1 >= s.len() { return .None }
+        p += s[p].to_u64() * 256 + s[p + 1].to_u64()
+    }
+    .None
+}
+
 // ---------------------------------------------------------------- pages
 
 pub struct Pages {
@@ -967,16 +1248,19 @@ pub struct Page {
     pub res: Obj = Obj {}
 }
 
+/// Whether something that it has, or that comes from above, was too long. It is asked for before the page begins.
+fn Page.lost(p: Page) -> bool { p.media.lost() || p.crop.lost() || p.rotate.lost() || p.res.lost() }
+
 fn Doc.inherit(mut d: Doc, p: Page, node: Obj) -> Page {
     let q = p
     let m = d.get(node, "MediaBox")
-    if m.k == ARR { q.media = m }
+    if m.k == ARR || m.lost() { q.media = m }
     let c = d.get(node, "CropBox")
-    if c.k == ARR { q.crop = c }
+    if c.k == ARR || c.lost() { q.crop = c }
     let r = d.get(node, "Rotate")
-    if r.is_num() { q.rotate = r }
+    if r.is_num() || r.lost() { q.rotate = r }
     let s = d.get(node, "Resources")
-    if s.k == DICT { q.res = s }
+    if s.k == DICT || s.lost() { q.res = s }
     q.dict = node
     q
 }
@@ -1241,4 +1525,100 @@ test "ASCII85 stops at its limit, and has the zeros of each z" {
     assert ascii85(zs, 4000).len() == 4000 && ascii85(zs, 1000).len() < 1008 && ascii85(zs, 0).len() == 0
     let words: Vec<u8> = Vec.filled(1000, '5')
     assert ascii85(words, 100).len() == 100
+}
+
+test "the ends of streams whose lengths lie are looked for once, in any order" {
+    let n: u64 = 400
+    // how each one ends: with nothing at all, with one of the words, or with both, and a last part where there is none
+    for kind in 0u64..4 {
+        let file = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages<</Type/Pages/Count 0/Kids[]>>>>endobj\n"
+        let sizes: Vec<u64> = []
+        for i in 0..n {
+            file.push("${i + 2} 0 obj<</Length 99999999>>stream\n${"x".repeat(i % 7)}")
+            sizes.push(i % 7)
+            if kind == 1 || (kind == 3 && i < n / 2 && i % 3 == 0) { file.push("\nendobj\n") } else if kind == 2 || (kind == 3 && i < n / 2) { file.push("\nendstream\n") } else { file.push(" ") }
+        }
+        file.push("trailer<</Root 1 0 R>>\n")
+        let bytes = std.bytes.of_str(file)
+        let forth = Doc.open(bytes)
+        let back = Doc.open(bytes)
+        let mixed = Doc.open(bytes)
+        assert forth.repaired && back.repaired
+        for i in 0..n {
+            let _a = forth.load((i + 2).to_u32())
+            let _b = back.load((n + 1 - i).to_u32())
+            let _c = mixed.load((i * 157 % n + 2).to_u32())
+        }
+        for i in 0..n {
+            let num = (i + 2).to_u32()
+            let o = forth.load(num)
+            assert o.k == STREAM
+            let s = forth.st.streams[o.b]
+            // what the words say, with nothing remembered
+            let e = std.bytes.find(bytes, s.off, bytes.len(), b"endstream")
+            e = std.bytes.find(bytes, s.off, e, b"endobj")
+            if e < bytes.len() { assert s.len == sizes[i] } else { assert s.off + s.len + 1 == e }
+            let b = back.load(num)
+            let c = mixed.load(num)
+            assert back.st.streams[b.b].off == s.off && back.st.streams[b.b].len == s.len
+            assert mixed.st.streams[c.b].off == s.off && mixed.st.streams[c.b].len == s.len
+        }
+        // each word goes through the file once, and a few bytes more for each step back
+        let most = bytes.len() * 2 + n * 20
+        assert forth.after_stream.read + forth.after_object.read <= most && back.after_stream.read + back.after_object.read <= most
+    }
+}
+
+test "a word that is far away is not looked for past the other one" {
+    // streams that end well but never say endobj, read by turns from two stretches with one endobj between them
+    let n: u64 = 400
+    let file = "%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n"
+    for i in 0..n {
+        if i == n / 2 { file.push("endobj\n") }
+        file.push("${i + 2} 0 obj<</Length 99999999>>stream\nabc\nendstream\n")
+    }
+    let bytes = std.bytes.of_str(file)
+    let d = Doc.open(bytes)
+    for i in 0..n {
+        let o = d.load((i / 2 + i % 2 * (n / 2) + 2).to_u32())
+        assert o.k == STREAM && d.st.streams[o.b].len == 3
+    }
+    assert d.after_stream.read + d.after_object.read <= bytes.len() * 3
+}
+
+test "a list of parameters goes with a list of filters, and not with the name of one" {
+    for t in [("/FlateDecode", "[<</Predictor 15>>]", 0i64), ("/CCITTFaxDecode", "[<</Predictor 15>>]", 15), ("/JBIG2Decode", "[<</Predictor 15>>]", 15), ("/FlateDecode", "<</Predictor 15>>", 15), ("[/FlateDecode]", "[<</Predictor 15>>]", 15), ("[/FlateDecode]", "<</Predictor 15>>", 15)] {
+        let d = Doc.open(std.bytes.of_str("%PDF-1.4\n1 0 obj<</Type/Catalog/Filter${t.0}/DecodeParms${t.1}>>endobj\ntrailer<</Root 1 0 R>>\n"))
+        let o = d.trail("Root")
+        let p = d.parms(o, 0)
+        assert d.get(p, "Predictor").int() == t.2
+        assert d.parms(o, 1).is_null()
+    }
+}
+
+test "the fourth predictor chooses the same in fewer steps" {
+    for a in 0i32..256 { for b in 0i32..256 { for c in 0i32..256 {
+        if nearest(a, b, c).to_u8() != paeth(a, b, c) { return assert false }
+    } } }
+}
+
+test "rows of three bytes are undone as those of any other" {
+    let seed: u32 = 5
+    for n in 1u64..40 { for tag in 3u8..5 {
+        let up: Vec<u8> = []
+        let src: Vec<u8> = []
+        for _i in 0..n {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345)
+            up.push((seed >> 16).to_u8())
+            src.push((seed >> 24).to_u8())
+        }
+        let got = src.clone()
+        png_row(tag, 3, mut got, up)
+        for i in 0..n {
+            let a = if i < 3 { 0 } else { got[i - 3].to_i32() }
+            let c = if i < 3 { 0 } else { up[i - 3].to_i32() }
+            let want = if tag == 3 { ((a + up[i].to_i32()) >> 1).to_u8() } else { paeth(a, up[i].to_i32(), c) }
+            assert got[i] == src[i].wrapping_add(want)
+        }
+    } }
 }

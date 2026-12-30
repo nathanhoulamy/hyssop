@@ -43,9 +43,10 @@ struct Shrink {
     y0: f64
     sx: f64
     sy: f64
-    /// For each cell: first sample, how many, and the weight of the first and last ones.
+    /// For each cell: first sample, how many, and the weights of the first one, of the last one and of each one between them.
     from: Vec<u32> = []
     upto: Vec<u32> = []
+    mid: Vec<f32> = []
     wa: Vec<f32> = []
     wb: Vec<f32> = []
     line: Vec<f32> = []
@@ -63,8 +64,15 @@ priv fn Shrink.new(w: u64, h: u64, ch: u64, dw: u64, dh: u64, x0: f64, y0: f64, 
         s.upto.push(b)
         s.wa.push(p)
         s.wb.push(q)
+        s.mid.push(part_of(x0 + i.to_f64() * sx, sx, w))
     }
     s
+}
+
+/// The weight of a sample that is whole under [at, at + size): a cell that is partly out of the picture has fewer, so each one counts more.
+priv fn part_of(at: f64, size: f64, n: u64) -> f32 {
+    let some = std.f64.min(at + size, n.to_f64()) - std.f64.max(at, 0.0)
+    (1.0 / if some > 1e-9 && some < size * (1.0 - 1e-9) { some } else { size }).to_f32()
 }
 
 /// Samples under [at, at + size) and the weights of both ends, adding up to one.
@@ -86,6 +94,11 @@ priv fn span(at: f64, size: f64, n: u64) -> (u32, u32, f32, f32) {
 priv fn Shrink.add(mut s: Shrink, y: u64, src: [u8]) {
     if !s.sees(y) { return }
     s.squeeze(src)
+    s.pile_own(y)
+}
+
+/// Adds source row `y`, that is in `line`.
+priv fn Shrink.pile_own(mut s: Shrink, y: u64) {
     let line = std.mem.take(mut s.line)
     s.pile(y, line)
     s.line = line
@@ -107,7 +120,7 @@ priv fn Shrink.pile(mut s: Shrink, y: u64, line: [f32]) {
     for j in std.f64.max(a, 0.0).to_u64()..std.num.min<u64>(b.to_u64(), s.dh) {
         let (p, q, wa, wb) = span(s.y0 + j.to_f64() * s.sy, s.sy, s.h)
         if y < p.to_u64() || y >= q.to_u64() { continue }
-        let k: f32 = if y == p.to_u64() { wa } else if y + 1 == q.to_u64() { wb } else { std.f64.abs(1.0 / s.sy).to_f32() }
+        let k: f32 = if y == p.to_u64() { wa } else if y + 1 == q.to_u64() { wb } else { part_of(s.y0 + j.to_f64() * s.sy, s.sy, s.h) }
         let n = s.dw * s.ch
         let at = j * n
         let dst = s.out.slice_mut(at, at + n)
@@ -117,7 +130,6 @@ priv fn Shrink.pile(mut s: Shrink, y: u64, line: [f32]) {
 
 @overflow(wrap)
 priv fn Shrink.squash(mut s: Shrink, src: [u8]) {
-    let mid = (1.0 / s.sx).to_f32()
     for i in 0..s.dw {
         let a = s.from[i].to_u64()
         let b = s.upto[i].to_u64()
@@ -131,14 +143,13 @@ priv fn Shrink.squash(mut s: Shrink, src: [u8]) {
         }
         let t: u32 = 0
         for v in src[a + 1..b - 1] { t += v.to_u32() }
-        s.line[i] = src[a].to_f32() * s.wa[i] + src[b - 1].to_f32() * s.wb[i] + t.to_f32() * mid
+        s.line[i] = src[a].to_f32() * s.wa[i] + src[b - 1].to_f32() * s.wb[i] + t.to_f32() * s.mid[i]
     }
 }
 
 /// The same for four channels, all at once.
 @overflow(wrap)
 priv fn Shrink.squash4(mut s: Shrink, src: [u8]) {
-    let mid = std.simd.f32x4.splat((1.0 / s.sx).to_f32())
     if s.wide.len() < src.len() { s.wide = Vec.filled(src.len(), 0.0) }
     let wide = s.wide.slice_mut(0, src.len())
     for i in 0..std.num.min<u64>(wide.len(), src.len()) { wide[i] = src[i].to_f32() }
@@ -149,11 +160,103 @@ priv fn Shrink.squash4(mut s: Shrink, src: [u8]) {
         let v = std.simd.f32x4.load_slice(from, a * 4)
         if b > a + 1 {
             v = v * std.simd.f32x4.splat(s.wa[i])
+            let mid = std.simd.f32x4.splat(s.mid[i])
             for k in a + 1..b - 1 { v = v + std.simd.f32x4.load_slice(from, k * 4) * mid }
             v = v + std.simd.f32x4.load_slice(from, (b - 1) * 4) * std.simd.f32x4.splat(s.wb[i])
         }
         std.simd.f32x4.store_slice(v, mut s.line, i * 4)
     }
+}
+
+/// `squash4` of samples of 1, 2, 4 or 8 bits, each of them a place in a table of colours of four floats.
+@inline(always)
+@overflow(wrap)
+priv fn Shrink.tones(mut s: Shrink, src: [u8], tones: [f32], bits: u64) {
+    for i in 0..s.dw {
+        let a = s.from[i].to_u64()
+        let b = s.upto[i].to_u64()
+        let v = std.simd.f32x4.load_slice(tones, value_at(src, a, bits) * 4)
+        if b > a + 1 {
+            v = v * std.simd.f32x4.splat(s.wa[i])
+            let mid = std.simd.f32x4.splat(s.mid[i])
+            for k in a + 1..b - 1 { v = v + std.simd.f32x4.load_slice(tones, value_at(src, k, bits) * 4) * mid }
+            v = v + std.simd.f32x4.load_slice(tones, value_at(src, b - 1, bits) * 4) * std.simd.f32x4.splat(s.wb[i])
+        }
+        std.simd.f32x4.store_slice(v, mut s.line, i * 4)
+    }
+}
+
+/// Samples in a row that go four rows at a time: four rows of colours, and the floats of the widest cell, are held by each thread.
+const FOUR: u64 = 32768
+/// Samples of a row that are made floats at a time, so that those of four rows stay in the nearest memory.
+const NEARBY: u64 = 256
+
+/// `squash4` of four rows, one after another in `src`, and in `line` as well. In a row each sum waits for the one before, and the other three
+/// go on meanwhile. The order inside each row is the same, and so are its sums.
+@overflow(wrap)
+priv fn Shrink.squash_four(mut s: Shrink, src: [u8]) {
+    let row = src.len() / 4
+    let w = s.dw * 4
+    if s.line.len() < w * 4 { s.line = Vec.filled(w * 4, 0.0) }
+    let first: u64 = 0
+    while first < s.dw {
+        // the cells `first..end`, and their samples
+        let lo = s.from[first].to_u64()
+        let end = first + 1
+        while end < s.dw && s.upto[end].to_u64() - lo <= NEARBY { end += 1 }
+        let hi = s.upto[end - 1].to_u64()
+        let n = (hi - lo) * 4
+        if s.wide.len() < n * 4 { s.wide = Vec.filled(std.num.max<u64>(n, NEARBY * 4) * 4, 0.0) }
+        for j in 0u64..4 {
+            let to = s.wide.slice_mut(j * n, j * n + n)
+            let some = src[j * row + lo * 4..j * row + hi * 4]
+            for i in 0..std.num.min<u64>(to.len(), some.len()) { to[i] = some[i].to_f32() }
+        }
+        let r0 = s.wide.view_of()[0..n]
+        let r1 = s.wide.view_of()[n..n * 2]
+        let r2 = s.wide.view_of()[n * 2..n * 3]
+        let r3 = s.wide.view_of()[n * 3..n * 4]
+        for i in first..end {
+            let a = s.from[i].to_u64() - lo
+            let b = s.upto[i].to_u64() - lo
+            let v0 = std.simd.f32x4.load_slice(r0, a * 4)
+            let v1 = std.simd.f32x4.load_slice(r1, a * 4)
+            let v2 = std.simd.f32x4.load_slice(r2, a * 4)
+            let v3 = std.simd.f32x4.load_slice(r3, a * 4)
+            if b > a + 1 {
+                let wa = std.simd.f32x4.splat(s.wa[i])
+                v0 = v0 * wa
+                v1 = v1 * wa
+                v2 = v2 * wa
+                v3 = v3 * wa
+                let mid = std.simd.f32x4.splat(s.mid[i])
+                for k in a + 1..b - 1 {
+                    v0 = v0 + std.simd.f32x4.load_slice(r0, k * 4) * mid
+                    v1 = v1 + std.simd.f32x4.load_slice(r1, k * 4) * mid
+                    v2 = v2 + std.simd.f32x4.load_slice(r2, k * 4) * mid
+                    v3 = v3 + std.simd.f32x4.load_slice(r3, k * 4) * mid
+                }
+                let wb = std.simd.f32x4.splat(s.wb[i])
+                v0 = v0 + std.simd.f32x4.load_slice(r0, (b - 1) * 4) * wb
+                v1 = v1 + std.simd.f32x4.load_slice(r1, (b - 1) * 4) * wb
+                v2 = v2 + std.simd.f32x4.load_slice(r2, (b - 1) * 4) * wb
+                v3 = v3 + std.simd.f32x4.load_slice(r3, (b - 1) * 4) * wb
+            }
+            std.simd.f32x4.store_slice(v0, mut s.line, i * 4)
+            std.simd.f32x4.store_slice(v1, mut s.line, w + i * 4)
+            std.simd.f32x4.store_slice(v2, mut s.line, w * 2 + i * 4)
+            std.simd.f32x4.store_slice(v3, mut s.line, w * 3 + i * 4)
+        }
+        first = end
+    }
+}
+
+/// Sample `k` of a row, of 1, 2, 4 or 8 bits.
+@inline(always)
+@overflow(wrap)
+priv fn value_at(src: [u8], k: u64, bits: u64) -> u64 {
+    if bits == 8 { return src[k].to_u64() }
+    (src[(k * bits) >> 3].to_u64() >> (8 - bits - ((k * bits) & 7)).to_u32()) & ((1u64 << bits.to_u32()) - 1)
 }
 
 /// Where a picture lands: the grid of cells and how to go from it to the samples.
@@ -225,19 +328,32 @@ priv fn Place.cell(p: Place, x: u64, y: u64) -> u64 {
     j * p.dw + i
 }
 
-/// A picture too large to be kept whole, before its samples are pixels, and all that they depended on.
-struct Loaded { from: u64, res: Obj, mask: bool, want: u64, pic: Pic, rows: Rows }
+/// A picture too large to be kept whole, or a JPEG that may be drawn again (`photo`), before its samples are pixels, and all that they depended on.
+struct Loaded { from: u64, res: Obj, mask: bool, want: u64, pic: Pic, rows: Rows, photo: bool = false }
 
 /// Bytes that they may take together. A scan is often drawn in strips, each with the same picture.
 const MAX_LOADED: u64 = 256000000
+/// The same for the JPEGs, apart. One is read with less than twice the samples that it needs on each side, so any that is drawn up to 1,100 pixels long fits.
+/// Each counts as `LEAST` or more, so they are not many either.
+const MAX_PHOTOS: u64 = 16000000
+const LEAST: u64 = 65536
 
-priv fn Loaded.size(k: Loaded) -> u64 { k.rows.data.len() + k.rows.planes.w * k.rows.planes.h * k.rows.planes.n * if k.rows.planes.size > 8 { 2 } else { 1 } }
+fn Loaded.size(k: Loaded) -> u64 {
+    let sum = k.rows.data.len() + (k.pic.decode.len() + k.pic.key.len()) * 8
+    for c in k.rows.planes.comps { sum += c.px.len() }
+    std.num.max<u64>(sum, LEAST)
+}
+
+/// Whether its samples are those that would be read for this size. A JPEG is read in one of four.
+priv fn Loaded.serves(k: Loaded, want: u64) -> bool {
+    if k.rows.planes.n > 0 { block_side(k.rows.planes.big, want) == k.rows.planes.size } else { k.want == want }
+}
 
 /// The samples of a picture, from those that `Scene.pack` kept or from its stream.
 fn Doc.unpacked(mut d: Doc, o: Obj, res: Obj, mut s: Scene, mask: bool, own: Option<Vec<u8>>, mut pic: Pic, mut rows: Rows, want: u64) -> bool needs { std.tasks.Tasks } {
     if own is .None && o.k == STREAM {
         for i in 0..s.packed.len() {
-            if s.packed[i].from != o.b || s.packed[i].res.k != res.k || s.packed[i].res.b != res.b || s.packed[i].mask != mask || s.packed[i].want != want { continue }
+            if s.packed[i].from != o.b || s.packed[i].res.k != res.k || s.packed[i].res.b != res.b || s.packed[i].mask != mask || !s.packed[i].serves(want) { continue }
             let k = s.packed.try_remove(i) ?? break
             pic = k.pic
             rows = k.rows
@@ -247,21 +363,38 @@ fn Doc.unpacked(mut d: Doc, o: Obj, res: Obj, mut s: Scene, mask: bool, own: Opt
     d.samples(o, res, mut s, mask, own, mut pic, mut rows, want)
 }
 
-/// Keeps one that is whole, and forgets the oldest ones.
+/// Keeps one that is whole, and forgets the oldest ones of its kind.
 fn Scene.pack(mut s: Scene, move k: Loaded, most: u64) {
     let sum = k.size()
-    if sum == 0 || sum > most || k.rows.flow { return }
+    if sum > most || k.rows.flow { return }
+    let photo = k.photo
     s.packed.push(k)
     let i = s.packed.len() - 1
     while i > 0 {
         i -= 1
+        if s.packed[i].photo != photo { continue }
         sum += s.packed[i].size()
-        if sum > most {
-            for _k in 0..i + 1 { let _old = s.packed.try_remove(0) }
-            break
-        }
+        if sum > most { let _old = s.packed.try_remove(i) }
     }
 }
+
+/// Keeps a JPEG for the next time that it is drawn, if there may be one.
+fn Scene.keep_photo(mut s: Scene, move k: Loaded, share: u64) {
+    k.photo = true
+    if !s.last && k.rows.planes.n > 0 { s.pack(k, MAX_PHOTOS / share) }
+}
+
+/// What a JPEG 2000 picture does with an opacity of its own: nothing (0), it is one (1), or the colours are multiplied by it too (2).
+priv fn Doc.smask_in_data(mut d: Doc, o: Obj) -> i64 {
+    let v = d.get(o, "SMaskInData").int()
+    if v < 1 || v > 2 { return 0 }
+    let f = d.get(o, "Filter")
+    if f.k == ARR && f.a > 0 { f = d.at(f, (f.a - 1).to_u64()) }
+    if f.k == NAME && d.filter_tag(f) == F_JPX { v } else { 0 }
+}
+
+/// Whether a picture has a soft mask, which rules over its /Mask and over the soft mask of the graphics state.
+fn Doc.own_opacity(mut d: Doc, o: Obj) -> bool { d.get(o, "SMask").k == STREAM || d.smask_in_data(o) != 0 }
 
 /// Loads the samples of a picture. JPEG, JPEG 2000, JBIG2 and CCITT come whole; Flate comes in rows.
 fn Doc.samples(mut d: Doc, o: Obj, res: Obj, mut s: Scene, mask: bool, own: Option<Vec<u8>>, mut pic: Pic, mut rows: Rows, want: u64) -> bool needs { std.tasks.Tasks } {
@@ -282,15 +415,14 @@ fn Doc.samples(mut d: Doc, o: Obj, res: Obj, mut s: Scene, mask: bool, own: Opti
     let dec = d.get2(o, "Decode", "D")
     pic.decode = d.nums(dec)
     let key = d.get(o, "Mask")
-    if key.k == ARR && !mask {
+    if key.k == ARR && !mask && !d.own_opacity(o) {
         for v in d.nums(key) { pic.key.push(v.to_i64()) }
     }
     let flat = d.space(Obj {}, res, mut s.spaces, mut s.fns, 0)
     let size = pic.w * pic.h * pic.n * pic.bits / 8
     // by rows if it is large, or if the stream is so long that it has much more than the picture needs
     if own is .None && pic.w > 0 && pic.h > 0 && (pic.space != NONE || mask) && (size > 4000000 || d.raw_stream(o).len() > size * 2 + HELP) && d.plain_flate(o) {
-        let pm = d.get2(o, "DecodeParms", "DP")
-        if pm.k == ARR { pm = d.at(pm, 0) }
+        let pm = d.parms(o, 0)
         rows.flow = true
         rows.row = (pic.w * pic.n * pic.bits + 7) / 8
         if pm.k == DICT && d.get(pm, "Predictor").int() > 1 {
@@ -305,7 +437,7 @@ fn Doc.samples(mut d: Doc, o: Obj, res: Obj, mut s: Scene, mask: bool, own: Opti
         }
         if rows.flow { return true }
     }
-    let got = if own is .Some(raw) { d.unfilter(o, raw.clone()) } else { d.decode(o) }
+    let got = if own is .Some(raw) { d.unfilter(o, raw.clone()) } else if d.share * 2 <= std.tasks.Tasks.width() { d.decode_together(o) } else { d.decode(o) }
     if got.rest == F_DCT {
         let ct = d.get(got.parms, "ColorTransform")
         d.prof.enter(P_JPEG)
@@ -330,7 +462,28 @@ fn Doc.samples(mut d: Doc, o: Obj, res: Obj, mut s: Scene, mask: bool, own: Opti
         pic.w = j.w
         pic.h = j.h
         pic.bits = 8
-        pic.alpha = j.alpha
+        if d.smask_in_data(o) != 0 { pic.alpha = j.alpha } else if pic.space != NONE && pic.n == j.n + 1 && j.alpha.len() == j.w * j.h && j.data.len() == j.alpha.len() * j.n {
+            // what looked like opacity is one more colour
+            let all: Vec<u8> = Vec.with_capacity(j.alpha.len() * pic.n)
+            for i in 0..j.alpha.len() {
+                for c in 0..j.n { all.push(j.data[i * j.n + c]) }
+                all.push(j.alpha[i])
+            }
+            j.data = all
+            j.n = pic.n
+        }
+        if pic.space != NONE && pic.n == 3 && j.n == 4 && j.data.len() == j.w * j.h * 4 {
+            // one more than the colours: the opacity, if the picture says that there is one, or nothing
+            let inside = d.smask_in_data(o) != 0
+            let told = pic.alpha.len() > 0
+            let all: Vec<u8> = Vec.with_capacity(j.w * j.h * 3)
+            for i in 0..j.w * j.h {
+                for c in 0u64..3 { all.push(j.data[i * 4 + c]) }
+                if inside && !told { pic.alpha.push(j.data[i * 4 + 3]) }
+            }
+            j.data = all
+            j.n = 3
+        }
         if pic.space == NONE || pic.n != j.n {
             pic.space = if j.n == 1 { 0 } else if j.n == 4 { 2 } else { 1 }
             pic.n = j.n
@@ -338,7 +491,7 @@ fn Doc.samples(mut d: Doc, o: Obj, res: Obj, mut s: Scene, mask: bool, own: Opti
         rows.data = j.data
     } else if got.rest == F_CCITT {
         d.prof.enter(P_CCITT)
-        rows.data = ccitt(got.data, d.get(got.parms, "K").int(), d.ccitt_columns(got.parms), pic.h, d.get(got.parms, "BlackIs1").truth(), d.get(got.parms, "EncodedByteAlign").truth(), d.until, mut d.short)
+        rows.data = ccitt(got.data, d.get(got.parms, "K").int(), d.ccitt_columns(got.parms), pic.h, d.get(got.parms, "BlackIs1").truth(), d.get(got.parms, "EncodedByteAlign").truth(), d.until, mut d.fax, mut d.short)
         d.prof.leave()
         pic.bits = 1
         if pic.space == NONE { pic.space = 0 }
@@ -374,15 +527,28 @@ fn Doc.ccitt_columns(mut d: Doc, p: Obj) -> u64 {
 struct Convert {
     /// One component of 8 bits or less.
     lut: Vec<u32> = []
+    /// The same colours, four floats each.
+    tones: Vec<f32> = []
     /// RGB of 8 bits as it is.
     plain: bool = false
     lo: [f64; 32] = [0.0; 32]
     step: [f64; 32] = [0.0; 32]
     memo_key: Vec<u64> = []
     memo: Vec<u32> = []
+    /// The samples of each colour of the memo, when they do not fit in its key.
+    memo_of: Vec<u32> = []
+    /// The tables of its colours are read from few samples: with all of them it would take more than `MOST_AROUND`.
+    few: bool = false
     seen: u64 = 0
     over: bool = false
 }
+
+/// Samples of tables that a picture may read for its colours, if each of its pixels had another one: about 2 s of a thread or two. What
+/// goes past it is said by the size of the picture and its tables alone, not by the clock: a file has the same pixels everywhere.
+const MOST_AROUND: u64 = 1 << 29
+
+/// Colours kept of those whose samples do not fit in a number.
+const WIDE_MEMO: u64 = 1024
 
 /// The colour of a sample that is not in the memo: a function may have to say it. After the time, none.
 priv fn Convert.ask(mut c: Convert, s: Scene, space: u32, q: [f64; 32]) -> u32 {
@@ -390,11 +556,11 @@ priv fn Convert.ask(mut c: Convert, s: Scene, space: u32, q: [f64; 32]) -> u32 {
         c.over = true
         return 0
     }
-    to_rgb(s.spaces, s.fns, space, q).pack()
+    to_rgb_as(s.spaces, s.fns, space, q, c.few).pack()
 }
 
 priv fn Convert.new(s: Scene, pic: Pic) -> Convert {
-    let c = Convert {}
+    let c = Convert { few: table_work(s.spaces, s.fns, pic.space) > MOST_AROUND / std.num.max<u64>(pic.w * pic.h, 1) }
     let sp = pic.space.to_u64()
     let top = ((1u64 << pic.bits.to_u32()) - 1).to_f64()
     let n = pic.n
@@ -414,13 +580,16 @@ priv fn Convert.new(s: Scene, pic: Pic) -> Convert {
         for v in 0..(1u64 << pic.bits.to_u32()) {
             let x: [f64; 32] = [0.0; 32]
             x[0] = c.lo[0] + v.to_f64() * c.step[0]
-            c.lut.push(to_rgb(s.spaces, s.fns, pic.space, x).pack())
+            let q = to_rgb(s.spaces, s.fns, pic.space, x).pack()
+            c.lut.push(q)
+            for k in 0u32..4 { c.tones.push(((q >> (k * 8)) & 255).to_f32()) }
         }
     } else if n == 3 && pic.bits == 8 && s.spaces[sp].kind == CS_RGB && same { c.plain = true } else {
         // a value that belongs in another place, so that no sample is there to begin with
         c.memo_key = Vec.filled(4096, 0)
         c.memo_key[0] = 1
         c.memo = Vec.filled(4096, 0)
+        if n * pic.bits > 64 && n <= 32 { c.memo_of = Vec.filled(WIDE_MEMO * n, 0xffffffff) }
     }
     c
 }
@@ -431,6 +600,25 @@ priv fn put(mut o: [u8], i: u64, c: u32) {
     o[i + 1] = (c >> 8).to_u8()
     o[i + 2] = (c >> 16).to_u8()
     o[i + 3] = (c >> 24).to_u8()
+}
+
+/// `Convert.row` for `n` components of a byte, 3 or 4, written out for each number of them.
+@inline(always)
+@overflow(wrap)
+priv fn Convert.few_bytes(mut c: Convert, s: Scene, pic: Pic, src: [u8], mut out: [u8], n: u64) {
+    let w = pic.w
+    for x in 0..w {
+        let k = (src[x * n].to_u64() << 16) | (src[x * n + 1].to_u64() << 8) | src[x * n + 2].to_u64()
+        if n == 4 { k = (k << 8) | src[x * n + 3].to_u64() }
+        let slot = (k * 0x9e3779b97f4a7c15) >> 52
+        if c.memo_key[slot] != k {
+            let q: [f64; 32] = [0.0; 32]
+            for i in 0..n { q[i] = c.lo[i] + src[x * n + i].to_f64() * c.step[i] }
+            c.memo[slot] = c.ask(s, pic.space, q)
+            c.memo_key[slot] = k
+        }
+        put(mut out, x * 4, c.memo[slot])
+    }
 }
 
 @overflow(wrap)
@@ -456,18 +644,8 @@ priv fn Convert.row(mut c: Convert, s: Scene, pic: Pic, src: [u8], mut out: [u8]
         for x in 0..w { put(mut out, x * 4, two[((src[x / 8] >> (7 - (x & 7)).to_u8()) & 1).to_u64()]) }
         return
     }
-    if !key && n == 4 && pic.bits == 8 && c.lut.len() == 0 {
-        for x in 0..w {
-            let k = (src[x * 4].to_u64() << 24) | (src[x * 4 + 1].to_u64() << 16) | (src[x * 4 + 2].to_u64() << 8) | src[x * 4 + 3].to_u64()
-            let slot = (k * 0x9e3779b97f4a7c15) >> 52
-            if c.memo_key[slot] != k {
-                let q: [f64; 32] = [0.0; 32]
-                for i in 0..4 { q[i] = c.lo[i] + src[x * 4 + i].to_f64() * c.step[i] }
-                c.memo[slot] = c.ask(s, pic.space, q)
-                c.memo_key[slot] = k
-            }
-            put(mut out, x * 4, c.memo[slot])
-        }
+    if !key && pic.bits == 8 && !c.plain && (n == 3 || n == 4) {
+        if n == 3 { c.few_bytes(s, pic, src, mut out, 3) } else { c.few_bytes(s, pic, src, mut out, 4) }
         return
     }
     let b = Bits { s: src }
@@ -495,7 +673,16 @@ priv fn Convert.row(mut c: Convert, s: Scene, pic: Pic, src: [u8], mut out: [u8]
             for i in 0..n { h = (h << pic.bits) | v[i].to_u64() }
         }
         let slot = (h.wrapping_mul(0x9e3779b97f4a7c15)) >> 52
-        if c.memo_key[slot] != h || n * pic.bits > 64 {
+        let known = c.memo_key[slot] == h
+        if n * pic.bits > 64 {
+            slot = slot % WIDE_MEMO
+            known = c.memo_of.len() > 0
+            if known { for i in 0..n { if c.memo_of[slot * n + i] != v[i] {
+                known = false
+                c.memo_of[slot * n + i] = v[i]
+            } } }
+        }
+        if !known {
             let q: [f64; 32] = [0.0; 32]
             for i in 0..std.num.min<u64>(n, 32) { q[i] = c.lo[i] + v[i].to_f64() * c.step[i] }
             c.memo[slot] = c.ask(s, pic.space, q)
@@ -514,7 +701,17 @@ const BATCH: u64 = 4194304
 struct Plain { y: u64 = 0, n: u64 = 0, px: Vec<u8> = [] }
 
 /// Where to go on in a stream of rows: what is out from `at` on has not been seen, row `y` comes next, and `above` it is.
-struct Flow { z: Paused, at: u64 = 0, y: u64 = 0, above: Vec<u8> }
+/// `one` if what is left is for one thread, whatever comes.
+struct Flow { z: Paused, at: u64 = 0, y: u64 = 0, above: Vec<u8>, one: bool = false }
+
+/// In bits, where the stream goes on, if a batch of strands can begin there: at the beginning of a block, with a whole window.
+priv fn Flow.begins(g: Flow) -> Option<u64> {
+    if g.z.mode != 0 || g.z.last || g.z.done || g.z.n < WINDOW { return .None }
+    .Some(g.z.at * 8 - g.z.nbits)
+}
+
+/// Bytes that one thread goes on with when many could not, before they try again; twice as many if they could not again.
+const AGAIN: u64 = 8000000
 
 /// Strands of a picture in memory at once: to begin with, and at most. And bytes of rows from which there are enough.
 const FEW: u64 = 16
@@ -524,6 +721,9 @@ const ENOUGH: u64 = 32000000
 const FULL: u64 = 8000000
 /// Bytes out for each one in from which a stream is nearly all copies.
 const RUNS: u64 = 8
+/// Threads from which a long picture is inflated by strands, that together cost some 1.7 times what one thread does. Measured from 3 to 10
+/// on an M4 (docs/knowledge/threads.md): with 3 it gains little and with 4 a fifth.
+const MANY_HANDS: u64 = 4
 /// Words that rows may take once they are squeezed.
 const SQUEEZED: u64 = 8000000
 
@@ -542,22 +742,34 @@ priv fn Ahead.next(mut b: Ahead, src: [u8], need: u64) needs { std.tasks.Tasks }
 }
 
 /// The rows of a long stream, by many threads as far as they can: a batch is inflated while the rows of the one before go
-/// into the grid. Says where one thread has to go on: from the beginning if the picture is not `alone`.
-priv fn wide_rows(src: [u8], mut prof: Prof, s: Scene, rows: Rows, pic: Pic, r: Reader, alone: bool, until: u64, mut k: Shrink) -> Flow needs { std.tasks.Tasks } {
-    let old = Inflate.zlib(src)
-    let above: Vec<u8> = Vec.filled(rows.row, 0)
+/// into the grid. Says where one thread has to go on: where it was if the picture is not `alone`.
+priv fn wide_rows(src: [u8], mut prof: Prof, move g: Flow, s: Scene, rows: Rows, pic: Pic, r: Reader, alone: bool, until: u64, mut k: Shrink) -> Flow needs { std.tasks.Tasks } {
     let full = rows.row + if rows.pred >= 10 { 1 } else { 0 }
     // long strands for a long stream, but short ones where it unpacks to much more
     let grows = pic.h * full / (src.len() + 1) + 1
     let each = std.num.min<u64>(std.num.clamp<u64>(src.len() / 256, STRAND / 2, STRAND * 4), std.num.max<u64>(FULL / 2 / grows, STRAND / 4))
     // long runs of the same are copies, that one thread does as fast
-    if grows > RUNS || !alone { return Flow { z: old.pause(), above } }
-    let b = Ahead { w: Wide.open(src, FEW, each, FULL) ?? return Flow { z: old.pause(), above } }
+    if g.one || grows > RUNS || !alone || src.len() < WIDE {
+        g.one = true
+        return g
+    }
+    let b = Ahead { w: Wide.open(src, FEW, each, FULL) ?? {
+        g.one = true
+        return g
+    } }
+    let y = g.y
+    if g.z.n > 0 {
+        b.w.at = g.begins() ?? return g
+        b.w.begun = true
+        b.w.window.copy_from_slice(0, g.z.buf, g.z.n - WINDOW, WINDOW)
+        b.have = g.z.n - g.at
+        b.raw = g.z.buf[g.at..g.z.n].to_vec()
+    }
+    let above = g.above.clone()
     let raw: Vec<u8> = []
     let px: Vec<u8> = []
-    let y: u64 = 0
     prof.enter(P_FLATE)
-    b.next(src, pic.h * full)
+    b.next(src, (pic.h - y) * full)
     prof.leave()
     while b.ok && !late(until) {
         std.mem.swap(mut raw, mut b.raw)
@@ -570,18 +782,25 @@ priv fn wide_rows(src: [u8], mut prof: Prof, s: Scene, rows: Rows, pic: Pic, r: 
         let more = y + n < pic.h && !b.w.done
         let need = (pic.h - y - n) * full
         let next = std.sync.Mutex.new(b)
+        let busy = prof.busy()
         scope {
-            let task = fork { if more { next.with() { mut p => p.next(src, need) } } }
+            let task = fork {
+                let t = std.perf.now_ns()
+                if more { next.with() { mut p => p.next(src, need) } }
+                worked(busy, t)
+            }
             rows_in(raw.view_of()[0..n * full], mut prof, s, rows, pic, r, y, n, mut above, mut px, mut k)
             prof.enter(P_FLATE)
             std.tasks.Task.join_ok(move task)
+            prof.helped(busy)
             prof.leave()
         }
         b = std.sync.Mutex.into_inner(move next)
+        let _t = std.sync.Mutex.into_inner(move busy)
         y += n
         if !more { break }
     }
-    if y == pic.h || !b.w.begun { return Flow { z: old.pause(), y, above } }
+    if y == g.y { return g }
     // what is left goes with the last 32 KB before it
     let z = b.w.rest(src)
     let at: u64 = 0
@@ -603,17 +822,34 @@ priv fn rows_in(raw: [u8], mut prof: Prof, s: Scene, rows: Rows, pic: Pic, r: Re
         let from = raw[i * full..(i + m) * full]
         if rows.pred >= 10 {
             prof.enter(P_PREDICT)
-            undo_rows(from, rows, m, mut above, mut px)
+            undo_rows(from, rows, m, mut above, mut px, mut prof)
             prof.leave()
-            squeeze_rows(px, s, rows, pic, r, y + i, m, mut k)
-        } else { squeeze_rows(from, s, rows, pic, r, y + i, m, mut k) }
+            squeeze_rows(px, s, rows, pic, r, y + i, m, mut k, mut prof)
+        } else { squeeze_rows(from, s, rows, pic, r, y + i, m, mut k, mut prof) }
         i += m
     }
 }
 
-/// The rows of a stream that one thread unpacks, a batch while the others put the one before into the grid.
-priv fn batches(src: [u8], mut prof: Prof, move g: Flow, s: Scene, rows: Rows, pic: Pic, r: Reader, until: u64, mut k: Shrink) needs { std.tasks.Tasks } {
+/// The rows of a long stream. Its blocks may be of many kinds, and where many threads find nothing to begin with, one goes on
+/// for some megabytes, up to the end of a block, and they try again.
+priv fn long_rows(src: [u8], mut prof: Prof, move g: Flow, s: Scene, rows: Rows, pic: Pic, r: Reader, until: u64, again: u64, mut k: Shrink) needs { std.tasks.Tasks } {
+    let more = again
+    while g.y < pic.h && !late(until) {
+        let upto = if g.one { std.u64.MAX } else { (g.z.at + more) * 8 }
+        g = batches(src, mut prof, move g, s, rows, pic, r, upto, until, mut k)
+        if g.one || g.begins() is .None { return }
+        let y = g.y
+        g = wide_rows(src, mut prof, move g, s, rows, pic, r, true, until, mut k)
+        more = if g.y > y { again } else { std.num.min<u64>(more * 2, src.len()) }
+    }
+}
+
+/// The rows of a stream that one thread unpacks, a batch while the others put the one before into the grid. From the bit
+/// `upto` on it stops at the end of a block, and says where.
+priv fn batches(src: [u8], mut prof: Prof, move g: Flow, s: Scene, rows: Rows, pic: Pic, r: Reader, upto: u64, until: u64, mut k: Shrink) -> Flow needs { std.tasks.Tasks } {
+    let one = g.one
     let z = g.z.go_on(src)
+    z.upto = upto
     let full = rows.row + if rows.pred >= 10 { 1 } else { 0 }
     let batch = std.num.max<u64>(full, BATCH)
     let above = std.mem.take(mut g.above)
@@ -631,26 +867,35 @@ priv fn batches(src: [u8], mut prof: Prof, move g: Flow, s: Scene, rows: Rows, p
         let want = at + batch
         let more = y + n < pic.h
         let next = std.sync.Mutex.new(z.pause())
+        let busy = prof.busy()
         scope {
-            let task = fork { if more { next.with() { mut p =>
-                let q = p.go_on(src)
-                q.fill(want)
-                p = q.pause()
-            } } }
+            let task = fork {
+                let t = std.perf.now_ns()
+                if more { next.with() { mut p =>
+                    let q = p.go_on(src)
+                    q.upto = upto
+                    q.fill(want)
+                    p = q.pause()
+                } }
+                worked(busy, t)
+            }
             rows_in(ready[from..from + n * full], mut prof, s, rows, pic, r, y, n, mut above, mut px, mut k)
             prof.enter(P_FLATE)
             std.tasks.Task.join_ok(move task)
+            prof.helped(busy)
             prof.leave()
         }
         let p = std.sync.Mutex.into_inner(move next)
+        let _t = std.sync.Mutex.into_inner(move busy)
         z = p.go_on(src)
         y += n
     }
+    Flow { z: z.pause(), at, y, above, one }
 }
 
 /// Undoes the predictor of `m` rows. A row that does not look at the one above can be begun with, so each block of rows goes
 /// from the first such row in it; those before wait for the block above.
-priv fn undo_rows(src: [u8], rows: Rows, m: u64, mut above: Vec<u8>, mut px: Vec<u8>) needs { std.tasks.Tasks } {
+priv fn undo_rows(src: [u8], rows: Rows, m: u64, mut above: Vec<u8>, mut px: Vec<u8>, mut prof: Prof) needs { std.tasks.Tasks } {
     let row = rows.row
     let full = row + 1
     let size = block_of(row)
@@ -666,7 +911,13 @@ priv fn undo_rows(src: [u8], rows: Rows, m: u64, mut above: Vec<u8>, mut px: Vec
         wait.push(k)
         whole.push(k < n)
     }
-    std.tasks.par_for_chunks_mut(mut px.slice_mut(0, m * row), size * row) { b, mut to => undo_some(src, rows, b * size, wait[b], to.len() / row, [], mut to) }
+    let busy = prof.busy()
+    std.tasks.par_for_chunks_mut(mut px.slice_mut(0, m * row), size * row) { b, mut to =>
+        let t = std.perf.now_ns()
+        undo_some(src, rows, b * size, wait[b], to.len() / row, [], mut to)
+        worked(busy, t)
+    }
+    prof.shared(move busy)
     let tops: Vec<u8> = Vec.filled(blocks * row, 0)
     for b in 1..blocks { if whole[b - 1] { tops.copy_from_slice(b * row, px, (b * size - 1) * row, row) } }
     std.tasks.par_for_chunks_mut(mut px.slice_mut(0, m * row), size * row) { b, mut to => if b > 0 && whole[b - 1] { undo_some(src, rows, b * size, 0, wait[b], tops[b * row..(b + 1) * row], mut to) } }
@@ -694,7 +945,7 @@ priv fn undo_some(src: [u8], rows: Rows, first: u64, a: u64, b: u64, top: [u8], 
 }
 
 /// `m` rows of samples from row `y` on, into the grid.
-priv fn squeeze_rows(px: [u8], s: Scene, rows: Rows, pic: Pic, r: Reader, y: u64, m: u64, mut k: Shrink) needs { std.tasks.Tasks } {
+priv fn squeeze_rows(px: [u8], s: Scene, rows: Rows, pic: Pic, r: Reader, y: u64, m: u64, mut k: Shrink, mut prof: Prof) needs { std.tasks.Tasks } {
     let wide = k.dw * k.ch
     if wide == 0 { return }
     let lines: Vec<f32> = Vec.filled(m * wide, 0.0)
@@ -702,18 +953,31 @@ priv fn squeeze_rows(px: [u8], s: Scene, rows: Rows, pic: Pic, r: Reader, y: u64
     // without the result, that would be copied for each thread
     let out = std.mem.take(mut k.out)
     let all = k.clone()
+    let busy = prof.busy()
     std.tasks.par_for_chunks_mut(mut lines, size * wide) { b, mut to =>
+        let t = std.perf.now_ns()
         let q = r.clone()
         let own = all.clone()
         let line: Vec<u8> = Vec.filled(pic.w * r.ch, 0)
-        for j in 0..to.len() / wide {
+        let four: Vec<u8> = if r.fours(pic) { Vec.filled(pic.w * 16, 0) } else { [] }
+        let next: u64 = 0
+        while next < to.len() / wide {
+            let j = next
             let i = b * size + j
+            if four.len() > 0 && j + 4 <= to.len() / wide && own.sees(y + i) && own.sees(y + i + 3) {
+                q.squeeze_four(s, pic, px[i * rows.row..(i + 4) * rows.row], mut four, mut own)
+                for x in 0..wide * 4 { to[j * wide + x] = own.line[x] }
+                next += 4
+                continue
+            }
+            next += 1
             if !own.sees(y + i) { continue }
-            q.row(s, pic, px[i * rows.row..(i + 1) * rows.row], mut line)
-            own.squeeze(line)
+            q.squeeze(s, pic, px[i * rows.row..(i + 1) * rows.row], mut line, mut own)
             for x in 0..wide { to[j * wide + x] = own.line[x] }
         }
+        worked(busy, t)
     }
+    prof.shared(move busy)
     k.out = out
     for i in 0..m { if k.sees(y + i) { k.pile(y + i, lines[i * wide..(i + 1) * wide]) } }
 }
@@ -749,18 +1013,18 @@ fn each_row(src: [u8], mut prof: Prof, move g: Flow, rows: Rows, h: u64, until: 
         let undone = std.sync.Mutex.new(spare)
         scope {
             let task = fork {
-                let t = busy.begin()
+                let t = std.perf.now_ns()
                 next.with() { mut p =>
                     let k = p.go_on(src)
                     if more { k.fill(want) }
                     p = k.pause()
                 }
-                busy.end(t)
+                worked(busy, t)
             }
             let two = fork {
-                let t = busy2.begin()
+                let t = std.perf.now_ns()
                 if pred && n > 0 { undone.with() { mut q => png_rows(ready[from..from + n * full], rows.row, rows.bpp, n, mut q.px.slice_mut(0, (n + 1) * rows.row)) } }
-                busy2.end(t)
+                worked(busy2, t)
             }
             if pred { for i in 0..seen.n { f(seen.y + i, seen.px[(i + 1) * rows.row..(i + 2) * rows.row]) } } else { for i in 0..n { f(y + i, ready[from + i * full..from + (i + 1) * full]) } }
             prof.enter(P_PREDICT)
@@ -773,8 +1037,10 @@ fn each_row(src: [u8], mut prof: Prof, move g: Flow, rows: Rows, h: u64, until: 
             prof.leave()
         }
         let p = std.sync.Mutex.into_inner(move next)
+        let _t = std.sync.Mutex.into_inner(move busy)
         z = p.go_on(src)
         spare = std.sync.Mutex.into_inner(move undone)
+        let _t = std.sync.Mutex.into_inner(move busy2)
         std.mem.swap(mut seen, mut spare)
         y += n
     }
@@ -831,6 +1097,33 @@ priv fn Reader.row(mut r: Reader, s: Scene, pic: Pic, src: [u8], mut line: [u8])
     }
 }
 
+/// Whether each sample is a place in a table of colours, and nothing else has to be asked of it.
+priv fn Reader.tabled(r: Reader, pic: Pic) -> bool { r.ch == 4 && pic.key.len() < 2 && r.conv.tones.len() > 0 }
+
+/// A row of samples as wide as the grid, in `k.line`. Without a row of bytes in between, which `line` is for, if a sample is a place in a
+/// table of colours: the sums are the same, in the same order.
+priv fn Reader.squeeze(mut r: Reader, s: Scene, pic: Pic, src: [u8], mut line: [u8], mut k: Shrink) {
+    if r.tabled(pic) {
+        if pic.bits == 8 { return k.tones(src, r.conv.tones, 8) }
+        if pic.bits == 4 { return k.tones(src, r.conv.tones, 4) }
+        if pic.bits == 2 { return k.tones(src, r.conv.tones, 2) }
+        if pic.bits == 1 { return k.tones(src, r.conv.tones, 1) }
+    }
+    r.row(s, pic, src, mut line)
+    k.squeeze(line)
+}
+
+/// Whether its rows go four at a time. With a table of colours they gain nothing.
+priv fn Reader.fours(r: Reader, pic: Pic) -> bool { r.ch == 4 && !r.tabled(pic) && pic.w <= FOUR && pic.h >= 4 }
+
+/// `Reader.squeeze` of four rows, one after another in `src`, in `line` and in `k.line`.
+priv fn Reader.squeeze_four(mut r: Reader, s: Scene, pic: Pic, src: [u8], mut line: [u8], mut k: Shrink) {
+    let row = src.len() / 4
+    let n = pic.w * 4
+    for j in 0u64..4 { r.row(s, pic, src[j * row..(j + 1) * row], mut line[j * n..(j + 1) * n]) }
+    k.squash_four(line)
+}
+
 /// Row `y` of samples that are at hand. False if they end before.
 priv fn Reader.at(mut r: Reader, s: Scene, pic: Pic, rows: Rows, y: u64, mut line: [u8]) -> bool {
     if rows.planes.n > 0 {
@@ -854,6 +1147,19 @@ priv fn Reader.at(mut r: Reader, s: Scene, pic: Pic, rows: Rows, y: u64, mut lin
     true
 }
 
+/// `Reader.squeeze_four` of the rows from `y` on. False if one of them is not there whole.
+priv fn Reader.four_at(mut r: Reader, s: Scene, pic: Pic, rows: Rows, y: u64, mut line: [u8], mut k: Shrink) -> bool {
+    if rows.planes.n == 0 {
+        if (y + 4) * rows.row > rows.data.len() { return false }
+        r.squeeze_four(s, pic, rows.data[y * rows.row..(y + 4) * rows.row], mut line, mut k)
+        return true
+    }
+    let n = pic.w * 4
+    for j in 0u64..4 { if !r.at(s, pic, rows, y + j, mut line[j * n..(j + 1) * n]) { return false } }
+    k.squash_four(line)
+    true
+}
+
 /// Rows that a worker takes at a time, and how many bytes make it worth to call for help.
 const CHUNK: u64 = 32
 const HELP: u64 = 65536
@@ -867,15 +1173,20 @@ fn Doc.cells(d: Doc, mut prof: Prof, s: Scene, o: Obj, mut rows: Rows, pic: Pic,
         let q = r.clone()
         let line: Vec<u8> = Vec.filled(pic.w * r.ch, 0)
         let src = d.raw_stream(o)
-        let rest = wide_rows(src, mut prof, s, rows, pic, r, d.alone, d.until, mut k)
+        let z = Inflate.zlib(src)
+        // with few threads, the rows already keep the others busy
+        let all = Flow { z: z.pause(), above: Vec.filled(rows.row, 0), one: std.tasks.Tasks.width() < MANY_HANDS }
+        let rest = wide_rows(src, mut prof, move all, s, rows, pic, r, d.alone, d.until, mut k)
         if d.alone && rows.row * (pic.h - rest.y) > BATCH {
-            batches(src, mut prof, move rest, s, rows, pic, r, d.until, mut k)
+            long_rows(src, mut prof, move rest, s, rows, pic, r, d.until, AGAIN, mut k)
             to_bytes(k.out, mut out)
             return out
         }
         each_row(src, mut prof, move rest, rows, pic.h, d.until) { y, src =>
-            q.row(s, pic, src, mut line)
-            k.add(y, line)
+            if k.sees(y) {
+                q.squeeze(s, pic, src, mut line, mut k)
+                k.pile_own(y)
+            }
         }
         to_bytes(k.out, mut out)
         return out
@@ -885,14 +1196,14 @@ fn Doc.cells(d: Doc, mut prof: Prof, s: Scene, o: Obj, mut rows: Rows, pic: Pic,
         // the same samples
         let busy = prof.busy()
         std.tasks.par_for_chunks_mut(mut out, n * lines) { i, mut to =>
-            let t = busy.begin()
+            let t = std.perf.now_ns()
             let q = r.clone()
             for j in 0..to.len() / n {
                 if late(d.until) || !q.at(s, pic, rows, i * lines + j, mut to[j * n..(j + 1) * n]) { break }
             }
-            busy.end(t)
+            worked(busy, t)
         }
-        prof.shared(busy)
+        prof.shared(move busy)
         return out
     }
     let all = shrinker(Place { dh: 0, ..p }, pic.w, pic.h, r.ch)
@@ -900,7 +1211,7 @@ fn Doc.cells(d: Doc, mut prof: Prof, s: Scene, o: Obj, mut rows: Rows, pic: Pic,
     let sy = std.f64.abs(p.sy)
     let busy = prof.busy()
     std.tasks.par_for_chunks_mut(mut out, n * lines) { i, mut to =>
-        let t = busy.begin()
+        let t = std.perf.now_ns()
         let k = all.clone()
         k.y0 = top + (i * lines).to_f64() * sy
         k.dh = to.len() / n
@@ -909,14 +1220,34 @@ fn Doc.cells(d: Doc, mut prof: Prof, s: Scene, o: Obj, mut rows: Rows, pic: Pic,
         let line: Vec<u8> = Vec.filled(pic.w * r.ch, 0)
         let first = std.f64.clamp(std.f64.floor(k.y0) - 1.0, 0.0, pic.h.to_f64()).to_u64()
         let last = std.f64.clamp(std.f64.ceil(k.y0 + k.dh.to_f64() * sy) + 1.0, 0.0, pic.h.to_f64()).to_u64()
-        for y in first..last {
-            if late(d.until) || !q.at(s, pic, rows, y, mut line) { break }
+        let four: Vec<u8> = if r.fours(pic) { Vec.filled(pic.w * 16, 0) } else { [] }
+        let next = first
+        while next < last {
+            let y = next
+            if late(d.until) { break }
+            if four.len() > 0 && y + 4 <= last && k.sees(y) && k.sees(y + 3) && q.four_at(s, pic, rows, y, mut four, mut k) {
+                let lines = std.mem.take(mut k.line)
+                for j in 0u64..4 { k.pile(y + j, lines[j * n..(j + 1) * n]) }
+                k.line = lines
+                next += 4
+                continue
+            }
+            next += 1
+            // a row that is whole goes from its samples to the grid
+            if rows.planes.n == 0 && (y + 1) * rows.row <= rows.data.len() {
+                if k.sees(y) {
+                    q.squeeze(s, pic, rows.data[y * rows.row..(y + 1) * rows.row], mut line, mut k)
+                    k.pile_own(y)
+                }
+                continue
+            }
+            if !q.at(s, pic, rows, y, mut line) { break }
             k.add(y, line)
         }
         to_bytes(k.out, mut to)
-        busy.end(t)
+        worked(busy, t)
     }
-    prof.shared(busy)
+    prof.shared(move busy)
     out
 }
 
@@ -929,11 +1260,11 @@ priv fn upright(c: Vec<u8>, p: Place, w: u64, ch: u64, gray: bool, mut prof: Pro
     let lines = if c.len() > HELP { CHUNK } else { out.len() / w }
     let busy = prof.busy()
     std.tasks.par_for_chunks_mut(mut out, w * lines) { i, mut to =>
-        let t = busy.begin()
+        let t = std.perf.now_ns()
         for j in 0..to.len() / w { upright_row(c, p, i * lines + j, ch, gray, mut to[j * w..(j + 1) * w]) }
-        busy.end(t)
+        worked(busy, t)
     }
-    prof.shared(busy)
+    prof.shared(move busy)
     out
 }
 
@@ -985,7 +1316,7 @@ fn Scene.most_stored(s: Scene) -> u64 { std.num.max<u64>(MAX_STORED, s.w.to_u64(
 
 /// Adds a picture, and tells its place.
 fn Scene.store(mut s: Scene, move im: Image) -> u32 {
-    s.stored += im.px.len() + im.grey.len() / 4 + im.deep.len() / 2
+    s.stored += im.px.len() + im.grey.len() / 4
     s.images.push(im)
     (s.images.len() - 1).to_u32()
 }
@@ -1069,13 +1400,16 @@ pub fn Doc.picture(mut d: Doc, mut s: Scene, o: Obj, res: Obj, m: Mat, vis: Rect
             d.prof = prof
             k
         } else { d.veil(mut s, if sm.k == STREAM { sm } else { mk }, sm.k != STREAM, w, h, p, m, im, vis) }
-        let mo = d.get(sm, "Matte")
+        // the opacity may be with the samples, and then the colour that they are mixed with too: black if it is not said
+        let mixed = own_alpha && sm.k != STREAM && d.smask_in_data(o) == 2
+        let mo = d.get(if mixed { o } else { sm }, "Matte")
         let matte = d.nums(mo)
-        if a.len() == total && matte.len() == pic.n && pic.n < 32 {
+        let dark = mixed && matte.len() != pic.n
+        if a.len() == total && (dark || (matte.len() == pic.n && pic.n < 32)) {
             // the samples are already mixed with this colour: only its part has to go
             let c: [f64; 32] = [0.0; 32]
-            for i in 0..pic.n { c[i] = matte[i] }
-            let back = to_rgb(s.spaces, s.fns, pic.space, c).pack()
+            if !dark { for i in 0..pic.n { c[i] = matte[i] } }
+            let back = if dark { 0xff000000 } else { to_rgb(s.spaces, s.fns, pic.space, c).pack() }
             for i in 0..total {
                 let k = a[i]
                 let q = k << 24
@@ -1102,7 +1436,7 @@ pub fn Doc.picture(mut d: Doc, mut s: Scene, o: Obj, res: Obj, m: Mat, vis: Rect
     }
     // with one bit a sample it is a drawing or a scan
     im.tones = if !d.apart || stencil || pic.bits == 1 || std.num.max<u64>(pic.w, pic.h) < ICON { 0.0 } else { im.soft_tones() }
-    if kept && grow && !whole && !d.short && !own_alpha { s.pack(Loaded { from: o.b, res, mask: stencil, want, pic, rows }, MAX_LOADED / d.share) }
+    if kept && grow && !whole && !d.short && !own_alpha { s.pack(Loaded { from: o.b, res, mask: stencil, want, pic, rows }, MAX_LOADED / d.share) } else if kept && !d.short { s.keep_photo(Loaded { from: o.b, res, mask: stencil, want, pic, rows }, d.share) }
     if !p.grid {
         // device to unit square to cells, with row 0 on top
         let cells = Mat { a: p.dw.to_f64(), d: -p.dh.to_f64(), f: p.dh.to_f64() }
@@ -1142,7 +1476,7 @@ fn Doc.veil(mut d: Doc, mut s: Scene, o: Obj, invert: bool, w: u64, h: u64, p: P
     let k = d.veil_of(mut prof, s, o, mut rows, pic, lut, w, h, p, m, im, vis)
     if late(d.until) { d.short = true }
     d.prof = prof
-    if p.own && pic.w * pic.h > MAX_WHOLE && !d.short { s.pack(Loaded { from: o.b, res: Obj {}, mask: hard, want: 100000, pic, rows }, MAX_LOADED / d.share) }
+    if p.own && pic.w * pic.h > MAX_WHOLE && !d.short { s.pack(Loaded { from: o.b, res: Obj {}, mask: hard, want: 100000, pic, rows }, MAX_LOADED / d.share) } else if !d.short { s.keep_photo(Loaded { from: o.b, res: Obj {}, mask: hard, want: 100000, pic, rows }, d.share) }
     k
 }
 
@@ -1164,6 +1498,103 @@ fn Doc.veil_of(d: Doc, mut prof: Prof, s: Scene, o: Obj, mut rows: Rows, pic: Pi
 
 priv impl std.Default for Joined { fn default() -> Joined { Joined {} } }
 
+test "a cell that is partly out of a picture is the average of what it has of it" {
+    // five samples in each cell, from two and a half before the picture to as many after it
+    for ch in [1u64, 4] {
+        let k = Shrink.new(20, 20, ch, 5, 5, -2.5, -2.5, 5.0, 5.0)
+        let line: Vec<u8> = Vec.filled(20 * ch, 200)
+        for y in 0u64..20 { k.add(y, line) }
+        for v in k.out { assert std.f32.abs(v - 200.0) < 0.01 }
+    }
+}
+
+test "samples that go straight into the cells give the same sums as a row of colours" {
+    let s = Scene.new(8, 8)
+    base_spaces(mut s.spaces)
+    let v: u32 = 1
+    // a picture that is cut to 1, 2 and more samples in a cell, that is made larger, and that is partly out of the grid
+    let grids: [(u64, u64, f64, f64); 6] = [(61, 7, 0.0, 61.0 / 7.0), (61, 61, 0.0, 1.0), (61, 40, 0.3, 1.5), (61, 90, 0.0, 61.0 / 90.0), (61, 9, -11.0, 8.3), (1, 3, 0.0, 1.0 / 3.0)]
+    for (w, dw, x0, sx) in grids {
+        for bits in [1u64, 2, 4, 8] {
+            let pic = Pic { w, h: 1, bits }
+            let r = Reader { ch: 4, conv: Convert.new(s, pic) }
+            // colours that are not grey, so that no channel can be taken for another
+            for i in 0..r.conv.lut.len() {
+                r.conv.lut[i] = i.to_u32().wrapping_mul(0x01030507).wrapping_add(0x80402010)
+                for k in 0u64..4 { r.conv.tones[i * 4 + k] = ((r.conv.lut[i] >> (k * 8).to_u32()) & 255).to_f32() }
+            }
+            let src: Vec<u8> = []
+            for _i in 0..(w * bits + 7) / 8 {
+                v = v.wrapping_mul(1103515245).wrapping_add(12345)
+                src.push((v >> 23).to_u8())
+            }
+            let line: Vec<u8> = Vec.filled(w * 4, 0)
+            let k = Shrink.new(w, 1, 4, dw, 1, x0, 0.0, sx, 1.0)
+            r.squeeze(s, pic, src, mut line, mut k)
+            // the row of colours was not asked for
+            for b in line { assert b == 0 }
+            let got = k.line.clone()
+            r.row(s, pic, src, mut line)
+            k.squeeze(line)
+            assert got == k.line
+        }
+    }
+}
+
+test "four rows side by side give the same sums as one by one" {
+    let s = Scene.new(8, 8)
+    base_spaces(mut s.spaces)
+    let v: u32 = 1
+    // the first ones have more samples than are made floats at a time, in all and in a cell
+    let grids: [(u64, u64, f64, f64); 8] = [(2000, 90, -3.0, 22.3), (2000, 3, 0.0, 2000.0 / 3.0), (61, 7, 0.0, 61.0 / 7.0), (61, 61, 0.0, 1.0), (61, 40, 0.3, 1.5), (61, 90, 0.0, 61.0 / 90.0), (61, 9, -11.0, 8.3), (1, 3, 0.0, 1.0 / 3.0)]
+    for (w, dw, x0, sx) in grids {
+        for n in [3u64, 4] {
+            let pic = Pic { w, h: 4, n, space: (n - 2).to_u32() }
+            let r = Reader { ch: 4, conv: Convert.new(s, pic) }
+            assert r.fours(pic)
+            let row = w * n
+            let src: Vec<u8> = []
+            for _i in 0..row * 4 {
+                v = v.wrapping_mul(1103515245).wrapping_add(12345)
+                src.push((v >> 23).to_u8())
+            }
+            let line: Vec<u8> = Vec.filled(w * 16, 0)
+            let k = Shrink.new(w, 4, 4, dw, 1, x0, 0.0, sx, 4.0)
+            let one = k.clone()
+            r.squeeze_four(s, pic, src, mut line, mut k)
+            for j in 0u64..4 {
+                r.squeeze(s, pic, src[j * row..(j + 1) * row], mut line, mut one)
+                assert one.line[0..dw * 4] == k.line[j * dw * 4..(j + 1) * dw * 4]
+            }
+        }
+    }
+}
+
+test "three components that are not plain RGB have the colour of each sample" {
+    let s = Scene.new(8, 8)
+    base_spaces(mut s.spaces)
+    let pic = Pic { w: 9000, h: 1, n: 3, space: 1, decode: [1.0, 0.0, 0.0, 1.0, 0.2, 0.7] }
+    let src: Vec<u8> = []
+    let v: u32 = 1
+    for x in 0..pic.w { for _i in 0..3 {
+        // some in a row are the same, the first ones black
+        if x < 5 || x % 4 == 1 { src.push(if x < 5 { 0 } else { src[src.len() - 3] }) } else {
+            v = v.wrapping_mul(1103515245).wrapping_add(12345)
+            src.push((v >> 23).to_u8())
+        }
+    } }
+    let out: Vec<u8> = Vec.filled(pic.w * 4, 0)
+    let c = Convert.new(s, pic)
+    assert !c.plain
+    c.row(s, pic, src, mut out)
+    for x in 0..pic.w {
+        let q: [f64; 32] = [0.0; 32]
+        for i in 0..3 { q[i] = c.lo[i] + src[x * 3 + i].to_f64() * c.step[i] }
+        let want = to_rgb(s.spaces, s.fns, pic.space, q).pack()
+        for k in 0u64..4 { assert out[x * 4 + k].to_u32() == (want >> (k * 8).to_u32()) & 255 }
+    }
+}
+
 test "a byte for each bit, whatever the width" {
     let s: [u8; 3] = [0xa5, 0x0f, 0x81]
     for w in 1u64..25 { for t in [(0u8, 255u8), (255, 0), (12, 77)] {
@@ -1174,7 +1605,7 @@ test "a byte for each bit, whatever the width" {
 }
 
 /// A picture of samples of a byte, squeezed to 50 x 40, by one thread, by many as far as they can, or by batches
-/// (`how` is 0, 1 or 2).
+/// (`how` is 0, 1 or 2), or by batches where many threads try again now and then (3).
 priv fn squeezed(src: [u8], w: u64, h: u64, pred: i64, how: u64) -> (Vec<f32>, u64) needs { std.tasks.Tasks } {
     let s = Scene.new(50, 40)
     let prof = Prof {}
@@ -1182,12 +1613,14 @@ priv fn squeezed(src: [u8], w: u64, h: u64, pred: i64, how: u64) -> (Vec<f32>, u
     let pic = Pic { w, h }
     let r = Reader {}
     let k = Shrink.new(w, h, 1, 50, 40, 0.0, 0.0, w.to_f64() / 50.0, h.to_f64() / 40.0)
-    let from = if how == 1 { wide_rows(src, mut prof, s, rows, pic, r, true, 0, mut k) } else {
-        let z = Inflate.zlib(src)
-        Flow { z: z.pause(), above: Vec.filled(w, 0) }
-    }
+    let z = Inflate.zlib(src)
+    let from = Flow { z: z.pause(), above: Vec.filled(w, 0) }
+    if how == 1 { from = wide_rows(src, mut prof, move from, s, rows, pic, r, true, 0, mut k) }
     let y = from.y
-    if how == 2 { batches(src, mut prof, move from, s, rows, pic, r, 0, mut k) } else { each_row(src, mut prof, move from, rows, h, 0) { y, px => k.add(y, px) } }
+    if how == 2 || how == 3 {
+        from.one = how == 2
+        long_rows(src, mut prof, move from, s, rows, pic, r, 0, 300000, mut k)
+    } else { each_row(src, mut prof, move from, rows, h, 0) { y, px => k.add(y, px) } }
     (k.out, y)
 }
 
@@ -1215,7 +1648,7 @@ priv fn same_by_many(kind: u64) needs { std.tasks.Tasks } {
     let pred = if kind == 0 { 1i64 } else { 15 }
     let (one, _a) = squeezed(src, w, h, pred, 0)
     let (many, n) = squeezed(src, w, h, pred, 1)
-    assert one == many && one == squeezed(src, w, h, pred, 2).0
+    assert one == many && one == squeezed(src, w, h, pred, 2).0 && one == squeezed(src, w, h, pred, 3).0
     assert !wide || n > 0
     // cut, spoilt, and with rows missing
     let bad = src.clone()
@@ -1223,11 +1656,11 @@ priv fn same_by_many(kind: u64) needs { std.tasks.Tasks } {
     for t in [src[0..src.len() * 3 / 4].to_vec(), bad] {
         let (a, _b) = squeezed(t, w, h, pred, 0)
         let (b, _c) = squeezed(t, w, h, pred, 1)
-        assert a == b && a == squeezed(t, w, h, pred, 2).0
+        assert a == b && a == squeezed(t, w, h, pred, 2).0 && a == squeezed(t, w, h, pred, 3).0
     }
     let (a, _d) = squeezed(src, w, h + 300, pred, 0)
     let (b, _e) = squeezed(src, w, h + 300, pred, 1)
-    assert a == b && a == squeezed(src, w, h + 300, pred, 2).0
+    assert a == b && a == squeezed(src, w, h + 300, pred, 2).0 && a == squeezed(src, w, h + 300, pred, 3).0
 }
 
 // apart, because each takes some seconds, and a test has 30
@@ -1327,6 +1760,114 @@ test "a soft mask that is not as large as it says covers the picture" {
         assert g.s.images[0].px.len() == 400
         for v in g.s.images[0].px { assert v >> 24 == 128 }
     }
+}
+
+test "the soft mask of a picture rules over its other mask and over the one of the page" {
+    let head = "/Type/XObject/Subtype/Image/Width 1/Height 1/Filter/ASCIIHexDecode"
+    let objects = ""
+    for (i, t) in [(5u64, "/BitsPerComponent 8/ColorSpace/DeviceGray/SMask 7 0 R/Mask[64 64]/Length 3>>stream\n40>"), (6, "/BitsPerComponent 8/ColorSpace/DeviceGray/SMask 7 0 R/Mask 8 0 R/Length 3>>stream\n40>"),
+        (7, "/BitsPerComponent 8/ColorSpace/DeviceGray/Length 3>>stream\nFF>"), (8, "/BitsPerComponent 1/ImageMask true/Length 3>>stream\nFF>"), (9, "/BitsPerComponent 8/ColorSpace/DeviceGray/Mask[64 64]/Length 3>>stream\n40>")] { objects.push("$i 0 obj<<$head${t}\nendstream endobj\n") }
+    // nothing is seen through this one
+    objects.push("10 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency/CS/DeviceGray>>/Length 20>>stream\n0 g 0 0 100 100 re f\nendstream endobj\n")
+    let res = "/XObject<</A 5 0 R/B 6 0 R/C 9 0 R>>/ExtGState<</G<</SMask<</S/Luminosity/G 10 0 R>>>>>>"
+    provide { std.tasks.PoolTasks } {
+        for name in ["A", "B"] { for before in ["", "/G gs "] {
+            assert drawn(res, "${before}100 0 0 100 0 0 cm /$name Do", objects)[5050] == 0xff404040
+        } }
+        assert drawn(res, "100 0 0 100 0 0 cm /C Do", objects)[5050] == 0xffffffff
+        assert drawn(res, "/G gs 0 0 100 100 re f", objects)[5050] == 0xffffffff
+        // a stencil has no soft mask of its own, whatever it says
+        objects.push("11 0 obj<</Type/XObject/Subtype/Image/ImageMask true/Width 1/Height 1/BitsPerComponent 1/SMask 7 0 R/Filter/ASCIIHexDecode/Length 3>>stream\n00>\nendstream endobj\n")
+        let stencil = "/XObject<</A 11 0 R>>/ExtGState<</G<</SMask<</S/Luminosity/G 10 0 R>>>>>>"
+        assert drawn(stencil, "/G gs 100 0 0 100 0 0 cm /A Do", objects)[5050] == 0xffffffff
+        assert drawn(stencil, "100 0 0 100 0 0 cm /A Do", objects)[5050] == 0xff000000
+    }
+}
+
+test "the opacity inside a JPEG 2000 picture counts only if the picture says so" {
+    // 8 by 8 of two channels, all of it 128, and the second one is the opacity
+    let data = "FF4FFF51002C000000000008000000080000000000000000000000080000000800000000000000000002070101070101FF90000A0000000000000001FF93FFD9"
+    provide { std.tasks.PoolTasks } {
+        // as it is, half of it over white, and half of it that has been multiplied already
+        for (says, want) in [("", 128u32), ("/SMaskInData 0", 128), ("/SMaskInData 1", 191), ("/SMaskInData 2", 255), ("/SMaskInData 2/Matte[.5]", 191)] {
+            // so short that the page is partial
+            let px = told(page_of("/XObject<</A 5 0 R>>", "100 0 0 100 0 0 cm /A Do", "5 0 obj<</Type/XObject/Subtype/Image/Width 8/Height 8/ColorSpace/DeviceGray$says/Filter[/ASCIIHexDecode/JPXDecode]/Length ${data.len}>>stream\n$data\nendstream endobj\n")).0
+            let v = px[5050] & 255
+            assert v + 1 >= want && v <= want + 1
+        }
+        // four of 128 where the colours are three: the last one is not black ink, and is the opacity only if the picture says so
+        let four = "FF4FFF510032000000000008000000080000000000000000000000080000000800000000000000000004070101070101070101070101FF90000A0000000000000001FF93FFD9"
+        for (says, want) in [("", 0xff808080u32), ("/SMaskInData 1", 0xffbfbfbf), ("/SMaskInData 2", 0xffffffff)] {
+            let c = told(page_of("/XObject<</A 5 0 R>>", "100 0 0 100 0 0 cm /A Do", "5 0 obj<</Type/XObject/Subtype/Image/Width 8/Height 8/ColorSpace/DeviceRGB$says/Filter[/ASCIIHexDecode/JPXDecode]/Length ${four.len}>>stream\n$four\nendstream endobj\n")).0[5050]
+            assert (c & 255) + 1 >= want & 255 && c & 255 <= (want & 255) + 1 && c >> 16 & 255 == c & 255 && c >> 8 & 255 == c & 255
+        }
+        // two inks are two colours, and none of them is opacity
+        let objects = "5 0 obj<</Type/XObject/Subtype/Image/Width 8/Height 8/ColorSpace[/DeviceN[/A/B]/DeviceRGB 6 0 R]/Filter[/ASCIIHexDecode/JPXDecode]/Length ${data.len}>>stream\n$data\nendstream endobj\n6 0 obj<</FunctionType 4/Domain[0 1 0 1]/Range[0 1 0 1 0 1]/Length 3>>stream\n{0}\nendstream endobj\n"
+        assert told(page_of("/XObject<</A 5 0 R>>", "100 0 0 100 0 0 cm /A Do", objects)).0[5050] == 0xff008080
+    }
+}
+
+/// A scene with a space of so many inks, 3, whose table has two samples in each and says a sum of them all.
+priv fn inks(n: u64) -> Scene {
+    let s = Scene.new(8, 8)
+    let f = Func { kind: 0, nin: n, nout: 1, range: [0.0, 1.0], decode: [0.0, 1.0] }
+    for _i in 0..n {
+        f.size.push(2)
+        f.domain.append_copy([0.0, 1.0])
+        f.encode.append_copy([0.0, 1.0])
+    }
+    for c in 0..1u64 << n {
+        let sum: f64 = 0.0
+        for i in 0..n { if c >> i & 1 == 1 { sum += (i + 1).to_f64() / 200.0 } }
+        f.samples.push(sum.to_f32())
+    }
+    s.fns.push(f)
+    s.spaces = []
+    base_spaces(mut s.spaces)
+    s.spaces.push(Space { kind: CS_TINT, n, base: 0, fun: [(s.fns.len() - 1).to_u32()] })
+    s
+}
+
+test "a colour of many inks is asked for once, and is not taken for another" {
+    let n: u64 = 12
+    let s = inks(n)
+    let pic = Pic { w: 6000, h: 1, n, space: (s.spaces.len() - 1).to_u32() }
+    let out: Vec<u8> = Vec.filled(pic.w * 4, 0)
+    let flat: Vec<u8> = []
+    let many: Vec<u8> = []
+    let v: u32 = 1
+    for x in 0..pic.w { for i in 0..n {
+        flat.push((90 + i).to_u8())
+        // each colour twice in a row, and more of them than the memo has places for
+        if x % 2 == 1 { many.push(many[many.len() - n]) } else {
+            v = v.wrapping_mul(1103515245).wrapping_add(12345)
+            many.push((v >> 23).to_u8())
+        }
+    } }
+    let c = Convert.new(s, pic)
+    c.row(s, pic, flat, mut out)
+    assert c.seen == 1 && out[0] > 0 && out[0] == out[pic.w * 4 - 4]
+    c.row(s, pic, many, mut out)
+    assert c.seen <= 1 + pic.w / 2
+    for x in 0..pic.w {
+        let q: [f64; 32] = [0.0; 32]
+        for i in 0..n { q[i] = many[x * n + i].to_f64() / 255.0 }
+        let want = to_rgb(s.spaces, s.fns, pic.space, q).pack() & 255
+        assert out[x * 4].to_u32() + 1 >= want && out[x * 4].to_u32() <= want + 1
+    }
+}
+
+test "a picture is read from few samples of its table for its size, and not for the time" {
+    let s = inks(12)
+    let space = (s.spaces.len() - 1).to_u32()
+    // 4096 samples around each pixel
+    let most = MOST_AROUND / 4096
+    assert !Convert.new(s, Pic { w: most / 256, h: 256, n: 12, space }).few
+    assert Convert.new(s, Pic { w: most / 256 + 1, h: 256, n: 12, space }).few
+    assert !Convert.new(s, Pic { w: 1000000, h: 1000000, n: 3, space: 1 }).few
+    // the time of the page being over does not change it
+    s.deadline = 1
+    assert !Convert.new(s, Pic { w: most / 256, h: 256, n: 12, space }).few
 }
 
 test "a picture too large to be kept whole is unpacked once" {

@@ -35,12 +35,20 @@ struct Gs {
     soft: u32 = 0
 }
 
-const MAX_DEPTH: u32 = 110
+/// Contents one inside another. The standard has no limit, but each one takes some 4 KB of a stack of 8 MB, and cells of patterns, letters and soft masks
+/// up to three times that: they count as more of them (`HEAVIER`).
+const MAX_DEPTH: u32 = 600
+const HEAVIER: u32 = 2
 /// Two gigabytes of them, and half as much again while the list grows.
 const MAX_EDGES: u64 = 134000000
 const MAX_OPS: u64 = 30000000
-/// Lengths of all the dash patterns of a page: each one that is set is kept.
+/// Lengths of all the dash patterns of a page: each one that is set is kept, but for those that are there already.
 const MAX_DASHES: u64 = 16000000
+/// Lengths that `d` takes of a pattern: each stroke goes through all of them.
+const MAX_DASH: u64 = 1000
+/// Bytes of inline images that may be gone over without finding where their data ends. A damaged one is gone over to the end of the content, and
+/// then again for the next: past them only the letters EI count.
+const ASTRAY: u64 = 256000000
 /// A group whose beginning was painted already with what goes below it.
 const GONE: u64 = 0xffffffffffffffff
 
@@ -50,6 +58,10 @@ pub struct Gen {
     stack: Vec<Gs> = []
     path: Path = Path {}
     dashes: Vec<f64> = []
+    /// Where in it are the patterns of the graphics states, by the place of their list in the document.
+    dash_ids: Map<u64, (u32, u32)> = Map.new()
+    /// Bytes gone over in inline images that did not end where their filter says. See `ASTRAY`.
+    astray: u64 = 0
     /// Clip waiting for the next painting operator: 0 no, 1 non-zero, 2 even-odd.
     pend: u8 = 0
     tm: Mat = Mat {}
@@ -65,6 +77,8 @@ pub struct Gen {
     knock: bool = false
     /// A type 3 glyph or a pattern without colours: colour operators do nothing.
     fixed: bool = false
+    /// A type 3 glyph begins: it has not said yet whether it has colours.
+    glyph: bool = false
     tokens: Store = Store {}
     /// Where the specks of a piece are drawn, if they may be, and whether that is being done: see `Gen.hold`.
     pad: Band = Band {}
@@ -107,8 +121,15 @@ pub struct Gen {
     /// Pictures of cells and of groups that repeat, shared by all the lists, and where each one is in this list.
     pics: Vec<Image> = []
     pic_ids: Map<u64, u32> = Map.new()
+    /// Those of `Scene.groups`.
+    group_ids: Map<u64, u32> = Map.new()
     /// What the pictures of groups take, in words.
     grouped: u64 = 0
+    /// Pixels drawn to make small ones of them. See `EXTRA`.
+    enlarged: u64 = 0
+    /// Work spent on the largest of those, and points read between sixteen. See `FINER` and `SHARP`.
+    finer: u64 = 0
+    sharp: u64 = 0
     used_pics: Map<u64, u32> = Map.new()
     /// Work that the list does not show: the pixels under the copies of groups that come from a picture, each as much as an edge, and
     /// the specks and lines that were added up as they were read.
@@ -118,6 +139,8 @@ pub struct Gen {
     /// Last soft clip made: clip, mask and result.
     soft_clip: [u32; 3] = [0; 3]
     busy: Vec<u64> = []
+    /// In the picture of a cell of a pattern.
+    in_cell: bool = false
     page_res: Obj = Obj {}
     /// The resources of what is being run, and those of the page if they are to be tried after them: see `Gen.named`.
     near: Obj = Obj {}
@@ -125,9 +148,17 @@ pub struct Gen {
     /// The spaces that stand for the three device ones, and one more than the resources that say so.
     device_ids: [u32; 3] = [0, 1, 2]
     device_res: u64 = 0
+    /// The last colour space chosen by its name: the name, one more than the resources where it is, and its number.
+    space_name: Vec<u8> = []
+    space_res: u64 = 0
+    space_id: u32 = 0
     /// Matrix that patterns hang from: the one of the page, or of the form.
     base: Mat = Mat {}
     ticks: u64 = 0
+    /// Paths whose parts took long to join.
+    joined: Vec<Answer> = []
+    /// Which ways the parts of the last stretch of a cut path turn (`pieces`).
+    ways: [bool; 2] = [false; 2]
     pub deadline: u64 = 0
     /// Something was left undrawn because of a limit.
     pub partial: bool = false
@@ -157,6 +188,12 @@ fn Gen.give_up(mut g: Gen) {
 
 /// Something that the page asks for is not in the file, or makes no sense: it is not drawn, and the page says so.
 fn Gen.lost(mut g: Gen) { if g.hide == 0 { g.partial = true } }
+
+/// Whether there is no room for one more content inside this one: what it draws is missing, and the page says so.
+fn Gen.too_deep(mut g: Gen) -> bool {
+    if g.depth > MAX_DEPTH { g.lost() }
+    g.depth > MAX_DEPTH
+}
 
 /// Counts work and looks at the clock now and then.
 @inline(always)
@@ -222,7 +259,8 @@ fn Gen.clip_path(mut g: Gen, eo: bool) {
         return }
     let a = g.s.edges.len()
     // of clips one inside another each leaves a sliver to be seen, and there the straying shows
-    let b = g.path.fill(g.g.m, mut g.s.edges, g.s.clips[g.g.clip.to_u64()].mask != 0)
+    let strict = g.s.clips[g.g.clip.to_u64()].mask != 0
+    let b = if g.path.alike_again(g.g.m, mut g.joined) is .Some(p) { p.fill(g.g.m, mut g.s.edges, strict) } else { g.path.fill(g.g.m, mut g.s.edges, strict) }
     g.clip_edges(a, b, eo)
 }
 
@@ -301,10 +339,37 @@ fn Gen.shade_paint(mut g: Gen, mut d: Doc, pat: Obj) -> Option<u32> needs { std.
 
 /// Pixels in shared pictures from which the cells of a pattern are no longer drawn at up to 4000 a side.
 const CELLS_ROOM: u64 = 32000000
+/// Pixels of the page in a cell under which its picture is 12 times finer than the page.
+const SMALL_CELL: f64 = 400.0
+/// And from which a picture of one is dear: straight ones are painted one by one, whatever their joints are.
+const LARGE_CELL: f64 = 40000.0
+/// Shared pictures, and pixels in them, from which no more are drawn so fine: a page may have thousands of patterns.
+const FINE_CELLS: u64 = 256
+const FINE_PIXELS: u64 = 400000
+/// Shared pictures, and pixels in them, from which straight cells that are few get no more: they are painted one by one, which holds nothing.
+const JOINT_CELLS: u64 = 1024
+const JOINT_PIXELS: u64 = 8000000
+/// In the place of a shared picture: this cell has nothing in the pixels of its joints, or blends with what is behind, and they are painted one by one.
+const APART: u32 = NONE - 1
+
+fn Gen.few_pics(g: Gen) -> bool {
+    if g.pics.len() >= FINE_CELLS { return false }
+    let held: u64 = 0
+    for i in 0..g.pics.len() { held += g.pics[i].px.len() }
+    held < FINE_PIXELS
+}
+
+/// Whether there is room for a picture of a cell only for the sake of its joints.
+fn Gen.joint_room(g: Gen) -> bool {
+    if g.pics.len() >= JOINT_CELLS { return false }
+    let held: u64 = 0
+    for i in 0..g.pics.len() { held += g.pics[i].px.len() }
+    held < JOINT_PIXELS
+}
 
 /// Fills an op with the cells of a pattern: repeating its elements if they are few, from a small picture otherwise.
 fn Gen.tiling(mut g: Gen, mut d: Doc, pat: Obj, o: Op, stroke: bool) needs { std.tasks.Tasks } {
-    if g.depth > MAX_DEPTH || g.busy.contains(pat.b) || g.stop { return }
+    if g.too_deep() || g.busy.contains(pat.b) || g.stop { return }
     let mo = d.get(pat, "Matrix")
     let m = (d.matrix(mo) ?? Mat {}).then(g.base)
     let bo = d.get(pat, "BBox")
@@ -340,30 +405,65 @@ fn Gen.tiling(mut g: Gen, mut d: Doc, pat: Obj, o: Op, stroke: bool) needs { std
     let ny = std.f64.ceil((y1 - y0) / ys - 1e-6)
     // Turned cells side by side would show the page along their joints.
     let turned = std.f64.min(std.f64.abs(m.a) + std.f64.abs(m.d), std.f64.abs(m.b) + std.f64.abs(m.c)) > 1e-6 * m.scale()
-    if (count > 16.0 && (count > 4000.0 || area < 400.0)) || (turned && nx * ny <= 1.0 && count > 1.0 && area < 1e6) {
+    let whole = (count > 16.0 && (count > 4000.0 || area < 400.0)) || (turned && nx * ny <= 1.0 && count > 1.0 && area < 1e6)
+    // and so would straight ones, where a joint is not between two pixels and there is something in the pixel that it cuts
+    let one = !whole && !turned && nx * ny <= 1.0 && area < LARGE_CELL
+    let split = [one && m.splits(true, x0, xs, i0, i1), one && m.splits(false, y0, ys, j0, j1)]
+    if whole || split[0] || split[1] {
         // a small picture of one cell, repeated
         let sx = std.f64.hypot(m.a, m.b) * xs
         let sy = std.f64.hypot(m.c, m.d) * ys
-        let fine = if area < 40000.0 { 6.0 } else { 4.0 }
+        // small ones cost little: each side is seen better the finer they are. One inside another would not get smaller
+        let fine = if area < SMALL_CELL && !g.in_cell && g.few_pics() { 12.0 } else if area < LARGE_CELL { 6.0 } else { 4.0 }
         // a page has few cells of the size of a page: past that, they are less fine, so as not to fill the memory
         let held: u64 = 0
         if std.f64.max(sx, sy) * fine > 2000.0 { for i in 0..g.pics.len() { held += g.pics[i].px.len() } }
         let top = if held < CELLS_ROOM { 4000.0 } else { 2000.0 }
-        let w = std.f64.clamp(std.f64.ceil(sx * fine - 0.01), 4.0, top)
-        let h = std.f64.clamp(std.f64.ceil(sy * fine - 0.01), 4.0, top)
+        // the halves and quarters of a cell end where a pixel does, or the page would be seen between them
+        let w: f64 = 0.0
+        let h: f64 = 0.0
+        let usual = std.f64.min(fine, 6.0)
+        // where a pixel has many cells across, all of it is as their mean, and the picture may be as wide as it is best read
+        let many_x = std.f64.hypot(inv.a, inv.c) / xs
+        let many_y = std.f64.hypot(inv.b, inv.d) / ys
+        let flat_x = 4.0 * many_x > MOST_READ
+        let flat_y = 4.0 * many_y > MOST_READ
+        let rw: f64 = 0.0
+        let rh: f64 = 0.0
+        let last = false
+        while true {
+            let even = if last { 1.0 } else { 4.0 }
+            w = std.f64.clamp(std.f64.ceil((sx * fine - 0.01) / even) * even, 4.0, top)
+            h = std.f64.clamp(std.f64.ceil((sy * fine - 0.01) / even) * even, 4.0, top)
+            // skewed ones have more under each pixel, and past what is read whole they are better with less
+            rw = if flat_x { 2.0 / many_x } else { w }
+            rh = if flat_y { 2.0 / many_y } else { h }
+            let across = std.f64.max(std.f64.hypot(inv.a * rw / xs, inv.b * rh / ys), std.f64.hypot(inv.c * rw / xs, inv.d * rh / ys))
+            if across <= MOST_READ || last { break }
+            // when none is read whole, as those far thinner than a pixel, less would only spoil the other side
+            last = fine < 3.0
+            fine = if last { usual } else { fine / 2.0 }
+        }
         let cm = Mat { a: w / xs, d: h / ys, e: -x0 * w / xs, f: -y0 * h / ys }
         // the same cell at the same size comes out the same
         let key = cm.key(pat.b)
         if plain { key = (key ^ color.to_u64()).wrapping_mul(0x9e3779b97f4a7c15) }
         let small = sx < 1.0 && sy < 1.0
         if small { key ^= 1 }
+        if flat_x { key ^= 2 }
+        if flat_y { key ^= 4 }
+        if split[0] { key ^= 8 }
+        if split[1] { key ^= 16 }
         let made: u32 = NONE
         if g.pic_ids.get_cloned(key) is .Some(k) { made = k }
+        if made == NONE && !whole && !g.joint_room() { made = APART }
         if made == NONE {
         // each one takes a while
         if !g.tick(2048) { return }
         let sub = g.child(w.to_i32(), h.to_i32())
         sub.busy.push(pat.b)
+        sub.in_cell = true
+        sub.depth += HEAVIER
         sub.base = cm
         sub.g.m = cm
         if plain {
@@ -387,22 +487,33 @@ fn Gen.tiling(mut g: Gen, mut d: Doc, pat: Obj, o: Op, stroke: bool) needs { std
             }
             j += 1.0
         }
-        // the threads are worth it for a large one
         let px: Vec<u32> = []
-        if w * h < 1e6 { px = serial(mut sub.s, mut d.prof) } else { for p in sub.s.paint(false, mut d.prof) { px.append_copy(p) } }
+        // the threads are worth it for a large one
+        let seen = (split[0] && sub.s.beside(true, w / sx)) || (split[1] && sub.s.beside(false, h / sy))
+        if !whole && (!seen || sub.s.blends()) { made = APART } else if w * h < 1e6 { px = serial(mut sub.s, mut d.prof) } else { for p in sub.s.paint(false, mut d.prof) { px.append_copy(p) } }
         g.take_back(mut sub)
-        // of a cell smaller than a pixel only its mean is seen
-        if small { px = Vec.filled(1, mean(px)) }
-        made = g.pics.len().to_u32()
-        g.pics.push(Image { w: if small { 1 } else { w.to_i32() }, h: if small { 1 } else { h.to_i32() }, px })
+        if made != APART {
+            // of a cell smaller than a pixel only its mean is seen
+            let iw = if small || flat_x { 1u64 } else { w.to_u64() }
+            let ih = if small || flat_y { 1u64 } else { h.to_u64() }
+            if iw * ih < px.len() { px = flatten(px, w.to_u64(), iw, ih) }
+            made = g.pics.len().to_u32()
+            g.pics.push(Image { w: iw.to_i32(), h: ih.to_i32(), px })
+        }
         g.pic_ids.insert(key, made)
         }
-        let q = o
-        let image = g.pic(made)
-        g.s.paints.push(Paint { kind: PT_TILE, inv: inv.then(cm), image })
-        q.paint = g.s.paints.len().to_u32()
-        g.push(q)
-        return
+        if made != APART {
+            let q = o
+            let image = g.pic(made)
+            if flat_x { cm.a = rw / xs
+                cm.e = 0.0 }
+            if flat_y { cm.d = rh / ys
+                cm.f = 0.0 }
+            g.s.paints.push(Paint { kind: PT_TILE, inv: inv.then(cm), image })
+            q.paint = g.s.paints.len().to_u32()
+            g.push(q)
+            return
+        }
     }
     // the shape becomes a clip and the cells are painted inside, all of them one object
     let save = g.g
@@ -430,6 +541,7 @@ fn Gen.tiling(mut g: Gen, mut d: Doc, pat: Obj, o: Op, stroke: bool) needs { std
     g.knock = false
     let apart = g.apart
     g.apart = true
+    g.depth += HEAVIER
     let path = std.mem.take(mut g.path)
     let j = j0
     while j <= j1 {
@@ -445,6 +557,7 @@ fn Gen.tiling(mut g: Gen, mut d: Doc, pat: Obj, o: Op, stroke: bool) needs { std
         }
         j += 1.0
     }
+    g.depth -= HEAVIER
     g.path = path
     let _p = g.busy.try_pop()
     g.g = save
@@ -455,13 +568,46 @@ fn Gen.tiling(mut g: Gen, mut d: Doc, pat: Obj, o: Op, stroke: bool) needs { std
     if group { g.end(open) }
 }
 
-priv fn mean(px: Vec<u32>) -> u32 {
-    let t: [u64; 4] = [0; 4]
-    for c in px { for i in 0u32..4 { t[i.to_u64()] += ((c >> (i * 8)) & 255).to_u64() } }
-    let n = std.num.max<u64>(px.len(), 1)
-    let out: u32 = 0
-    for i in 0u32..4 { out |= ((t[i.to_u64()] + n / 2) / n).to_u32() << (i * 8) }
+/// A picture `w` wide made of `iw` by `ih` pixels, which are its size or 1: the mean of all that is under each.
+priv fn flatten(px: Vec<u32>, w: u64, iw: u64, ih: u64) -> Vec<u32> {
+    let t: Vec<[u64; 4]> = Vec.filled(iw * ih, [0; 4])
+    for k in 0..px.len() {
+        let at = (if ih == 1 { 0 } else { k / w * iw }) + if iw == 1 { 0 } else { k % w }
+        for i in 0u32..4 { t[at][i.to_u64()] += ((px[k] >> (i * 8)) & 255).to_u64() }
+    }
+    let n = std.num.max<u64>(px.len() / (iw * ih), 1)
+    let out: Vec<u32> = []
+    for c in t {
+        let v: u32 = 0
+        for i in 0u32..4 { v |= ((c[i.to_u64()] + n / 2) / n).to_u32() << (i * 8) }
+        out.push(v)
+    }
     out
+}
+
+/// Whether some joint of straight cells falls inside a pixel: those `step` apart from `at`, from cell `from` to `to`, across or down the cell.
+priv fn Mat.splits(m: Mat, across: bool, at: f64, step: f64, from: f64, to: f64) -> bool {
+    if !(to > from) { return false }
+    let k = if across { m.a + m.b } else { m.c + m.d }
+    let shift = if (std.f64.abs(m.a) > std.f64.abs(m.b)) == across { m.e } else { m.f }
+    let first = k * (at + (from + 1.0) * step) + shift
+    let each = k * step
+    std.f64.abs(first - std.f64.round(first)) > 0.02 || std.f64.abs(each - std.f64.round(each)) * (to - from) > 0.02
+}
+
+/// Whether something is painted less than `near` away from two sides: the left and the right, or the top and the bottom.
+priv fn Scene.beside(s: Scene, across: bool, near: f64) -> bool {
+    for o in s.ops {
+        let (a, b, n) = if across { (o.r.x0, o.r.x1, s.w) } else { (o.r.y0, o.r.y1, s.h) }
+        if a.to_f64() < near || (n - b).to_f64() < near { return true }
+    }
+    false
+}
+
+/// Whether something is blended with what is behind it: a picture of its own has nothing there.
+priv fn Scene.blends(s: Scene) -> bool {
+    for o in s.ops { if o.blend != 0 { return true } }
+    false
 }
 
 /// Clips to a rectangle of user space, turned or not.
@@ -477,7 +623,7 @@ fn Gen.clip_box_of(mut g: Gen, b: Box4) {
 fn Gen.pic(mut g: Gen, id: u32) -> u32 {
     if g.used_pics.get_cloned(id.to_u64()) is .Some(k) { return k }
     let p = g.pics[id.to_u64()]
-    let k = g.s.store(Image { w: p.w, h: p.h, px: p.px.clone(), deep: p.deep.clone() })
+    let k = g.s.store(Image { w: p.w, h: p.h, px: p.px.clone() })
     g.used_pics.insert(id.to_u64(), k)
     k
 }
@@ -487,14 +633,20 @@ fn Gen.child(mut g: Gen, w: i32, h: i32) -> Gen {
     let c = Gen.new(w, h, g.deadline)
     c.s.fns = std.mem.take(mut g.s.fns)
     c.s.spaces = std.mem.take(mut g.s.spaces)
+    c.s.groups = std.mem.take(mut g.s.groups)
+    // one limit for all the lists, however deep, and a picture is read once for them all
+    c.s.packed = std.mem.take(mut g.s.packed)
+    c.group_ids = std.mem.replace(mut g.group_ids, Map.new())
     c.fonts = std.mem.take(mut g.fonts)
     c.streams = std.mem.replace(mut g.streams, Map.new())
     c.decoded = std.mem.take(mut g.decoded)
     c.s.space_ids = std.mem.replace(mut g.s.space_ids, Map.new())
     c.pics = std.mem.take(mut g.pics)
+    c.joined = std.mem.take(mut g.joined)
     c.pic_ids = std.mem.replace(mut g.pic_ids, Map.new())
     c.spent = std.mem.replace(mut g.spent, Map.new())
     c.busy = g.busy.clone()
+    c.in_cell = g.in_cell
     c.depth = g.depth + 1
     c.hide = 0
     c.apart = true
@@ -502,22 +654,32 @@ fn Gen.child(mut g: Gen, w: i32, h: i32) -> Gen {
     c.near = g.near
     c.spare = g.spare
     c.grouped = g.grouped
+    c.enlarged = g.enlarged
+    c.finer = g.finer
+    c.sharp = g.sharp
     c
 }
 /// After painting the list: what it needs goes away.
 fn Gen.take_back(mut g: Gen, mut c: Gen) {
     g.s.fns = std.mem.take(mut c.s.fns)
     g.s.spaces = std.mem.take(mut c.s.spaces)
+    g.s.groups = std.mem.take(mut c.s.groups)
+    g.s.packed = std.mem.take(mut c.s.packed)
+    g.group_ids = std.mem.replace(mut c.group_ids, Map.new())
     g.fonts = std.mem.take(mut c.fonts)
     g.streams = std.mem.replace(mut c.streams, Map.new())
     g.decoded = std.mem.take(mut c.decoded)
     g.s.space_ids = std.mem.replace(mut c.s.space_ids, Map.new())
     g.pics = std.mem.take(mut c.pics)
+    g.joined = std.mem.take(mut c.joined)
     g.pic_ids = std.mem.replace(mut c.pic_ids, Map.new())
     g.spent = std.mem.replace(mut c.spent, Map.new())
     if c.partial || c.s.late { g.partial = true }
     if c.stop { g.stop = true }
     g.grouped = c.grouped
+    g.enlarged = c.enlarged
+    g.finer = c.finer
+    g.sharp = c.sharp
 }
 
 /// Opens a group and returns its op, or 0 plus nothing if it cannot be seen.
@@ -628,8 +790,7 @@ pub fn Gen.stream(mut g: Gen, mut d: Doc, s: Obj, res: Obj) needs { std.tasks.Ta
 
 /// Runs a content stream and leaves the stack as it was.
 pub fn Gen.run(mut g: Gen, mut d: Doc, data: [u8], res: Obj) needs { std.tasks.Tasks } {
-    if g.depth > MAX_DEPTH { g.partial = true
-        return }
+    if g.too_deep() { return }
     // blanks are no operators, but going over many of them takes its time
     if !g.tick(data.len() / 4096) { return }
     d.prof.enter(P_CONTENT)
@@ -664,6 +825,36 @@ fn Gen.choose_font(mut g: Gen, mut d: Doc, name: [u8], res: Obj) needs { std.tas
     g.last_id = g.g.font
 }
 
+/// An operator of colour with only numbers, if its space is known already: false, and nothing done, if not.
+priv fn Gen.tint(mut g: Gen, c: u8, c1: u8, v: [f64; 8], n: u64, res: Obj) -> bool {
+    if g.fixed || n == 0 { return false }
+    let stroke = c < 'a'
+    let l = c | 32
+    let id = if stroke { g.g.scs } else { g.g.fcs }
+    let from: u64 = 0
+    if l == 's' && c1 | 32 == 'c' && (c1 < 'a') == stroke {
+        if id.to_u64() >= g.s.spaces.len() || g.s.spaces[id.to_u64()].kind == CS_PATTERN { return false }
+        if id == 0 && n >= 3 { return false }
+        from = n.saturating_sub(g.s.spaces[id.to_u64()].n)
+    } else {
+        let i: u64 = if l == 'g' && c1 == 0 && n == 1 { 0 } else if l == 'r' && c1 | 32 == 'g' && (c1 < 'a') == stroke && n == 3 { 1 } else if l == 'k' && c1 == 0 && n == 4 { 2 } else { return false }
+        if g.device_res != res.b + 1 { return false }
+        id = g.device_ids[i]
+    }
+    let w: [f64; 32] = [0.0; 32]
+    for j in from..n { w[j - from] = v[j] }
+    if stroke { g.g.scs = id } else { g.g.fcs = id }
+    g.set_rgb(id, w, stroke)
+    true
+}
+
+/// Chooses the colour space of this name if it is the last one that was looked for: false, and nothing done, if not.
+priv fn Gen.same_space(mut g: Gen, name: [u8], res: Obj, stroke: bool) -> bool {
+    if g.fixed || res.k != DICT || g.spare.k == DICT || g.space_res != res.b + 1 || !g.space_name.view_of().eq(name) { return false }
+    g.begin_space(g.space_id, stroke)
+    true
+}
+
 /// Paths, their colours and fills, and short texts, written as nearly all are, straight from the bytes. It stops at the
 /// beginning of anything else, and says how many operators it did: what it does is the same that `exec` does with them.
 @overflow(wrap)
@@ -681,7 +872,7 @@ priv fn Gen.quick(mut g: Gen, mut d: Doc, s: [u8], mut p: u64, res: Obj) -> u64 
         while i < end && s[i] <= 32 && is_space(s[i]) { i += 1 }
         if i + 2 >= end { break }
         let c = s[i]
-        if c - '0' < 10 || c == '-' || c == '.' {
+        if c - '0' < 10 || c == '-' || c == '.' || c == '+' {
             if n == 6 { break }
             v[n] = plain_real(s, mut i) ?? break
             n += 1
@@ -697,7 +888,7 @@ priv fn Gen.quick(mut g: Gen, mut d: Doc, s: [u8], mut p: u64, res: Obj) -> u64 
                 kind = 1
                 while i < end && is_regular(s[i]) && s[i] != '#' { i += 1 }
                 to = i
-                if i >= end || !is_space(s[i]) { break }
+                if i >= end || s[i] == '#' { break }
                 continue
             }
             if list { if i >= end || s[i] != '(' { break }
@@ -717,11 +908,12 @@ priv fn Gen.quick(mut g: Gen, mut d: Doc, s: [u8], mut p: u64, res: Obj) -> u64 
             continue
         }
         let c1 = s[i + 1]
-        if is_space(c1) {
+        // what comes after may be stuck to it, as in `BT/F`
+        if !is_regular(c1) {
             if kind != 0 { break }
-            if c == 'l' && n == 2 { g.path.line_to(v[0], v[1]) } else if c == 'm' && n == 2 { g.path.move_to(v[0], v[1]) } else if c == 'h' && n == 0 { g.path.close() } else if c == 'c' && n == 6 { g.path.curve_to(v[0], v[1], v[2], v[3], v[4], v[5]) } else if c == 'v' && n == 4 { g.path.curve_to(g.path.cx, g.path.cy, v[0], v[1], v[2], v[3]) } else if c == 'y' && n == 4 { g.path.curve_to(v[0], v[1], v[2], v[3], v[2], v[3]) } else if c == 'f' && n == 0 { g.paint(mut d, 1, false) } else { break }
+            if c == 'l' && n == 2 { g.path.line_to(v[0], v[1]) } else if c == 'm' && n == 2 { g.path.move_to(v[0], v[1]) } else if c == 'h' && n == 0 { g.path.close() } else if c == 'c' && n == 6 { g.path.curve_to(v[0], v[1], v[2], v[3], v[4], v[5]) } else if c == 'v' && n == 4 { g.path.curve_to(g.path.cx, g.path.cy, v[0], v[1], v[2], v[3]) } else if c == 'y' && n == 4 { g.path.curve_to(v[0], v[1], v[2], v[3], v[2], v[3]) } else if c == 'f' && n == 0 { g.paint(mut d, 1, false) } else if c == 'S' && n == 0 { g.paint(mut d, 0, true) } else if !g.tint(c, 0, v, n, res) { break }
             i += 1
-        } else if is_space(s[i + 2]) {
+        } else if !is_regular(s[i + 2]) {
             if c == 'T' {
                 if c1 == 'd' && n == 2 && kind == 0 { g.next_line(v[0], v[1]) } else if c1 == 'm' && n == 6 && kind == 0 {
                     g.tm = Mat { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }
@@ -730,18 +922,14 @@ priv fn Gen.quick(mut g: Gen, mut d: Doc, s: [u8], mut p: u64, res: Obj) -> u64 
                     g.choose_font(mut d, s[from..to], res)
                     g.g.size = v[0]
                 } else if n == 0 && (c1 == 'j' && kind == 2 || c1 == 'J' && kind == 3) { g.show(mut d, s[from..to]) } else { break }
+            } else if kind == 1 && n == 0 && (c == 'c' && c1 == 's' || c == 'C' && c1 == 'S') {
+                if !g.same_space(s[from..to], res, c == 'C') { break }
             } else if kind != 0 { break } else if c == 'r' && c1 == 'e' && n == 4 { g.path.rect(v[0], v[1], v[2], v[3]) } else if c == 'B' && c1 == 'T' && n == 0 {
                 g.tm = Mat {}
                 g.tlm = Mat {}
-            } else if c == 'E' && c1 == 'T' && n == 0 { g.end_text() } else if n == 3 && !g.fixed && (c == 'r' && c1 == 'g' && g.device_res == res.b + 1 || c == 's' && c1 == 'c' && g.g.fcs < 3 && g.s.spaces[g.g.fcs.to_u64()].kind == CS_RGB) {
-                let id = if c == 'r' { g.device_ids[1] } else { g.g.fcs }
-                let w: [f64; 32] = [0.0; 32]
-                for j in 0..3 { w[j] = v[j] }
-                g.g.fcs = id
-                g.set_rgb(id, w, false)
-            } else { break }
+            } else if c == 'E' && c1 == 'T' && n == 0 { g.end_text() } else if !g.tint(c, c1, v, n, res) { break }
             i += 2
-        } else { break }
+        } else if i + 3 < end && !is_regular(s[i + 3]) && kind == 0 && (c == 's' && c1 == 'c' && s[i + 2] == 'n' || c == 'S' && c1 == 'C' && s[i + 2] == 'N') && g.tint(c, c1, v, n, res) { i += 3 } else { break }
         n = 0
         kind = 0
         p = i
@@ -776,6 +964,10 @@ fn Gen.steps(mut g: Gen, mut d: Doc, data: [u8], res: Obj, floor: u64) needs { s
         let at = p
         let o = tokens.parse(data, mut p, true, 0, 0)
         if p == at { p += 1 }
+        if tokens.full {
+            g.lost()
+            tokens.full = false
+        }
         if o.k == UNSET { break }
         if o.k != OP {
             // no operator takes so many: what comes is not a content, and may be very long
@@ -832,7 +1024,14 @@ fn Gen.exec(mut g: Gen, mut d: Doc, op: u64, a: Vec<Obj>, t: Store, res: Obj, fl
             'J' => { g.g.pen.cap = g.n(a, 1).to_i64() }
             'j' => { g.g.pen.join = g.n(a, 1).to_i64() }
             'M' => { g.g.pen.miter = g.n(a, 1) }
-            'd' => { if n >= 2 { g.dash(t, a[n - 2], g.n(a, 1)) } }
+            'd' => {
+                if n >= 2 && a[n - 2].k == ARR {
+                    let o = a[n - 2]
+                    let list: Vec<f64> = []
+                    for i in 0..std.num.min<u64>(o.a.to_u64(), MAX_DASH) { list.push(t.items[o.b + i].num()) }
+                    g.dash(list, g.n(a, 1))
+                }
+            }
             'g' => { g.device(mut d, 0, 1, a, res, false) }
             'G' => { g.device(mut d, 0, 1, a, res, true) }
             'k' => { g.device(mut d, 2, 4, a, res, false) }
@@ -927,7 +1126,7 @@ fn Gen.exec(mut g: Gen, mut d: Doc, op: u64, a: Vec<Obj>, t: Store, res: Obj, fl
         } else if c0 == 'B' && c1 == 'T' {
             g.tm = Mat {}
             g.tlm = Mat {}
-        } else if c0 == 'E' && c1 == 'T' { g.end_text() } else if c0 == 'd' && c1 == '1' { g.fixed = true }
+        } else if c0 == 'E' && c1 == 'T' { g.end_text() } else if c0 == 'd' && (c1 == '0' || c1 == '1') { g.glyph_kind(c1 == '1') }
         return
     }
     if op == op_code(b"scn") { g.set_color(mut d, a, t, res, false) } else if op == op_code(b"SCN") { g.set_color(mut d, a, t, res, true) } else if op == op_code(b"BDC") || op == op_code(b"BMC") {
@@ -955,17 +1154,26 @@ priv fn matters(a: u8, b: u8, c: u8) -> bool {
     a == 'T' || (a == 'B' && b == 'T') || (a == 'E' && b == 'T') || (a == 'c' && b == 'm') || (a == 'D' && b == 'o') || (a == 'g' && b == 's')
 }
 
-fn Gen.dash(mut g: Gen, t: Store, o: Obj, phase: f64) {
-    if o.k != ARR { return }
-    if g.dashes.len() > MAX_DASHES { g.give_up()
-        return }
-    g.g.dash0 = g.dashes.len().to_u32()
-    for i in 0..std.num.min<u64>(o.a.to_u64(), 1000) {
-        let v = t.items[o.b + i].num()
-        g.dashes.push(if v > 0.0 { v } else { 0.0 })
+/// Sets the dashes, for `d` and for the `/D` of a graphics state. The ones that are set already are not kept again.
+fn Gen.dash(mut g: Gen, list: [f64], phase: f64) {
+    let from = g.g.dash0.to_u64()
+    let same = list.len() == g.g.dash1.to_u64() - from
+    let i: u64 = 0
+    while same && i < list.len() {
+        same = g.dashes[from + i] == (if list[i] > 0.0 { list[i] } else { 0.0 })
+        i += 1
     }
-    g.g.dash1 = g.dashes.len().to_u32()
-    g.g.pen.phase = if std.f64.is_finite(phase) { phase } else { 0.0 }
+    if !same {
+        if g.dashes.len() + list.len() > MAX_DASHES { g.give_up()
+            return }
+        g.g.dash0 = g.dashes.len().to_u32()
+        for v in list { g.dashes.push(if v > 0.0 { v } else { 0.0 }) }
+        g.g.dash1 = g.dashes.len().to_u32()
+    }
+    g.dash_from(phase)
+}
+
+fn Gen.dash_from(mut g: Gen, phase: f64) { g.g.pen.phase = if std.f64.is_finite(phase) { phase } else { 0.0 }
 }
 
 /// `f` and `S` in all their forms. `rule` is 0 for no fill, 1 for non-zero and 2 for even-odd.
@@ -1016,15 +1224,17 @@ fn Gen.blur_dashes(mut g: Gen) {
     let on: f64 = 0.0
     let all: f64 = 0.0
     let n = (g.g.dash1 - g.g.dash0).to_u64()
+    let m = g.g.m
+    let most = std.f64.abs(m.a) + std.f64.abs(m.b) + std.f64.abs(m.c) + std.f64.abs(m.d)
+    if n == 0 || g.g.pen.cap != 0 || g.knock { return }
     // an odd pattern swaps its dashes and gaps every time: half and half
     for i in 0..n {
         let v = g.dashes[g.g.dash0.to_u64() + i]
         all += v
+        if !(all * most < 0.25) { return }
         if n & 1 == 1 { on += v * 0.5 } else if i & 1 == 0 { on += v }
     }
-    let m = g.g.m
-    let most = std.f64.abs(m.a) + std.f64.abs(m.b) + std.f64.abs(m.c) + std.f64.abs(m.d)
-    if g.g.pen.cap != 0 || g.knock || !(all > 0.0 && all * most < 0.25) { return }
+    if !(all > 0.0) { return }
     g.g.dash1 = g.g.dash0
     g.g.sa *= (on / all).to_f32()
 }
@@ -1046,8 +1256,13 @@ fn Gen.fill_path(mut g: Gen, mut d: Doc, eo: bool) needs { std.tasks.Tasks } {
         return
     }
     let a = g.s.edges.len()
-    let b = g.path.fill(g.g.m, mut g.s.edges)
+    let b = g.fill_now()
     g.fill_edges(mut d, a, b, eo, false)
+}
+
+/// The sides of the path, with its parts that touch turning the same way, and what they cover.
+fn Gen.fill_now(mut g: Gen) -> Bounds {
+    if g.path.alike_again(g.g.m, mut g.joined) is .Some(p) { p.fill(g.g.m, mut g.s.edges) } else { g.path.fill(g.g.m, mut g.s.edges) }
 }
 
 // ---------------------------------------------------------------- colour
@@ -1091,12 +1306,41 @@ pub fn base_spaces(mut all: Vec<Space>) {
     all.push(Space { kind: CS_CMYK, n: 4 })
 }
 
+/// `d0` or `d1`. A glyph takes everything from the text, also the pen and the colour of strokes. After `d1` it is only a shape, and all of it
+/// has the colour of the fill. Elsewhere they mean nothing.
+priv fn Gen.glyph_kind(mut g: Gen, shape: bool) {
+    if g.glyph && shape {
+        g.fixed = true
+        g.g.sc = g.g.fc
+        g.g.sc_rest = g.g.fc_rest
+        g.g.sp = g.g.fp
+        g.g.sz = g.g.fz
+        g.g.sa = g.g.fa
+    }
+    g.glyph = false
+}
+
 fn Gen.set_space(mut g: Gen, mut d: Doc, t: Store, o: Obj, res: Obj, stroke: bool) {
     if g.fixed { return }
     let name = d.st.put(NAME, t.bytes(o))
     let v = g.named(mut d, res, "ColorSpace", t.bytes(o))
     let id = d.space_in(if v.k == ARR { v } else { name }, res, mut g.s)
-    if id == NONE { return }
+    if id == NONE {
+        // one that is there but makes no sense may be of inks, where 1 is not white
+        if v.k == ARR { return }
+        // nobody knows what it is: grey, until the values of a colour say how many it has
+        if g.s.spaces.len() == 0 { base_spaces(mut g.s.spaces) }
+        g.begin_space(0, stroke)
+        return
+    }
+    g.space_name = t.bytes(o).to_vec()
+    g.space_res = if res.k == DICT && g.spare.k != DICT { res.b + 1 } else { 0 }
+    g.space_id = id
+    g.begin_space(id, stroke)
+}
+
+/// Chooses a space, with the colour that it begins with.
+priv fn Gen.begin_space(mut g: Gen, id: u32, stroke: bool) {
     if stroke { g.g.scs = id } else { g.g.fcs = id }
     let sp = id.to_u64()
     if g.s.spaces[sp].kind == CS_PATTERN { return }
@@ -1132,6 +1376,11 @@ fn Gen.set_color(mut g: Gen, mut d: Doc, a: Vec<Obj>, t: Store, res: Obj, stroke
         return
     }
     if g.s.spaces[id.to_u64()].kind == CS_PATTERN { return }
+    // three values are no grey: the space was not known, or is not the one that the page meant
+    if id == 0 && a.len() >= 3 {
+        // only for this colour: one value after it is a grey again
+        id = if a.len() == 3 { 1 } else { 2 }
+    }
     let n = std.num.min<u64>(g.s.spaces[id.to_u64()].n, 32)
     let from = if a.len() > n { a.len() - n } else { 0 }
     for i in from..a.len() { c[i - from] = a[i].num() }
@@ -1175,11 +1424,16 @@ fn Gen.state(mut g: Gen, mut d: Doc, e: Obj, res: Obj) needs { std.tasks.Tasks }
     if v.k == ARR {
         let arr = d.at(v, 0)
         let ph = d.at(v, 1)
-        let list = d.nums(arr)
-        g.g.dash0 = g.dashes.len().to_u32()
-        for x in list { g.dashes.push(if x > 0.0 { x } else { 0.0 }) }
-        g.g.dash1 = g.dashes.len().to_u32()
-        g.g.pen.phase = ph.num()
+        // a long one, set thousands of times, is read and kept once
+        if arr.k == ARR && arr.a > 0 && g.dash_ids.get_cloned(arr.b) is .Some(at) {
+            g.g.dash0 = at.0
+            g.g.dash1 = at.1
+            g.dash_from(ph.num())
+        } else {
+            let list = d.nums(arr)
+            g.dash(list, ph.num())
+            if arr.k == ARR && arr.a > 0 && !g.stop { g.dash_ids.insert(arr.b, (g.g.dash0, g.g.dash1)) }
+        }
     }
     v = d.get(e, "Font")
     if v.k == ARR {
@@ -1223,7 +1477,7 @@ fn Doc.blend_mode(d: Doc, o: Obj) -> Option<u8> {
 /// Draws the group of a soft mask apart. Returns its number plus one, or 0 if there is none to apply.
 fn Gen.soft(mut g: Gen, mut d: Doc, e: Obj, res: Obj) -> u32 needs { std.tasks.Tasks } {
     let form = d.get(e, "G")
-    if form.k != STREAM || g.depth > MAX_DEPTH || g.busy.contains(form.b) { return 0 }
+    if form.k != STREAM || g.too_deep() || g.busy.contains(form.b) { return 0 }
     let key = g.g.m.key(e.b)
     if g.soft_ids.get_cloned(key) is .Some(v) { return v }
     let lum = d.has(e, "S", "Luminosity")
@@ -1262,7 +1516,9 @@ fn Gen.soft(mut g: Gen, mut d: Doc, e: Obj, res: Obj) -> u32 needs { std.tasks.T
     g.fixed = false
     g.hide = 0
     g.g = Gs { m: save.m }
+    g.depth += HEAVIER
     g.form(mut d, form, res, true)
+    g.depth -= HEAVIER
     g.end_run()
     g.level -= 1
     g.apart = apart
@@ -1272,12 +1528,9 @@ fn Gen.soft(mut g: Gen, mut d: Doc, e: Obj, res: Obj) -> u32 needs { std.tasks.T
     g.hide = hide
     g.path = path
     q.b = g.s.ops.len().to_u32()
-    // a mask that paints nothing at all is taken as no mask, as other readers do
-    let id: u32 = 0
-    if q.b > q.a || !lum || bc.k == ARR || tr.k != NULL {
-        g.s.softs.push(q)
-        id = g.s.softs.len().to_u32()
-    }
+    // one that paints nothing is all backdrop, which is black if nothing else is said: it hides everything
+    g.s.softs.push(q)
+    let id = g.s.softs.len().to_u32()
     g.soft_ids.insert(key, id)
     id
 }
@@ -1296,7 +1549,7 @@ fn Gen.xobject(mut g: Gen, mut d: Doc, x: Obj, res: Obj) needs { std.tasks.Tasks
 
 /// `bare`: the group is taken care of by the caller.
 fn Gen.form(mut g: Gen, mut d: Doc, x: Obj, res: Obj, bare: bool) needs { std.tasks.Tasks } {
-    if g.depth > MAX_DEPTH || g.busy.contains(x.b) || g.stop { return }
+    if g.too_deep() || g.busy.contains(x.b) || g.stop { return }
     let save = g.g
     let base = g.base
     let mo = d.get(x, "Matrix")
@@ -1383,11 +1636,24 @@ fn Gen.group_key(g: Gen, x: Obj) -> u64 {
 const DEAR: u64 = 100000
 /// The longest side of such a picture, and the shortest from which a smaller one is made.
 const LARGEST: f64 = 2048.0
-const SHORTEST: f64 = 64.0
+const SHORTEST: f64 = 256.0
+/// Pixels that the page may draw for the larger ones: past them they are half as large, and past twice as many a quarter. It goes by what
+/// there is to draw and never by the clock, so a file has the same pixels on any computer.
+const EXTRA: u64 = 32000000
+/// The first ones come from one twice as large as `SHORTEST`, up to this work: its pixels, `EACH_OP` for each operation in it, and one
+/// for each `PAINTED` pixels that they paint, for many may cover all of it. One that alone passes it is made again from a small one. And only if the
+/// group is not dear by itself: with many shapes in it, each size takes twice as long as the one before.
+const FINER: u64 = 8000000
+const EACH_OP: u64 = 100
+const PAINTED: u64 = 8
+/// Points that the copies inside pictures may read between sixteen of their picture. Past them they are read between four, as on the page.
+const SHARP: u64 = 32000000
 /// Pixels of the page across a copy from which laying it may take longer than drawing the group again, which is more exact.
 const SMALL: f64 = 160.0
-/// Words that these pictures take from which the next are small, `MODEST` pixels across.
+/// Pixels in these pictures, four times, from which the next are small, `MODEST` pixels across; and from which there are no more, and the
+/// copies are drawn one by one: 1 GB.
 const GROUP_ROOM: u64 = 32000000
+const GROUP_MOST: u64 = 256000000
 const MODEST: f64 = 512.0
 
 /// Paints a copy of an isolated group from a picture of it, if drawing the copies one by one is getting expensive.
@@ -1418,11 +1684,14 @@ fn Gen.group_picture(mut g: Gen, mut d: Doc, x: Obj, res: Obj, box: Box4, group:
     let cm = Mat { a: w / (box.x1 - box.x0), d: h / (box.y1 - box.y0), e: 1.0 - box.x0 * w / (box.x1 - box.x0), f: 1.0 - box.y0 * h / (box.y1 - box.y0) }
     let key = cm.key(group)
     let made: u32 = NONE
-    if g.pic_ids.get_cloned(key) is .Some(n) { made = n }
+    if g.group_ids.get_cloned(key) is .Some(n) { made = n }
     if made == NONE {
+        if g.grouped > GROUP_MOST { return false }
         if !g.tick(2048) { return true }
         // a very small one is the mean of a larger one: with so few points, blends would be of means
-        let more = std.f64.max(1.0, SHORTEST / side)
+        let finer = g.finer < FINER && last < DEAR
+        // no more than 256 times, or the sums of `smaller` would not fit
+        let more = std.f64.clamp((if finer { SHORTEST * 2.0 } else { shortest(g.enlarged) }) / side, 1.0, 256.0)
         let big = cm.then(Mat { a: more, d: more })
         let sub = g.child(((w + 2.0) * more).to_i32(), ((h + 2.0) * more).to_i32())
         sub.s.fine = true
@@ -1440,44 +1709,74 @@ fn Gen.group_picture(mut g: Gen, mut d: Doc, x: Obj, res: Obj, box: Box4, group:
         sub.base = big
         sub.clip_box(big.box(box))
         sub.stream(mut d, x, res)
+        let work: u64 = 0
+        if finer {
+            for o in sub.s.ops { work += around(o.r).0 / PAINTED + EACH_OP }
+            if work > FINER {
+                g.take_back(mut sub)
+                g.finer = FINER
+                return g.group_picture(mut d, x, res, box, group, clip, knock)
+            }
+        }
         if side <= 256.0 { let _px = serial(mut sub.s, mut d.prof) } else { let _px = sub.s.paint(false, mut d.prof) }
-        let deep: Vec<u16> = Vec.with_capacity(sub.s.w.to_u64() * sub.s.h.to_u64() * 4)
-        for rows in sub.s.fine_rows { deep.append_copy(rows) }
-        if more > 1.0 { deep = means(deep, w.to_u64() + 2, more.to_u64()) }
+        let k = more.to_u64()
+        let deep: Vec<u16> = Vec.with_capacity(((w + 2.0) * (h + 2.0)).to_u64() * 8)
+        let sums: Vec<u32> = Vec.filled((w.to_u64() + 2) * 8, 0)
+        let row: u64 = 0
+        for px in sub.s.fine_rows { if k == 1 { deep.append_copy(px) } else { smaller(px, k, mut sums, mut row, mut deep) } }
         g.take_back(mut sub)
-        made = g.pics.len().to_u32()
+        made = g.s.groups.len().to_u32()
         g.grouped += deep.len() / 2
-        g.pics.push(Image { w: w.to_i32() + 2, h: h.to_i32() + 2, deep })
-        g.pic_ids.insert(key, made)
+        if k > 1 {
+            g.enlarged += deep.len() / 8 * k * k
+            if finer { g.finer += deep.len() / 8 * k * k + work }
+        }
+        g.s.groups.push(Image { w: w.to_i32() + 2, h: h.to_i32() + 2, deep })
+        g.group_ids.insert(key, made)
     }
-    let image = g.pic(made)
     g.laid += around(r).0
-    g.s.paints.push(Paint { kind: PT_COPY, inv: inv.then(cm), image })
+    let to = inv.then(cm)
+    let n = to.points(1.0)
+    let sharp = g.s.fine && g.sharp + around(r).0 * n * n <= SHARP
+    if sharp { g.sharp += around(r).0 * n * n }
+    g.s.paints.push(Paint { kind: PT_COPY, inv: to, image: made, sharp })
     g.push(Op { kind: O_ALL, r, clip, paint: g.s.paints.len().to_u32(), alpha: g.g.fa, blend: g.g.blend })
     true
 }
 
-/// The mean of each `k` by `k` pixels of 16 bits, in rows of `w` once done.
-priv fn means(px: [u16], w: u64, k: u64) -> Vec<u16> {
-    let out: Vec<u16> = Vec.with_capacity(px.len() / (k * k))
+/// The shortest side of the picture from which a small one is made, once so many pixels were drawn for others.
+fn shortest(enlarged: u64) -> f64 { if enlarged < EXTRA { SHORTEST } else if enlarged < EXTRA * 2 { SHORTEST / 2.0 } else { SHORTEST / 4.0 } }
+
+/// Rows of a picture of eight numbers for each pixel, that is made `k` times smaller. The next ones go on from `sums` and `row`. `k` is 256 at
+/// most, or a sum would not fit.
+priv fn smaller(px: [u16], k: u64, mut sums: Vec<u32>, mut row: u64, mut out: Vec<u16>) {
     let n = (k * k).to_u32()
-    for y in 0..px.len() / (w * k * k * 4) { for x in 0..w { for j in 0u64..4 {
-        let sum = n / 2
-        for v in 0..k { for u in 0..k { sum += px[((y * k + v) * w * k + x * k + u) * 4 + j].to_u32() } }
-        out.push((sum / n).to_u16())
-    } } }
-    out
+    let w = sums.len() * k
+    for y in 0..px.len() / w {
+        for x in 0..sums.len() / 8 {
+            let from = px[y * w + x * k * 8..y * w + (x + 1) * k * 8]
+            let s: [u32; 8] = [0; 8]
+            for u in 0..k { for j in 0u64..8 { s[j] += from[u * 8 + j].to_u32() } }
+            for j in 0u64..8 { sums[x * 8 + j] += s[j] }
+        }
+        row += 1
+        if row % k == 0 { for i in 0..sums.len() {
+            out.push(((sums[i] + n / 2) / n).to_u16())
+            sums[i] = 0
+        } }
+    }
 }
 
 fn Gen.image(mut g: Gen, mut d: Doc, x: Obj, res: Obj, own: Option<Vec<u8>>) needs { std.tasks.Tasks } {
     if g.hide > 0 || g.reads { return }
-    let clip = g.clip_now()
+    // its own soft mask takes the place of the one there is. A stencil has none
+    let stencil = d.get2(x, "ImageMask", "IM").truth()
+    let clip = if !stencil && d.own_opacity(x) { g.g.clip } else { g.clip_now() }
     let m = g.g.m
     let b = m.box(Box4 { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 })
     let r = b.out().meet(g.s.clips[clip.to_u64()].r)
     if r.empty() || !(b.x1 - b.x0 < 1e9 && b.y1 - b.y0 < 1e9) { return }
     let under: u32 = 0
-    let stencil = d.get2(x, "ImageMask", "IM").truth()
     if stencil && g.g.fp.k != NULL {
         if d.get(g.g.fp, "PatternType").int() == 2 { under = g.shade_paint(mut d, g.g.fp) ?? return } else {
             // tiles seen through the stencil: it becomes a soft mask, on top of the one there may be already
@@ -1533,6 +1832,19 @@ fn Gen.image(mut g: Gen, mut d: Doc, x: Obj, res: Obj, own: Option<Vec<u8>>) nee
     g.push(o)
 }
 
+/// Whether an inline image begins at `at`. The data of another may have these two letters too, but hardly with a key after them. ASCII85 is written
+/// with letters and bars, so there only the keys that nearly all pictures begin with count (`usual`).
+/// It looks at few bytes: data full of `BI%` would be a comment up to its end each time.
+priv fn begins_picture(s: [u8], at: u64, usual: bool) -> bool {
+    if at == 0 || !is_space(s[at - 1]) || !has_at(s, at, b"BI") { return false }
+    let near = s[at + 2..std.num.min<u64>(at + 40, s.len())]
+    let k: u64 = 0
+    skip_ws(near, mut k)
+    if k + 1 >= near.len() || near[k] != '/' { return false }
+    let c = near[k + 1]
+    if usual { std.bytes.find_byte(b"WHBCDFIL", 0, 8, c) < 8 } else { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+}
+
 fn Gen.inline_image(mut g: Gen, mut d: Doc, data: [u8], mut p: u64, res: Obj) needs { std.tasks.Tasks } {
     // the dictionary goes to the document's own store, in the form the rest expects
     let kv: Vec<Obj> = []
@@ -1568,28 +1880,80 @@ fn Gen.inline_image(mut g: Gen, mut d: Doc, data: [u8], mut p: u64, res: Obj) ne
         let len = ((w * n * bits + 7) / 8 * h).to_u64()
         if len <= data.len() - p { p += len }
     }
-    // a line of base 85 may end with these two letters, but the text has an end of its own
     let first = if f.k == ARR { d.at(f, 0) } else { f }
-    if first.k == NAME && d.filter_tag(first) == 12 {
-        let close = std.bytes.find(data, p, data.len(), b"~>")
-        if close < data.len() { p = close + 2 }
+    if first.k == NAME && g.astray < ASTRAY {
+        // these say by themselves where they end, whatever letters they have. The first filter is the one that was put last
+        let pm = d.parms(dict, 0)
+        let early = d.get(pm, "EarlyChange")
+        let spent: u64 = 0
+        let tag = d.filter_tag(first)
+        let at = d.coded_end(tag, data, p, !(early.is_num() && early.int() == 0), mut spent)
+        let whole = false
+        if at is .Some(q) {
+            // data that is cut goes on into the content, and may seem to end anywhere in it, even where another picture does
+            let after = q
+            skip_ws(data, mut after)
+            whole = has_at(data, after, b"EI")
+            let i = p
+            while whole && i < q {
+                i = std.bytes.find(data, i, q, b"BI")
+                if i < q && begins_picture(data, i, false) { whole = false }
+                i += 1
+            }
+            if whole { p = q }
+        }
+        if !whole { g.astray += spent }
+        if !g.tick(spent / 4096) { return }
     }
+    // a line of ASCII85 may end in these two letters: without a space before, they count there after the ~ that ends the data. If it does
+    // not come before the content ends, or another picture begins, the first ones count
+    let letters = d.is(first, "A85") || d.is(first, "ASCII85Decode")
+    let body = p
     // up to the next EI that stands alone and is followed by something like content
     let end = data.len()
+    let stuck = data.len()
+    let seen = p
+    let turns: u64 = 0
     while p + 1 < data.len() {
         p = std.bytes.find(data, p, data.len(), b"EI")
+        if letters {
+            while seen < p && data[seen] != '~' {
+                if stuck < seen && data[seen] == 'B' && begins_picture(data, seen, true) { break }
+                seen += 1
+            }
+            if seen < p {
+                letters = false
+                if data[seen] == 'B' { p = stuck }
+            }
+        }
         if p >= data.len() { break }
         let after = p + 2
-        if (p == from || is_space(data[p - 1]) || f.k != NULL) && (after >= data.len() || is_space(data[after])) {
+        let alone = p == body || is_space(data[p - 1])
+        if (alone || f.k != NULL) && (after >= data.len() || is_space(data[after])) {
             let ok = true
             for i in after..std.num.min<u64>(after + 12, data.len()) { if data[i] > 126 || (data[i] < 32 && !is_space(data[i])) { ok = false } }
-            if ok { end = p
+            if ok && (alone || !letters) {
+                end = p
                 p = after
-                break }
+                break
+            }
+            if ok {
+                if stuck == data.len() { stuck = p }
+                // content of many pictures without their end is not gone through again for each
+                turns += 1
+                if turns > 64 {
+                    letters = false
+                    p = stuck
+                    continue
+                }
+            }
         }
         p += 1
     }
-    if end == data.len() { p = data.len() }
+    if end == data.len() {
+        end = stuck
+        p = std.num.min<u64>(stuck + 2, data.len())
+    }
     g.image(mut d, dict, res, .Some(data[from..std.num.max<u64>(from, end)].to_vec()))
 }
 
@@ -1770,11 +2134,64 @@ test "text in a font that the page does not have is drawn in ours" {
     }
 }
 
-test "an inline image in base 85 goes on after a line that ends with EI" {
+test "a soft mask that paints nothing hides all, unless its backdrop is light" {
     provide { std.tasks.PoolTasks } {
-        let all = drawn("", "100 0 0 100 0 0 cm BI/W 4/H 1/BPC 8/CS/G/F/A85 ID !!!EI\n~> EI", "")
-        let same = drawn("", "100 0 0 100 0 0 cm BI/W 4/H 1/BPC 8/CS/G/F/AHx ID 00000C1C> EI", "")
-        assert all == same && all[5090] == 0xff1c1c1c
+        for t in [("/S/Luminosity", 0xff0000ffu32), ("/S/Luminosity/BC[0]", 0xff0000ff), ("/S/Luminosity/BC[1]", 0xff00ff00), ("/S/Alpha", 0xff0000ff)] {
+            let px = drawn("/ExtGState<</M<</SMask<<${t.0}/G 5 0 R>>>>>>", "1 0 0 rg 0 0 100 100 re f /M gs 0 1 0 rg 0 0 100 100 re f", "5 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency/CS/DeviceGray>>/Length 0>>stream\n\nendstream endobj\n")
+            assert px[5050] == t.1
+        }
+    }
+}
+
+/// A page with `n` forms, each one inside the one before, and a red square in the last.
+fn nested(n: u64) -> Vec<u8> {
+    let more = ""
+    for i in 5..n + 5 { more.push("$i 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Resources<</XObject<</F ${i + 1} 0 R>>>>/Length 5>>stream\n/F Do\nendstream endobj\n") }
+    more.push("${n + 5} 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Length 29>>stream\n1 0 0 rg 0 0 100 100 re f    \nendstream endobj\n")
+    page_of("/XObject<</F 5 0 R>>", "/F Do", more)
+}
+
+test "forms one inside another are drawn however many a document may have, and past that the page says so" {
+    provide { std.tasks.PoolTasks } {
+        let (px, partial) = told(nested(300))
+        assert px[5050] == 0xff0000ff && !partial
+        let (none, short) = told(nested(1100))
+        assert none[5050] == 0xffffffff && short
+    }
+}
+
+test "the letters EI at the end of a line of an inline image in ASCII85 are part of it" {
+    provide { std.tasks.PoolTasks } {
+        let one = "q 100 0 0 100 0 0 cm BI/W 8/H 1/BPC 8/CS/G/F"
+        let after = " Q 0 0 1 rg 0 0 50 50 re f"
+        // eight greys, and the same in two lines of five letters: > is one more of them
+        for t in [("1f ad 52 09 c9 89 a3 a2", "+0AEI"), ("1f ac fd 5e c9 89 a3 a2", "+0>EI")] {
+            let good = drawn("", "$one/AHx ID ${t.0}> EI$after", "")
+            for name in ["/A85", "[/A85]", "/ASCII85Decode"] {
+                // with a space before the end, without it, and without the mark of the end
+                for end in ["~> EI", "~>EI", "~\n>EI", " EI"] { assert drawn("", "$one$name ID ${t.1}\nabcde$end$after", "") == good }
+            }
+        }
+        // without that mark and without a space, what comes after is not lost, with another picture there or not
+        let bare = "$one/A85 ID +0AE\nabcdeEI"
+        assert drawn("", "$bare$after", "") == drawn("", "$one/A85 ID +0AE\nabcde~> EI$after", "")
+        assert drawn("", "$bare Q $one/A85 ID +0AE\nabcde~> EI$after", "") == drawn("", "$one/A85 ID +0AE\nabcde~> EI Q $one/A85 ID +0AE\nabcde~> EI$after", "")
+    }
+}
+
+test "a colour in a space that is not known goes by how many values it has" {
+    provide { std.tasks.PoolTasks } {
+        // three values in the grey of the page are a colour, and one after them is a grey again
+        assert drawn("", "/DeviceGray cs 1 0 0 sc 1 sc 0 0 100 100 re f", "")[5050] == 0xffffffff
+        // a space of inks that makes no sense leaves the colour that there was
+        assert drawn("/ColorSpace<</N[/Separation/Ink/Unknown 5 0 R]>>", "1 0 0 rg /N cs 1 scn 0 0 100 100 re f", "")[5050] == 0xff0000ff
+        for t in [("0 0 1 scn", 0xffff0000u32), ("1 0 0 sc", 0xff0000ff), ("0 scn", 0xff000000), ("1 scn", 0xffffffff), ("", 0xff000000), ("0 0 1 scn 0 1 0 scn", 0xff00ff00), ("0 0 1 scn 1 scn", 0xffffffff)] {
+            // null, or not there at all, and after another colour
+            for name in ["/N", "/M"] {
+                let px = drawn("/ColorSpace<</N null>>", "1 0 0 rg $name cs ${t.0} 0 0 100 100 re f", "")
+                assert px[5050] == t.1
+            }
+        }
     }
 }
 
@@ -1783,5 +2200,129 @@ test "between the short keys of an inline image and the long ones, the short one
         let good = drawn("", "100 0 0 100 0 0 cm BI/W 1/H 1/BPC 8/CS/RGB/F/AHx ID ff8000> EI", "")
         assert good[5050] == 0xff0080ff
         assert drawn("", "100 0 0 100 0 0 cm BI/Width 2/W 1/H 1/BPC 8/CS/RGB/ColorSpace/DeviceGray/D[0 1 0 1 0 1]/Decode[1 0 1 0 1 0]/F/AHx/Filter/A85 ID ff8000> EI", "") == good
+    }
+}
+
+/// Draws a page whose content has `data` in the place of the only @.
+fn drawn_with(content: str, data: [u8]) -> Vec<u32> needs { std.tasks.Tasks } {
+    let text = page_of("", content, "")
+    let at = std.bytes.find_byte(text, 0, text.len(), '@')
+    let file: Vec<u8> = []
+    file.push_bytes(text[0..at])
+    file.push_bytes(data)
+    file.push_bytes(text[at + 1..text.len()])
+    // it may be partial: some of the data is no picture
+    let (px, _partial) = told(file)
+    px
+}
+
+test "an inline image ends where its filter says, whatever letters it has inside" {
+    // 64 greys, with what looks like the end of the picture and a page painted black after it
+    let grey: Vec<u8> = Vec.filled(64, 128)
+    let lie = " EI Q 0 g 0 0 100 100 re f      "
+    for i in 0..lie.len() { grey[20 + i] = lie.byte(i) }
+    // two blocks as they are: the second one has the letters
+    let flate: Vec<u8> = [0x78, 0x01]
+    for (from, to, last) in [(0u64, 10u64, 0u8), (10, 64, 1)] {
+        let n = (to - from).to_u8()
+        flate.append_copy([last, n, 0, 255 - n, 255])
+        flate.push_bytes(grey[from..to])
+    }
+    let bare = flate.clone()
+    flate.append_copy([1, 2, 3, 4])
+    let runs: Vec<u8> = [63]
+    runs.push_bytes(grey)
+    runs.push(128)
+    // each byte in nine bits, and a clear and an end around them
+    let codes: Vec<u32> = [256]
+    for c in grey { codes.push(c.to_u32()) }
+    codes.push(257)
+    let lzw: Vec<u8> = []
+    let bits: u32 = 0
+    let n: u32 = 0
+    for c in codes {
+        bits = (bits << 9) | c
+        n += 9
+        while n >= 8 {
+            n -= 8
+            lzw.push(((bits >> n) & 255).to_u8())
+        }
+        bits &= (1u32 << n) - 1
+    }
+    lzw.push(((bits << (8 - n)) & 255).to_u8())
+    provide { std.tasks.PoolTasks } {
+        let after = " EI Q 1 0 0 rg 0 0 50 50 re f"
+        let good = drawn_with("q 100 0 0 100 0 0 cm BI/W 8/H 8/BPC 8/CS/G ID @$after", grey)
+        assert good[99 * 100] == 0xff0000ff && good[99] == 0xff808080
+        for t in [("/Fl", flate.clone()), ("[/Fl]", flate.clone()), ("/Fl", bare), ("/RL", runs.clone()), ("/LZW", lzw.clone())] {
+            assert drawn_with("q 100 0 0 100 0 0 cm BI/W 8/H 8/BPC 8/CS/G/F${t.0} ID @$after", t.1) == good
+        }
+    }
+    // a picture that is cut takes nothing of what comes after it, not even if that ends the data: here the first of two is said to be longer
+    provide { std.tasks.PoolTasks } {
+        let short: Vec<u8> = [63]
+        short.push_bytes(grey[0..20])
+        let rest = " EI Q 1 0 0 rg 0 0 50 50 re f"
+        short.append_copy(std.bytes.of_str(rest))
+        while short.len() < 64 { short.push(' ') }
+        short.append_copy(['%', 128, 10])
+        let px = drawn_with("q 100 0 0 100 0 0 cm BI/W 8/H 8/BPC 8/CS/G/F/RL ID @ 0 0 1 rg 50 50 50 50 re f", short)
+        assert px[99 * 100] == 0xff0000ff && px[99] == 0xffff0000
+    }
+    // nor if it ends with the data of the next one, that has its EI
+    provide { std.tasks.PoolTasks } {
+        let next = " EI Q 1 0 0 rg 0 0 50 50 re f q 9 0 0 9 0 90 cm BI/Subtype/Image/W 8/H 8/BPC 8/CS/G/F"
+        let open: Vec<u8> = [63]
+        open.push_bytes(grey)
+        // a block that says that it goes on up to the first one of the next picture
+        let n = (64 + next.len() + "/Fl ID ".len + 2).to_u8()
+        let block: Vec<u8> = [0x78, 0x01, 0, n, 0, 255 - n, 255]
+        block.push_bytes(grey)
+        // with no end mark, and cut inside a segment
+        let photo: Vec<u8> = [0xff, 0xd8, 0xff, 0xda, 0, 2, 9, 9]
+        let torn: Vec<u8> = [0xff, 0xd8, 0xff, 0xe1, 0, 90, 9, 9]
+        let last = photo.clone()
+        last.append_copy([0xff, 0xd9])
+        for t in [("/RL ID ", open, runs.clone()), ("/Fl ID ", block, flate.clone()), ("/DCT ID ", photo, last.clone()), ("/DCT ID ", torn, last.clone())] {
+            let two = t.1.clone()
+            two.append_copy(std.bytes.of_str("$next${t.0}"))
+            two.push_bytes(t.2)
+            let spent: u64 = 0
+            let tag: u8 = if t.0 == "/RL ID " { 14 } else if t.0 == "/Fl ID " { 10 } else { F_DCT }
+            assert Doc.open([]).coded_end(tag, two, 0, true, mut spent) is .Some
+            let px = drawn_with("q 100 0 0 100 0 0 cm BI/W 8/H 8/BPC 8/CS/G/F${t.0}@ EI Q 0 0 1 rg 50 50 50 50 re f", two)
+            assert px[99 * 100] == 0xff0000ff && px[99] == 0xffff0000
+        }
+    }
+    // what is cut has no end, and neither has what is no such data
+    let d = Doc.open([])
+    let spent: u64 = 0
+    assert d.coded_end(10, flate, 0, true, mut spent) == .Some(flate.len() - 4)
+    assert d.coded_end(10, flate[0..40], 0, true, mut spent) is .None && d.coded_end(14, runs[0..40], 0, true, mut spent) is .None && d.coded_end(11, lzw[0..40], 0, true, mut spent) is .None
+    // a small picture inside a JPEG has an end of its own, and a 255 of the data is no mark
+    let jpeg: Vec<u8> = [0xff, 0xd8, 0xff, 0xe1, 0, 6, 0xff, 0xd8, 0xff, 0xd9, 0xff, 0xda, 0, 2, 9, 0xff, 0, 0xff, 0xd0, 9, ' ', 'E', 'I', ' ', 0xff, 0xd9, 7]
+    assert d.coded_end(F_DCT, jpeg, 0, true, mut spent) == .Some(jpeg.len() - 1)
+    assert d.coded_end(F_DCT, jpeg[0..20], 0, true, mut spent) is .None
+}
+
+test "data full of the beginnings of pictures is gone over once" {
+    // two megabytes with no end of line: if each of them were a comment up to the end, it would take minutes
+    let runs: Vec<u8> = []
+    let text: Vec<u8> = []
+    text.push_bytes(b"00EI 0000000000000000")
+    for _i in 0..16384 {
+        runs.push(127)
+        for _k in 0..32 {
+            runs.push_bytes(b" BI%")
+            text.push_bytes(b" BI%")
+        }
+    }
+    runs.push(128)
+    text.push_bytes(b"~>")
+    provide { std.tasks.PoolTasks } {
+        for t in [("RL", runs), ("A85", text)] {
+            let px = drawn_with("q 9 0 0 9 0 90 cm BI/W 1448/H 1448/BPC 8/CS/G/F/${t.0} ID @ EI Q 1 0 0 rg 0 0 50 50 re f", t.1)
+            assert px[99 * 100] == 0xff0000ff
+        }
     }
 }
