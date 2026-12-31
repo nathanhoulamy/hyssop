@@ -1,11 +1,12 @@
 Hyssop is a keyboard-driven PDF reader for papers and textbooks, with real Vim motions. Move through the text by word, sentence and paragraph, and keep your highlights and notes in the PDF itself.
 
-## New in 0.1.3
+## New in 0.1.4
 
-- **Hyssop can update itself.** Choose **Hyssop > Check for Updates…**, then **Install and Restart**. Hyssop downloads the new version, checks that it was signed by the same developer, and opens again with your tabs. The old version goes to the Trash. Hyssop goes online only when you choose this, and never checks on its own.
-- **macOS remembers the folders you allowed.** Until now it could ask about them again after every update.
+- **Pages look closer to the original.** Some text that was missing now shows up, and scans cut into strips have no lines between them. This comes from version 0.3.0 of the PDF engine, [sanguina](https://github.com/rafadc/sanguina).
+- **No more empty notes in Preview.** Highlights without a note showed the icon of an empty one there. To remove it from highlights you've already saved, change their color and save again.
+- **New tabs open without a flicker.** The panel with your recent PDFs was empty and too tall for a moment.
 
-**Install this version by hand.** 0.1.2 and older can't update themselves, so download the `.dmg` below and drag Hyssop into Applications, or run `brew upgrade --cask hyssop`. macOS may block Hyssop once more (see **First launch**) and ask about your folders once more. Later versions come with **Check for Updates…**.
+**To update**, choose **Hyssop > Check for Updates…**, or run `brew upgrade --cask hyssop`. 0.1.2 and older can't update themselves: download the `.dmg` below and drag Hyssop into Applications.
 
 Hyssop is a public beta. Keep a backup of PDFs that matter to you, and please [open an issue](https://github.com/nathanhoulamy/hyssop/issues) if something goes wrong.
 

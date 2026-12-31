@@ -3,7 +3,7 @@
 namespace reader
 
 /// The one of `package.blood`; a test compares them.
-const VERSION: str = "0.1.3"
+const VERSION: str = "0.1.4"
 
 @derive(Copy, Eq)
 enum Job { OpenFiles, ShowSettings, GetSetting, SetSetting, ResetSetting, ShowKeys, Check, Guide, InstallCli }
