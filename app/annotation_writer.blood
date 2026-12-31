@@ -234,6 +234,9 @@ fn Edit.set_place(mut e: Edit, a: reader.Annotation, flags: i64, space: PageSpac
     e.set("QuadPoints", all)
 }
 
+/// Whether it marks text and says nothing of it. Then it gets no /Contents: for an empty one Preview shows the icon of a note.
+fn is_bare(a: reader.Annotation) -> bool { a.kind.marks_text() && a.contents.len() == 0 }
+
 fn Edit.set_color(mut e: Edit, color: Option<reader.Rgb>) { if color is .Some(_) { e.set("C", "[${three(color)}]") } else { e.drop("C") } }
 
 fn new_annotation(mut u: Update, d: sg.Doc, a: reader.Annotation, page: sg.Obj, space: PageSpace) -> str fails { reader.Refusal } {
@@ -245,7 +248,7 @@ fn new_annotation(mut u: Update, d: sg.Doc, a: reader.Annotation, page: sg.Obj, 
     e.set("F", "$flags")
     // a name that no other annotation has
     e.set("NM", "(${std.enc.hex_str(std.crypto.md5("${u.base} ${u.free} ${a.contents}"))})")
-    e.set("Contents", unicode(a.contents))
+    if !is_bare(a) { e.set("Contents", unicode(a.contents)) }
     if a.author.len() > 0 { e.set("T", unicode(a.author)) }
     if a.created is .Some(t) { e.set("CreationDate", date(t)) }
     if a.modified is .Some(t) { e.set("M", date(t)) }
@@ -264,8 +267,9 @@ fn changed_annotation(mut u: Update, mut d: sg.Doc, item: sg.Obj, was: reader.An
     let moved = if now.kind.marks_text() { now.quads != was.quads } else { now.box != was.box }
     let retold = now.contents != was.contents
     let recoloured = now.color != was.color
+    // an empty one may also be from an earlier version of ours
+    if is_bare(now) { e.drop("Contents") } else if retold { e.set("Contents", unicode(now.contents)) }
     if retold {
-        e.set("Contents", unicode(now.contents))
         // the same text with fonts and sizes, that some readers would show instead
         e.drop("RC")
     }
@@ -599,6 +603,7 @@ test "annotation writer: add, change and delete, wherever the list of the page i
             let again = reader.Changes {}
             again.replace(0, reader.Annotation { contents: "other", color: .Some(reader.Rgb { red: 0.0, green: 1.0, blue: 0.0 }), ..got[0].clone() })
             again.delete(0, got[1].id)
+            let _ = again.add(1, reader.Annotation.highlight([[10.0, 20.0, 90.0, 32.0]], RED, "me", 0))
             let two = updated(one, again)?
             assert two.view_of()[..one.len()].eq(one)
             let left = listed(two, 0)
@@ -607,6 +612,8 @@ test "annotation writer: add, change and delete, wherever the list of the page i
             let d = sg.Doc.open_strict(two)
             let p = d.page(0) ?? sg.Page {}
             assert annotation_items(mut d, p).len() == t.1 + 1
+            let bare = annotation_items(mut d, d.page(1) ?? sg.Page {})[1]
+            assert d.has(d.resolve(bare), "Subtype", "Highlight") && d.get(d.resolve(bare), "Contents").k == sg.NULL
             assert d.st.bytes(d.st.raw(p.dict, "Strange key")).eq(b")\x01")
             assert d.st.bytes(d.get(d.trail("Info"), "Title")).eq(b"x") && d.st.bytes(d.st.raw_at(d.trail("ID"), 0)).eq(b"\xaa")
         }
@@ -618,11 +625,12 @@ test "annotation writer: an edit keeps the keys that it does not know, and only 
     let file = sample_pages("/Annots[$old 5 0 R]", [old.clone(), "<<>>"], false)
     let was = listed(file, 0)
     assert was.len() == 2 && was[0].id is .Inline { .. }
-    for (retold, recoloured) in [(true, false), (false, true)] {
+    for (said, recoloured) in [("b", false), ("", false), ("a", true)] {
+        let retold = said != "a"
         let c = reader.Changes {}
         for a in was {
             let b = a.clone()
-            if retold { b.contents = "b" }
+            b.contents = said.clone()
             if recoloured { b.color = .Some(RED) }
             c.replace(0, b)
         }
@@ -637,7 +645,7 @@ test "annotation writer: an edit keeps the keys that it does not know, and only 
             let kept = d.get(dict, "Mine")
             push_object(d, kept, mut mine)
             assert mine == "<</A [1 -2.5 0.000001 true null /B#23 <80>]\n>>"
-            assert (d.get(dict, "RC").k == sg.NULL) == retold
+            assert (d.get(dict, "RC").k == sg.NULL) == retold && (d.get(dict, "Contents").k == sg.NULL) == (said == "")
             let drawing = d.st.raw(d.get(dict, "AP"), "N")
             assert (drawing.a == 6) == retold
             if recoloured {
